@@ -88,4 +88,4 @@ medfig-render、medpaper-pipeline 出图前先 `rwiki find`：有可用绘图模
 - references/project-reuse.md、references/project-state.md：课题推荐、适配与课题状态层
 - references/llm-wiki-mode.md：LLM Wiki 模式、网页删除与预览、Obsidian
 - references/github-workflow.md：GitHub Flow、gh 子命令、风险档与门禁、env 段、CI 跳过范围
-- `paper-replication` 技能 & `rwiki paper`（`trace` / `fetch` / `parse` / `plan` / `publish` / `status`）：从推文/文献追踪原文献、剥离湿实验、小规模抽样复刻生信方法与多面板发表图并发布为 `workflow` 页面
+- `paper-replication` 技能 & `rwiki paper`（`trace` / `fetch` / `parse` / `plan` / `publish` / `status`）：从推文/文献追踪原文献、剥离湿实验、小规模抽样复刻生信方法与多面板发表图并发布为 `workflow` 页面；**分析完复刻思路（`plan`）后、执行计算或装包前，必须整理需新增下载的 R 包 / Python 库清单并先征求作者同意**，获批装通的原生算法包同步提炼为规范方法实现并签发 `rwiki verify-method` 收据
