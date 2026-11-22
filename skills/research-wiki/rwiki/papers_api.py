@@ -254,6 +254,7 @@ def _iter_paper_workflows(config: Config) -> list[dict[str, Any]]:
             str(f.get("slug") or "").strip()
             for f in figures_meta
             if isinstance(f, dict) and str(f.get("slug") or "").strip()
+            and _gallery_url(gallery_root, gallery_entry, f.get("replica"))
         }
         manifest_figs: dict[str, dict[str, Any]] = {}
         for item in manifest_data.get("panels") or []:
@@ -269,20 +270,12 @@ def _iter_paper_workflows(config: Config) -> list[dict[str, Any]]:
             tier = str(item.get("evidence_tier") or "")
             if tier not in EXCLUDED_EVIDENCE_TIERS:
                 info["has_computed"] = True
-        if gallery_slugs:
-            reproduced_figure_count = len(gallery_slugs)
-            manifest_only_figures = [
-                {"slug": slug, "label": info["label"]}
-                for slug, info in manifest_figs.items()
-                if slug not in gallery_slugs
-            ]
-        else:
-            reproduced_figure_count = sum(1 for info in manifest_figs.values() if info["has_computed"])
-            manifest_only_figures = [
-                {"slug": slug, "label": info["label"]}
-                for slug, info in manifest_figs.items()
-                if not info["has_computed"]
-            ]
+        reproduced_figure_count = len(gallery_slugs)
+        manifest_only_figures = [
+            {"slug": slug, "label": info["label"]}
+            for slug, info in manifest_figs.items()
+            if slug not in gallery_slugs and not info["has_computed"]
+        ]
 
         records.append({
             "workflow_id": wf_id,
@@ -527,7 +520,6 @@ def get_paper_detail(config: Config, workflow_id: str) -> dict[str, Any] | None:
             "replica_px": list(raw_fig.get("replica_px") or []),
             "side_by_side_px": list(raw_fig.get("side_by_side_px") or []),
             "visual_review": str(raw_fig.get("visual_review") or ""),
-            "manifest_only": False,
             "panels": [],
         }
         figures_out.append(fig_entry)
@@ -591,12 +583,16 @@ def get_paper_detail(config: Config, workflow_id: str) -> dict[str, Any] | None:
                 "replica_px": [],
                 "side_by_side_px": [],
                 "visual_review": "",
-                "manifest_only": True,
                 "panels": [],
             }
             figures_out.append(synthetic)
             fig_by_slug[fig_slug] = synthetic
         fig_by_slug[fig_slug]["panels"].append(panel_entry)
+
+    for fig in figures_out:
+        fig["manifest_only"] = (
+            bool(fig["panels"]) and all(p["is_excluded"] for p in fig["panels"]) and not fig.get("replica_url")
+        )
 
     runtime_data: dict[str, Any] | None = None
     runtime_path = asset_dir / "code" / "runtime.json"
@@ -618,8 +614,8 @@ def get_paper_detail(config: Config, workflow_id: str) -> dict[str, Any] | None:
         "script_missing": 0,
         "status_counts": {},
     }
-    reproduced_figure_count = sum(1 for fig in figures_out if not fig.get("manifest_only"))
-    manifest_only_figure_count = sum(1 for fig in figures_out if fig.get("manifest_only"))
+    reproduced_figure_count = sum(1 for fig in figures_out if fig.get("replica_url"))
+    manifest_only_figure_count = sum(1 for fig in figures_out if fig["manifest_only"])
 
     return {
         "workflow_id": workflow_id,

@@ -208,6 +208,18 @@ def test_panel_manifest_supports_excluded_schematic_imaging_and_atomic_fields(tm
         encoding="utf-8",
     )
 
+    gallery = cfg.gallery_root / manifest["gallery_entry"]
+    gallery.mkdir()
+    meta_path = gallery / "meta.json"
+    assert any("meta.json" in e for e in panel_manifest_errors(cfg, wf_path))
+    for invalid in ("{", '{"figures": {}}'):
+        meta_path.write_text(invalid, encoding="utf-8")
+        assert any("meta.json" in e for e in panel_manifest_errors(cfg, wf_path))
+    meta_path.write_text('{"figures": []}', encoding="utf-8")
+    assert any("fig01" in e for e in panel_manifest_errors(cfg, wf_path))
+    meta_path.write_text('{"figures": [{"slug": "fig01", "replica": "fig01.png"}]}', encoding="utf-8")
+    assert any("fig01" in e for e in panel_manifest_errors(cfg, wf_path))
+    (gallery / "fig01.png").touch()
     assert panel_manifest_errors(cfg, wf_path) == []
     stats = summarize_panel_manifest(manifest)
     assert stats["excluded_schematic"] == 1

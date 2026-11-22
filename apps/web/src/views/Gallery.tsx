@@ -1,6 +1,6 @@
 import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { LANGUAGE, PlateCard } from '../components';
-import { LayoutMeta, stageStatus, TemplateMeta, workflowOf } from '../api';
+import { LayoutMeta, PageSummary, stageStatus, TemplateMeta, workflowOf } from '../api';
 import type { AppData } from '../App';
 import { DeleteTemplateModal } from '../DeleteTemplateModal';
 import { FigureShelf, galleryEntries, galleryInventory, groupByOutputSlot, matchesFigureQuery, stylePillLabel, templateSourceNote } from '../figureModels';
@@ -14,13 +14,14 @@ interface Filters {
   language: string;
   status: string;
   favorite: boolean;
+  paperFilter: string;
 }
 
 type Shelf = FigureShelf | 'code';
 type FigureMeta = LayoutMeta | TemplateMeta;
 type ViewMode = 'slot' | 'flat';
 
-const EMPTY: Filters = { q: '', tag: '', chart: '', language: '', status: '', favorite: false };
+const EMPTY: Filters = { q: '', tag: '', chart: '', language: '', status: '', favorite: false, paperFilter: 'all' };
 const FLAT_PAGE_SIZE = 24;
 const SHELVES: [Shelf, string][] = [
   ['single', '全部图样'],
@@ -53,6 +54,10 @@ function matches(meta: FigureMeta, f: Filters, query: string, pages: AppData['pa
   return matchesFigureQuery(meta, query, pages);
 }
 
+export function matchesPaperOrigin(page: PageSummary, paperFilter: string): boolean {
+  return paperFilter === 'all' || !!page.paper_origins?.some((origin) => origin.workflow_id === paperFilter);
+}
+
 const uniq = (values: string[]) => [...new Set(values)].sort();
 
 export function Gallery({ data }: { data: AppData }) {
@@ -72,26 +77,35 @@ export function Gallery({ data }: { data: AppData }) {
   );
   const entries = useMemo(() => galleryEntries(data.pages), [data.pages]);
   const codePages = useMemo(() => plottingCodePages(data.pages), [data.pages]);
-  const templates = shelf === 'code' ? [] : entries[shelf];
+  const { paperFilter } = f;
+  const templateView = shelf === 'template' || paperFilter !== 'all';
+  const templates = shelf === 'code' ? [] : entries[templateView ? 'template' : 'single'];
+  const resultLabel = templateView ? '可调用模版' : '图样';
+  const paperOrigins = useMemo(
+    () => new Map(entries.template.flatMap((page) =>
+      (page.paper_origins ?? []).map((origin) => [origin.workflow_id, origin.title] as const),
+    )),
+    [entries.template],
+  );
   const stages = shelf === 'code' ? [] : STAGES[shelf];
 
   const shown = useMemo(
-    () => templates.filter((t) => matches(t.meta, f, deferredQuery, data.pages)),
-    [templates, f, deferredQuery, data.pages],
+    () => templates.filter((t) => matchesPaperOrigin(t, paperFilter) && matches(t.meta, f, deferredQuery, data.pages)),
+    [templates, paperFilter, f, deferredQuery, data.pages],
   );
 
   const slotGroups = useMemo(() => groupByOutputSlot(shown), [shown]);
 
   useEffect(() => {
     setFlatLimit(FLAT_PAGE_SIZE);
-  }, [shelf, viewMode, f.tag, f.chart, f.language, f.status, f.favorite, deferredQuery]);
+  }, [shelf, viewMode, f.tag, f.chart, f.language, f.status, f.favorite, paperFilter, deferredQuery]);
 
   const pickShelf = (next: Shelf) => {
     setShelf(next);
     setF({ ...EMPTY, q: f.q });
   };
   const set = <K extends keyof Filters>(key: K, value: Filters[K]) => setF({ ...f, [key]: value });
-  const hasFilters = Boolean(f.q || f.tag || f.chart || f.language || f.status || f.favorite);
+  const hasFilters = Boolean(f.q || f.tag || f.chart || f.language || f.status || f.favorite || paperFilter !== 'all');
 
   const tagsList = useMemo(() => uniq(templates.flatMap((t) => t.meta.tags ?? [])), [templates]);
   const chartsList = useMemo(() => uniq(templates.flatMap((t) => t.meta.chart_types ?? [])), [templates]);
@@ -187,6 +201,18 @@ export function Gallery({ data }: { data: AppData }) {
                 </div>
               </div>
 
+              {paperOrigins.size > 0 && (
+                <div className="sidebar-block">
+                  <label className="sidebar-label" htmlFor="gallery-paper-select">论文来源</label>
+                  <select id="gallery-paper-select" value={paperFilter} onChange={(e) => set('paperFilter', e.target.value)}>
+                    <option value="all">全部论文</option>
+                    {[...paperOrigins].map(([id, title]) => (
+                      <option key={id} value={id}>{title || id}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {tagsList.length > 0 && (
                 <div className="sidebar-block">
                   <label className="sidebar-label" htmlFor="gallery-tag-select">分析领域 / 标签</label>
@@ -254,11 +280,12 @@ export function Gallery({ data }: { data: AppData }) {
                   <span className="small muted">
                     {viewMode === 'slot' ? (
                       <>
-                        共 <strong>{slotGroups.length}</strong> 个输出槽位（覆盖 {shown.length} / {templates.length} 个{shelf === 'template' ? '可调用模版' : '图样'}）
+                        共 <strong>{slotGroups.length}</strong> 个输出槽位（覆盖 {shown.length} / {templates.length} 个{resultLabel}）
                       </>
                     ) : (
                       <>
-                        当前显示 <strong>{flatShown.length}</strong> / {shown.length} 个{shelf === 'template' ? '可调用模版' : '图样'}
+                        当前显示 <strong>{flatShown.length}</strong> / {shown.length} 个{resultLabel}
+                        {paperFilter !== 'all' && ` · ${slotGroups.length} 个输出槽位`}
                       </>
                     )}
                   </span>

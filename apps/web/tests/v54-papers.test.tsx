@@ -321,6 +321,11 @@ async function main() {
     assert.ok(!detailHtml.includes('收据已验'));
     assert.ok(!detailHtml.includes('verified'));
 
+    const computed = { ...detail.figures[1], replica_url: null, manifest_only: true };
+    const missingPreview = renderToStaticMarkup(<PaperDetailSection detail={{ ...detail, figures: [computed] }} />);
+    assert.ok(missingPreview.includes('此 Figure 暂未配置画廊预览图像。'));
+    assert.ok(!missingPreview.includes('不生成 1:1 代码复刻整图'));
+
     assert.equal(panelReceiptLabel({ status: 'generated' }), '仅登记脚本（未冒烟实跑）');
     assert.equal(panelReceiptLabel({ status: 'smoke_tested' }), '已冒烟实跑');
     assert.equal(panelReceiptLabel({}), '已登记收据（状态未知）');

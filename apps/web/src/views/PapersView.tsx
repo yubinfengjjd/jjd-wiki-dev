@@ -62,6 +62,7 @@ export function panelReceiptLabel(receipt: Record<string, unknown> | null | unde
 }
 
 export function isManifestOnlyFigure(fig: PaperFigureDetail): boolean {
+  if (fig.panels.some((p) => !p.is_excluded)) return false;
   if (typeof fig.manifest_only === 'boolean') return fig.manifest_only;
   return !fig.replica_url && fig.panels.length > 0 && fig.panels.every((p) => p.is_excluded);
 }
@@ -474,7 +475,7 @@ export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
   const mainCount = detail.figures.filter((f) => !f.is_supplementary).length;
   const suppCount = detail.figures.filter((f) => f.is_supplementary).length;
   const reproducedFigureCount =
-    detail.reproduced_figure_count ?? detail.figures.filter((f) => !isManifestOnlyFigure(f)).length;
+    detail.reproduced_figure_count ?? detail.figures.filter((f) => Boolean(f.replica_url)).length;
   const manifestOnlyFigureCount =
     detail.manifest_only_figure_count ?? detail.figures.filter((f) => isManifestOnlyFigure(f)).length;
   const receiptText = formatReceiptSummaryText(detail.receipts_summary);

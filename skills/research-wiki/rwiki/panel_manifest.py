@@ -9,7 +9,7 @@ import yaml
 
 from .aliases import resolve_page_ref
 from .confine import confined
-from .config import Config
+from .config import Config, read_json
 from .errors import WikiError
 from .pages import read_page
 
@@ -102,6 +102,7 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
 
     seen_panels: set[tuple[str, str]] = set()
     seen_panel_keys: set[str] = set()
+    computed_slugs: set[str] = set()
     for idx, item in enumerate(data["panels"]):
         if not isinstance(item, dict):
             errors.append(f"panel-manifest.yaml panels[{idx}] 必须为对象")
@@ -164,6 +165,11 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
                 errors.append(f"panel-manifest.yaml panels[{idx}].script_path 必须为安全的相对路径")
 
         if not is_excluded:
+            slug = item.get("figure_slug")
+            if _validate_nonempty_str(slug):
+                computed_slugs.add(slug.strip())
+            elif _validate_nonempty_str(fig_val):
+                computed_slugs.add(normalize_figure_slug(fig_val) or fig_val.strip())
             tid = item.get("template_id")
             resolved_tpl: Path | None = None
             if tid is not None:
@@ -277,6 +283,33 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
                         errors.append(
                             f"panel-manifest.yaml panels[{idx}].methods 引用的方法不存在: {mid}"
                         )
+
+    gallery_entry = data.get("gallery_entry")
+    if is_v2_plus and _validate_nonempty_str(gallery_entry):
+        entry_dir = config.gallery_root / gallery_entry.strip()
+        meta_path = entry_dir / "meta.json"
+        if not confined(meta_path, config.gallery_root, config.gallery_root):
+            errors.append(f"panel-manifest.yaml gallery_entry 的 meta.json 路径越界: {gallery_entry}")
+            return errors
+        try:
+            meta = read_json(meta_path)
+        except (WikiError, OSError, UnicodeDecodeError) as exc:
+            errors.append(f"panel-manifest.yaml gallery_entry 无法读取 meta.json: {exc}")
+        else:
+            if not isinstance(meta, dict) or not isinstance(meta.get("figures"), list):
+                errors.append(f"画廊 {gallery_entry}/meta.json 必须为含 figures 列表的对象")
+            else:
+                replica_slugs = set()
+                for figure in meta["figures"]:
+                    if not isinstance(figure, dict):
+                        continue
+                    slug, replica = figure.get("slug"), figure.get("replica")
+                    if _validate_nonempty_str(slug) and _validate_nonempty_str(replica):
+                        replica_path = entry_dir / replica.strip()
+                        if confined(replica_path, entry_dir, config.gallery_root) and replica_path.is_file():
+                            replica_slugs.add(slug.strip())
+                for slug in sorted(computed_slugs - replica_slugs):
+                    errors.append(f"画廊 {gallery_entry}/meta.json 的计算图 {slug} 缺少可用的 replica 文件")
 
     return errors
 

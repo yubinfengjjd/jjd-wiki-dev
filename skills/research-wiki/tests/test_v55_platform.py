@@ -727,6 +727,7 @@ def test_papers_security_honest_receipts_and_manifest_only_figures(tmp_path: Pat
     import hashlib
 
     cfg = _make_v55_wiki(tmp_path, "papers_sec", title_prefix="PaperSec")
+    (cfg.gallery_root / "gal-1/meta.json").unlink()
     wf_dir = cfg.wiki_root / "methods/wf-paper"
     (wf_dir / "code/panels").mkdir(parents=True, exist_ok=True)
     script_a = wf_dir / "code/panels/fig01_a.py"
@@ -798,7 +799,7 @@ def test_papers_security_honest_receipts_and_manifest_only_figures(tmp_path: Pat
 
         papers = client.get("/api/papers").json()["papers"]
         p0 = papers[0]
-        assert p0["reproduced_figure_count"] == 1
+        assert p0["reproduced_figure_count"] == 0
         assert p0["manifest_only_figure_count"] == 1
         assert p0["manifest_only_figures"][0]["slug"] == "sfig04"
         assert p0["receipt_counts"]["generated"] == 1
@@ -806,12 +807,13 @@ def test_papers_security_honest_receipts_and_manifest_only_figures(tmp_path: Pat
         assert p0["receipt_counts"]["hash_matched"] == 1
 
         detail = client.get("/api/papers/wf-paper").json()
-        assert detail["reproduced_figure_count"] == 1
+        assert detail["reproduced_figure_count"] == 0
         assert detail["manifest_only_figure_count"] == 1
         assert detail["receipts_summary"]["generated"] == 1
         assert detail["receipts_summary"]["smoke_tested"] == 0
         assert detail["receipts_summary"]["hash_matched"] == 1
         figs_by_slug = {f["slug"]: f for f in detail["figures"]}
+        assert figs_by_slug["fig01"]["replica_url"] is None
         assert figs_by_slug["fig01"]["manifest_only"] is False
         assert figs_by_slug["sfig04"]["manifest_only"] is True
 

@@ -14,11 +14,11 @@ await build({stdin:{contents:`
 import assert from 'node:assert/strict';
 import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {galleryEntries,methodDisplayFigures,singlePanelKnowledge} from './src/figureModels';
+import {galleryEntries,groupByOutputSlot,methodDisplayFigures,singlePanelKnowledge} from './src/figureModels';
 import {RelationList} from './src/RelationList';
 import {adaptableTemplateRelations} from './src/relations';
 import {Chain} from './src/views/Chain';
-import {Gallery} from './src/views/Gallery';
+import {Gallery,matchesPaperOrigin} from './src/views/Gallery';
 import {Flow} from './src/flow';
 import {api,effectiveStatus,safeUrl} from './src/api';
 import {withoutLeadEmbeds} from './src/markdown';
@@ -43,6 +43,9 @@ assert.equal(galleryEntries(distinct).single.length,2);
 assert.equal(galleryEntries(distinct).template.length,2);
 const history=source('whole');history.meta.panels={A:'bar',B:'beeswarm'};history.meta.status='archived';
 const raw=[...items,history,...['SHAP 条形图','SHAP 蜂群图','SHAP 环形图'].map(id=>template(id,['whole']))];
+const origin={workflow_id:'paper-a',title:'Paper A'};
+raw[2].paper_origins=[origin];
+raw[4].paper_origins=[origin,{workflow_id:'paper-b',title:'Paper B'}];
 const graph={nodes:[],links:[]};const visible=singlePanelKnowledge(raw,graph);
 assert.equal(galleryEntries(visible.pages).single.length,4);
 assert.equal(galleryEntries(visible.pages).template.length,4);
@@ -53,6 +56,12 @@ async function main(){
  assert.equal((html.match(/class="plate-card"/g)||[]).length,4);
  for(const title of ['SHAP 条形图','SHAP 蜂群图','SHAP 环形图'])assert.ok(html.includes(title));
  assert.ok(html.includes('href="#/page/layouts/one.md"')&&html.includes('href="#/page/layouts/two.md"'));
+ assert.ok(html.includes('<option value="all" selected="">全部论文</option>'));
+ assert.equal((html.match(/<option value="paper-a">/g)||[]).length,1);
+ assert.ok(html.includes('<option value="paper-b">Paper B</option>'));
+ const matching=galleryEntries(visible.pages).template.filter((page)=>matchesPaperOrigin(page,'paper-b'));
+ assert.deepEqual(matching.map((page)=>page.meta.id),['SHAP 条形图']);
+ assert.equal(groupByOutputSlot(matching).length,1);
  const layoutRelation={method:'methods/m.md',figure:'layouts/one.md',method_title:'Method',figure_title:'Layout one',
   method_status:'ready',figure_status:'pending_template',compatibility:'adaptable',reason:'reason',
   prerequisites:[],adaptation:'adapt',evidence:[],verification:{state:'not_run',scope:'scope'},
@@ -83,7 +92,7 @@ async function main(){
  const lead='# T\\n\\n![[templates/t/preview.png]]\\n\\n![[templates/t/preview.png]]\\n\\n正文\\n\\n![[layouts/x/figure.png]]\\n';
  assert.equal(withoutLeadEmbeds(lead),'# T\\n\\n正文\\n\\n![[layouts/x/figure.png]]\\n');
  assert.equal(withoutLeadEmbeds('# T\\n\\n正文\\n![[a.png]]\\n'),'# T\\n\\n正文\\n![[a.png]]\\n');
- console.log('figure models and Gallery SSR: 30 checks passed');
+ console.log('figure models and Gallery SSR: all checks passed');
 }
 main().catch(e=>{console.error(e);process.exit(1)});
 `,resolveDir:root,loader:'tsx'},outfile,bundle:true,platform:'node',format:'cjs',jsx:'automatic',target:'node22',logLevel:'silent'});
