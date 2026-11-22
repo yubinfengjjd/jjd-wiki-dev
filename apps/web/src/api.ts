@@ -759,7 +759,8 @@ export type EvidenceTier =
   | 'proxy'
   | 'excluded_wet_lab'
   | 'excluded_schematic'
-  | 'excluded_imaging';
+  | 'excluded_imaging'
+  | 'excluded_external_cohort';
 
 export interface PaperOriginRef {
   workflow_id: string;
@@ -780,6 +781,7 @@ export interface PaperStats {
   excluded_wet_lab: number;
   excluded_schematic: number;
   excluded_imaging: number;
+  excluded_external_cohort: number;
   excluded_total: number;
   computed: number;
   templates: number;

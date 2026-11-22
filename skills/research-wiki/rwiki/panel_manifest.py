@@ -18,6 +18,7 @@ EXCLUDED_EVIDENCE_TIERS = frozenset({
     "excluded_wet_lab",
     "excluded_schematic",
     "excluded_imaging",
+    "excluded_external_cohort",
 })
 VALID_EVIDENCE_TIERS = frozenset({"original_table", "local_recompute", "proxy"}) | EXCLUDED_EVIDENCE_TIERS
 EVIDENCE_TIERS = VALID_EVIDENCE_TIERS
@@ -63,6 +64,17 @@ def normalize_figure_slug(label: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
+def _panel_letter(value: Any) -> str:
+    """Normalize gallery/manifest panel labels to a single letter when possible."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if "/" in text:
+        text = text.rsplit("/", 1)[-1].strip()
+    match = re.search(r"([A-Za-z])$", text)
+    return match.group(1).upper() if match else text.upper()
+
+
 def load_panel_manifest(path: Path) -> dict[str, Any]:
     """Load and structurally parse `panel-manifest.yaml`, raising `WikiError` if malformed."""
     try:
@@ -102,7 +114,6 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
 
     seen_panels: set[tuple[str, str]] = set()
     seen_panel_keys: set[str] = set()
-    computed_slugs: set[str] = set()
     for idx, item in enumerate(data["panels"]):
         if not isinstance(item, dict):
             errors.append(f"panel-manifest.yaml panels[{idx}] 必须为对象")
@@ -165,11 +176,6 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
                 errors.append(f"panel-manifest.yaml panels[{idx}].script_path 必须为安全的相对路径")
 
         if not is_excluded:
-            slug = item.get("figure_slug")
-            if _validate_nonempty_str(slug):
-                computed_slugs.add(slug.strip())
-            elif _validate_nonempty_str(fig_val):
-                computed_slugs.add(normalize_figure_slug(fig_val) or fig_val.strip())
             tid = item.get("template_id")
             resolved_tpl: Path | None = None
             if tid is not None:
@@ -284,8 +290,35 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
                             f"panel-manifest.yaml panels[{idx}].methods 引用的方法不存在: {mid}"
                         )
 
+    computed_panels: dict[str, set[str]] = {}
+    if is_v2_plus:
+        for item in data["panels"]:
+            if not isinstance(item, dict):
+                continue
+            tier = item.get("evidence_tier")
+            if tier in EXCLUDED_EVIDENCE_TIERS:
+                continue
+            slug = item.get("figure_slug")
+            if not _validate_nonempty_str(slug):
+                slug = normalize_figure_slug(str(item.get("figure") or ""))
+            letter = item.get("panel_letter")
+            if not _validate_nonempty_str(letter):
+                key = item.get("panel_key")
+                letter = str(key).rsplit("/", 1)[-1] if _validate_nonempty_str(key) and "/" in key else item.get("panel")
+            if not _validate_nonempty_str(slug):
+                errors.append("panel-manifest.yaml 的计算面板必须声明可解析的 figure_slug")
+                continue
+            if not _validate_nonempty_str(letter) or not _panel_letter(letter):
+                errors.append(
+                    f"panel-manifest.yaml 计算面板 {str(slug).strip()} 必须声明可解析的 panel_letter"
+                )
+                continue
+            computed_panels.setdefault(str(slug).strip(), set()).add(_panel_letter(letter))
+
     gallery_entry = data.get("gallery_entry")
-    if is_v2_plus and _validate_nonempty_str(gallery_entry):
+    if is_v2_plus and computed_panels and not _validate_nonempty_str(gallery_entry):
+        errors.append("panel-manifest.yaml schema_version >= 2 含计算面板时必须声明非空 gallery_entry")
+    if is_v2_plus and computed_panels and _validate_nonempty_str(gallery_entry):
         entry_dir = config.gallery_root / gallery_entry.strip()
         meta_path = entry_dir / "meta.json"
         if not confined(meta_path, config.gallery_root, config.gallery_root):
@@ -299,7 +332,7 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
             if not isinstance(meta, dict) or not isinstance(meta.get("figures"), list):
                 errors.append(f"画廊 {gallery_entry}/meta.json 必须为含 figures 列表的对象")
             else:
-                replica_slugs = set()
+                gallery_panels: dict[str, set[str]] = {}
                 for figure in meta["figures"]:
                     if not isinstance(figure, dict):
                         continue
@@ -307,9 +340,25 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
                     if _validate_nonempty_str(slug) and _validate_nonempty_str(replica):
                         replica_path = entry_dir / replica.strip()
                         if confined(replica_path, entry_dir, config.gallery_root) and replica_path.is_file():
-                            replica_slugs.add(slug.strip())
-                for slug in sorted(computed_slugs - replica_slugs):
-                    errors.append(f"画廊 {gallery_entry}/meta.json 的计算图 {slug} 缺少可用的 replica 文件")
+                            gallery_panels.setdefault(slug.strip(), set())
+                            raw_panels = figure.get("panels")
+                            if isinstance(raw_panels, list):
+                                gallery_panels[slug.strip()].update(
+                                    _panel_letter(panel) for panel in raw_panels if _panel_letter(panel)
+                                )
+                for slug in sorted(set(computed_panels) - set(gallery_panels)):
+                    errors.append(f"画廊 {gallery_entry}/meta.json 缺少计算图 {slug}")
+                for slug in sorted(set(gallery_panels) - set(computed_panels)):
+                    errors.append(f"画廊 {gallery_entry}/meta.json 存在未在 panel-manifest 声明的计算图 {slug}")
+                for slug in sorted(set(computed_panels) & set(gallery_panels)):
+                    expected = computed_panels[slug]
+                    actual = gallery_panels[slug]
+                    if expected != actual:
+                        missing = ",".join(sorted(expected - actual)) or "无"
+                        extra = ",".join(sorted(actual - expected)) or "无"
+                        errors.append(
+                            f"画廊 {gallery_entry}/meta.json 图 {slug} 面板集合不一致（缺少 {missing}，多出 {extra}）"
+                        )
 
     return errors
 
@@ -345,6 +394,7 @@ def summarize_panel_manifest(data: dict[str, Any]) -> dict[str, int]:
         counts["excluded_wet_lab"]
         + counts["excluded_schematic"]
         + counts["excluded_imaging"]
+        + counts["excluded_external_cohort"]
     )
     return {
         "figures": len(figures),
@@ -355,6 +405,7 @@ def summarize_panel_manifest(data: dict[str, Any]) -> dict[str, int]:
         "excluded_wet_lab": counts["excluded_wet_lab"],
         "excluded_schematic": counts["excluded_schematic"],
         "excluded_imaging": counts["excluded_imaging"],
+        "excluded_external_cohort": counts["excluded_external_cohort"],
         "excluded_total": excluded_total,
         "computed": counts["original_table"] + counts["local_recompute"] + counts["proxy"],
         "templates": len(templates),

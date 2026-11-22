@@ -579,8 +579,25 @@ def _build_single_hub(
     inputs = [str(s) for s in (meta.get("inputs") or []) if isinstance(s, str) and s.strip()]
     outputs = [str(s) for s in (meta.get("outputs") or []) if isinstance(s, str) and s.strip()]
     render_bridges = _normalize_render_bridges(meta.get("render_bridges"))
-    implementations = [dict(item) for item in (meta.get("implementations") or []) if isinstance(item, dict)]
     impl_status = [] if sparse else implementation_status(path, meta)
+    status_by_id = {
+        str(item.get("id")): item for item in impl_status if isinstance(item, dict) and item.get("id")
+    }
+    implementations = []
+    for raw in (meta.get("implementations") or []):
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        runtime = (status_by_id.get(str(item.get("id"))) or {}).get("runtime")
+        if isinstance(runtime, dict) and runtime.get("declared"):
+            item["dependencies"] = sorted({
+                package
+                for packages in (runtime.get("required_packages") or {}).values()
+                if isinstance(packages, list)
+                for package in packages
+                if isinstance(package, str) and package
+            })
+        implementations.append(item)
     summary = str(meta.get("summary") or "").strip() or _section(body, "用途").strip()
     next_steps = [s for s in (meta.get("next_steps") or []) if isinstance(s, dict)]
     method_recipes = list(recipes_by_method.get(method_id, []))

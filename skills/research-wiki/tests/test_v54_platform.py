@@ -105,8 +105,8 @@ def _make_wiki(tmp_path: Path) -> Config:
 
 def test_panel_manifest_supports_excluded_schematic_imaging_and_atomic_fields(tmp_path: Path):
     cfg = _make_wiki(tmp_path)
-    assert {"excluded_schematic", "excluded_imaging", "excluded_wet_lab"} <= VALID_EVIDENCE_TIERS
-    assert EXCLUDED_EVIDENCE_TIERS == frozenset({"excluded_wet_lab", "excluded_schematic", "excluded_imaging"})
+    assert {"excluded_schematic", "excluded_imaging", "excluded_wet_lab", "excluded_external_cohort"} <= VALID_EVIDENCE_TIERS
+    assert EXCLUDED_EVIDENCE_TIERS == frozenset({"excluded_wet_lab", "excluded_schematic", "excluded_imaging", "excluded_external_cohort"})
 
     wf_path = cfg.wiki_root / "methods/demo-wf.md"
     write_page(
@@ -217,9 +217,11 @@ def test_panel_manifest_supports_excluded_schematic_imaging_and_atomic_fields(tm
         assert any("meta.json" in e for e in panel_manifest_errors(cfg, wf_path))
     meta_path.write_text('{"figures": []}', encoding="utf-8")
     assert any("fig01" in e for e in panel_manifest_errors(cfg, wf_path))
-    meta_path.write_text('{"figures": [{"slug": "fig01", "replica": "fig01.png"}]}', encoding="utf-8")
+    meta_path.write_text('{"figures": [{"slug": "fig01", "panels": [], "replica": "fig01.png"}]}', encoding="utf-8")
     assert any("fig01" in e for e in panel_manifest_errors(cfg, wf_path))
     (gallery / "fig01.png").touch()
+    assert any("面板集合不一致" in e for e in panel_manifest_errors(cfg, wf_path))
+    meta_path.write_text('{"figures": [{"slug": "fig01", "panels": ["B"], "replica": "fig01.png"}]}', encoding="utf-8")
     assert panel_manifest_errors(cfg, wf_path) == []
     stats = summarize_panel_manifest(manifest)
     assert stats["excluded_schematic"] == 1

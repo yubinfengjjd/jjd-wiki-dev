@@ -221,12 +221,7 @@ export function filterAnalysisMethods(
       if (!matchesDomain) return false;
     }
     if (selected.purpose && !(meta.purposes ?? []).includes(selected.purpose)) return false;
-    if (query) {
-      const haystack = [meta.id, meta.title, meta.summary ?? '', ...(meta.purposes ?? []),
-        ...(meta.data_domains ?? []), ...(meta.keywords ?? []), ...(meta.tags ?? []),
-        ...(meta.inputs ?? []), ...(meta.outputs ?? [])].join(' ').toLowerCase();
-      if (!haystack.includes(query)) return false;
-    }
+    if (query && !matchesMethodQuery(meta, query, page.implementation_status)) return false;
     seen.add(page.path);
     return true;
   });
@@ -354,14 +349,27 @@ export function methodBrowseKind(query = ''): MethodBrowseKind {
   if (value === 'all' || value === 'analysis' || value === 'workflow' || value === 'technical') return value;
   return params.has('domain') || params.has('purpose') ? 'analysis' : 'all';
 }
-export function matchesMethodQuery(meta: MethodMeta, query: string): boolean {
+export function matchesMethodQuery(
+  meta: MethodMeta,
+  query: string,
+  statuses: ImplementationStatus[] = [],
+): boolean {
+  const statusById = new Map(statuses.map(status => [status.id, status]));
+  const dependencies = (meta.implementations ?? []).flatMap((implementation) => {
+    const runtime = statusById.get(implementation.id)?.runtime;
+    if (runtime?.declared) {
+      return Object.values(runtime.required_packages ?? {}).flat();
+    }
+    return implementation.dependencies;
+  });
   const words = [meta.id, meta.title, meta.summary ?? '', ...(meta.aliases ?? []),
     ...(meta.purposes ?? []), ...(meta.tags ?? []), ...(meta.keywords ?? []),
     ...(meta.data_domains ?? []), ...(meta.data_domains ?? []).map(d => DATA_DOMAIN_LABEL[d] ?? d),
     ...(meta.inputs ?? []), ...(meta.outputs ?? []),
     ...(meta.cite ?? []), ...(meta.implementations ?? []).flatMap(i => [
-      i.id, i.title, i.entrypoint, i.language, i.modality ?? '', i.source_paper ?? '', ...i.dependencies,
-    ])];
+      i.id, i.title, i.entrypoint, i.language, i.modality ?? '', i.source_paper ?? '',
+    ]), ...dependencies,
+  ];
   const text = words.join(' ').toLowerCase();
   return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => text.includes(word));
 }

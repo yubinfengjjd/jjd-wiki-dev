@@ -671,6 +671,8 @@ def lint_manifest(asset: Path, entry_id: str, kind: str) -> list[str]:
             return [f'{kind} {entry_id}: ' + issue for issue in issues]
         return []
     findings = []
+    declared_without_evidence: list[str] = []
+    declared_not_run: list[str] = []
     facts = runtime_facts(asset, entry_id, kind)
     items = ([facts['implementations'][key] for key in facts['implementations']]
              if kind == 'method' else [facts])
@@ -680,10 +682,20 @@ def lint_manifest(asset: Path, entry_id: str, kind: str) -> list[str]:
         if item['mode'] == 'bundle':
             findings.append(f'{kind} {entry_id} / {iid}: 仍需完整来源库（bundle），不独立')
         elif item['mode'] == 'standalone' and portability['state'] == 'declared':
-            findings.append(f'{kind} {entry_id} / {iid}: 独立声明尚无独立性证据')
+            declared_without_evidence.append(str(iid))
         elif item['mode'] == 'standalone' and portability['state'] == 'not_run':
-            findings.append(f'{kind} {entry_id} / {iid}: 独立声明未运行（not_run）')
+            declared_not_run.append(str(iid))
         elif item['mode'] == 'standalone' and portability['state'] in ('stale', 'invalid'):
             findings.append(f'{kind} {entry_id} / {iid}: 独立性证据 {portability["state"]}'
                             + (': ' + '; '.join(portability.get('issues') or []) if portability.get('issues') else ''))
+    if declared_without_evidence:
+        findings.append(
+            f'{kind} {entry_id}: 独立声明尚无独立性证据 '
+            f'（{len(declared_without_evidence)} 个实现：{", ".join(declared_without_evidence)}）'
+        )
+    if declared_not_run:
+        findings.append(
+            f'{kind} {entry_id}: 独立声明未运行（not_run） '
+            f'（{len(declared_not_run)} 个实现：{", ".join(declared_not_run)}）'
+        )
     return findings

@@ -149,6 +149,26 @@ def _write_tpl(
 def _write_manifest(cfg: Config, payload: dict) -> Path:
     wf_dir = cfg.wiki_root / "methods/wf-paper"
     wf_dir.mkdir(parents=True, exist_ok=True)
+    if payload.get("schema_version") == 2 and any(
+        not str(item.get("evidence_tier") or "").startswith("excluded_")
+        for item in payload.get("panels") or [] if isinstance(item, dict)
+    ):
+        payload = dict(payload)
+        payload.setdefault("gallery_entry", "wf-paper-gallery")
+        by_slug: dict[str, list[str]] = {}
+        for item in payload.get("panels") or []:
+            if not isinstance(item, dict) or str(item.get("evidence_tier") or "").startswith("excluded_"):
+                continue
+            slug = str(item.get("figure_slug") or str(item.get("panel_key") or "fig01").split("/", 1)[0])
+            letter = str(item.get("panel_letter") or str(item.get("panel_key") or "").rsplit("/", 1)[-1])
+            by_slug.setdefault(slug, []).append(letter[-1:].upper())
+        gdir = cfg.gallery_root / payload["gallery_entry"]
+        gdir.mkdir(parents=True, exist_ok=True)
+        (gdir / "fig01.png").write_bytes(b"fixture")
+        (gdir / "meta.json").write_text(json.dumps({
+            "figures": [{"slug": slug, "panels": letters, "replica": "fig01.png"}
+                        for slug, letters in by_slug.items()],
+        }), encoding="utf-8")
     mpath = wf_dir / "panel-manifest.yaml"
     mpath.write_text(yaml.safe_dump(payload, allow_unicode=True), encoding="utf-8")
     if payload.get("schema_version") == 2 and not (wf_dir / "method-manifest.yaml").is_file():

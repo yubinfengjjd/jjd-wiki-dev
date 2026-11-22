@@ -310,7 +310,7 @@ export function MethodsView({ data, query = '' }: { data: AppData; query?: strin
     (kind === 'all' || p.meta.method_kind === kind)
     && (!selection.domain || domainsForMeta(p.meta).includes(selection.domain) || p.meta.tags.includes(selection.domain))
     && !selection.purpose
-    && matchesMethodQuery(p.meta, search),
+    && matchesMethodQuery(p.meta, search, p.implementation_status),
   );
 
   const fallbackAnalysisPages = useMemo(

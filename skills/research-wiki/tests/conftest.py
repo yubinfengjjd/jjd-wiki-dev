@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
-DEV_ROOT = SKILL_ROOT.parents[1]
+DEV_ROOT = SKILL_ROOT.parents[2]
 TAXONOMY_SOURCE = next((path for path in (DEV_ROOT / 'docs/scenario_taxonomy.yaml',
                                        DEV_ROOT / 'spec/scenario_taxonomy.yaml',
                                        SKILL_ROOT / 'assets/scenario_taxonomy.json') if path.is_file()),
@@ -381,8 +381,34 @@ def workspace(tmp_path):
     gallery = tmp_path / "gallery"
     # Every test copies the gallery; skip the article page, comparison sheet and vector exports
     # (~17 MB of the 20 MB) that no test reads.
-    shutil.copytree(DEV_ROOT / "test-gallery", gallery, ignore=shutil.ignore_patterns(
-        "article_images", "*.html", "compare", "source_crop", "__pycache__", "*.svg", "*.pdf"))
+    fixture_root = DEV_ROOT / "test-gallery"
+    if fixture_root.is_dir():
+        shutil.copytree(fixture_root, gallery, ignore=shutil.ignore_patterns(
+            "article_images", "*.html", "compare", "source_crop", "__pycache__", "*.svg", "*.pdf"))
+    else:
+        entry = gallery / "2026-08-17-shap-feature-mechanism/figures/fig01-shap-a-f"
+        entry.mkdir(parents=True)
+        (entry / "output").mkdir()
+        tiny_png = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00"
+                    b"\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82")
+        (entry / "thumb.png").write_bytes(tiny_png)
+        (entry / "source.png").write_bytes(tiny_png)
+        (entry / "meta.json").write_text(json.dumps({
+            "id": ENTRY_ID,
+            "status": "pending",
+            "version": 1,
+            "language": "python",
+            "figure": {"label": "SHAP feature mechanism", "panel_map": {
+                "A": "bar", "B": "beeswarm", "C": "radial_bar",
+                "D": "bar", "E": "beeswarm", "F": "radial_bar",
+            }},
+            "files": {"source_image": "source.png"},
+            "post": {"title": "Fixture", "account": "fixture", "publish_date": "2026-08-17", "url": "https://example.invalid"},
+            "data_provenance": "isolated fixture",
+            "code_provenance": "isolated fixture",
+            "scenarios": {"primary": [], "secondary": [], "free": []},
+        }, ensure_ascii=False), encoding="utf-8", newline="\n")
     path = gallery / "2026-08-17-shap-feature-mechanism/figures/fig01-shap-a-f/meta.json"
     meta = json.loads(path.read_text(encoding="utf-8"))
     meta["figure"]["panel_map"] = {"A": "bar", "B": "beeswarm", "C": "radial_bar",

@@ -31,6 +31,7 @@ _EMPTY_STATS = {
     "excluded_wet_lab": 0,
     "excluded_schematic": 0,
     "excluded_imaging": 0,
+    "excluded_external_cohort": 0,
     "excluded_total": 0,
     "computed": 0,
     "templates": 0,

@@ -23,6 +23,7 @@ const EVIDENCE_BADGE: Record<string, { label: string; className: string }> = {
   excluded_schematic: { label: '示意图已排除', className: 'evidence-tier-badge tier-excluded' },
   excluded_wet_lab: { label: '湿实验已排除', className: 'evidence-tier-badge tier-excluded' },
   excluded_imaging: { label: '显微影像已排除', className: 'evidence-tier-badge tier-excluded' },
+  excluded_external_cohort: { label: '外部队列已排除', className: 'evidence-tier-badge tier-excluded' },
 };
 
 export function evidenceBadgeMeta(tier: string): { label: string; className: string } {
@@ -527,7 +528,7 @@ export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
           <span className="paper-stat-pill original">实测/补表 {detail.stats.original_table}</span>
           <span className="paper-stat-pill proxy">代理重算 {detail.stats.proxy}</span>
           <span className="paper-stat-pill excluded">
-            已排除 {detail.stats.excluded_total}（湿实验 {detail.stats.excluded_wet_lab} · 示意图 {detail.stats.excluded_schematic} · 影像 {detail.stats.excluded_imaging}）
+            已排除 {detail.stats.excluded_total}（湿实验 {detail.stats.excluded_wet_lab} · 示意图 {detail.stats.excluded_schematic} · 影像 {detail.stats.excluded_imaging} · 外部队列 {detail.stats.excluded_external_cohort}）
           </span>
           <span className="paper-stat-pill templates">提炼通用模板 {detail.stats.templates}</span>
         </div>

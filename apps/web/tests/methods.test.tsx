@@ -9,7 +9,7 @@ import { matchNextResponse, resolvePlaybookQueryState } from '../src/views/Playb
 import { Flow } from '../src/flow';
 import { api, pageCache } from '../src/api';
 import { CodeBranchList } from '../src/CodeViewer';
-import { conditionFacts, filterAnalysisMethods, normalizeMethodSelection, packageFacts, parseMethodQuery, purposeOptionsFor } from '../src/methods';
+import { conditionFacts, filterAnalysisMethods, matchesMethodQuery, normalizeMethodSelection, packageFacts, parseMethodQuery, purposeOptionsFor } from '../src/methods';
 import { parseRoute } from '../src/route';
 
 const REAL_TAXONOMY = {
@@ -430,6 +430,18 @@ check('search and empty results stay explicit with a return-to-all link', () => 
   const empty = renderToStaticMarkup(<MethodsView data={taxData()} query="?q=no-such-method" />);
   assert.ok(empty.includes('没有匹配的方法'));
   assert.ok(empty.includes('href="#/methods"'));
+});
+check('method query uses declared runtime packages in local fallback mode', () => {
+  const meta = {
+    ...REAL_PAGES[0].meta,
+    implementations: [{ ...REAL_PAGES[0].meta.implementations[0], dependencies: ['legacy-name'] }],
+  };
+  const statuses = [{
+    id: 'scp-qc', title: 'SCP RunCellQC 封装', state: 'verified', scope: '',
+    runtime: { declared: true, required_packages: { R: ['SCP'] } },
+  }] as any;
+  assert.equal(matchesMethodQuery(meta, 'SCP', statuses), true);
+  assert.equal(matchesMethodQuery(meta, 'legacy-name', statuses), false);
 });
 check('technical and workflow material stays out of analysis filtering', () => {
   const paths = filterAnalysisMethods(taxPages, taxonomy, { domain: '', purpose: '', q: '' }).map(p => p.path);

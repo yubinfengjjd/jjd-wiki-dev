@@ -614,8 +614,9 @@ def lint(config: Config, ci: bool = False) -> list[str]:
                     report('WARN', path, f"实现 {item['id']}：{item['state']}；当前不能推荐执行")
                 runtime = item.get('runtime') or {}
                 if runtime.get('declared') and runtime.get('dependency_match') is False:
-                    report('WARN', path, f"实现 {item['id']}：页面 dependencies 与 runtime.json 不一致，"
-                                          "展示以 runtime.json 为准")
+                    report('ERROR' if meta.get('status') == 'ready' else 'WARN', path,
+                           f"实现 {item['id']}：页面 dependencies 与 runtime.json 不一致，"
+                           "展示以 runtime.json 为准")
             from .runtime_contract import lint_manifest
             for message in lint_manifest(path.with_suffix(''), path.stem, 'method'):
                 report('WARN', path, message)
