@@ -467,6 +467,40 @@ def test_list_method_hubs_filters_canonical_domains_legacy_tags_purposes_and_que
         assert [m["id"] for m in r_q.json()["methods"]] == ["survival-prognosis-analysis"]
 
 
+def test_matches_query_indexes_implementations_and_dependencies():
+    from rwiki.method_hub import _matches_query
+
+    hub = {
+        "id": "gene-set-scoring",
+        "title": "基因集与通路签名打分",
+        "summary": "单细胞通路与代谢通量分析",
+        "tags": ["单细胞分析"],
+        "keywords": ["AUCell"],
+        "data_domains": ["single-cell"],
+        "data_domain_labels": ["单细胞转录组"],
+        "purposes": ["差异与功能分析"],
+        "inputs": [],
+        "outputs": [],
+        "implementations": [
+            {
+                "id": "scfea-gnn-flux",
+                "title": "scFEA 代谢流神经推断",
+                "entrypoint": "code/scfea_gnn_flux.py:run_scfea_gnn_flux",
+                "language": "Python",
+                "modality": "scRNA-seq",
+                "source_paper": "2026-li-pdac-lmic",
+                "dependencies": ["torch", "pandas"],
+            }
+        ],
+        "attached_visualizations": {"curated": [], "render_bridged": [], "object_compatible": []},
+        "reference_recipes": [],
+    }
+    assert _matches_query(hub, "scFEA")
+    assert _matches_query(hub, "代谢流")
+    assert _matches_query(hub, "torch")
+    assert not _matches_query(hub, "nonexistent_algo_xyz")
+
+
 def test_single_method_hub_attached_viz_semantic_boundary_bridges_and_recipes(hub_env):
     cfg, _, _ = hub_env
     # Resolve via canonical ID AND via legacy alias

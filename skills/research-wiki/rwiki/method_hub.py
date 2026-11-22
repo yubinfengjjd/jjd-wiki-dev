@@ -706,6 +706,15 @@ def _matches_query(method_hub: dict, query: str) -> bool:
     if not words:
         return True
     viz = method_hub["attached_visualizations"]
+    impl_parts: list[str] = []
+    for impl in method_hub.get("implementations") or []:
+        if not isinstance(impl, dict):
+            continue
+        for key in ("id", "title", "entrypoint", "language", "modality", "source_paper"):
+            val = impl.get(key)
+            if isinstance(val, str) and val:
+                impl_parts.append(val)
+        impl_parts.extend(str(d) for d in (impl.get("dependencies") or []) if isinstance(d, str) and d)
     parts = [
         method_hub["id"],
         method_hub["title"],
@@ -717,6 +726,7 @@ def _matches_query(method_hub: dict, query: str) -> bool:
         *method_hub["purposes"],
         *method_hub["inputs"],
         *method_hub["outputs"],
+        *impl_parts,
         *(item["id"] for item in viz["curated"]),
         *(item["title"] for item in viz["curated"]),
         *(item["id"] for item in viz["render_bridged"]),
