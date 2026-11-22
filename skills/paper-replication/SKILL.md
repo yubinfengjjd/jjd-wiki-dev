@@ -14,11 +14,15 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
 3. **作者开源仓库优先核对（只读起手）**：解析时自动追踪 `Data/Code Availability` 中的 GitHub/GitLab/Zenodo 仓库；先只读检查 `README`、许可证、依赖清单与脚本对应关系，再按 `research-wiki` 契约函数化提取，不直接盲跑未审阅的整库脚本。
 4. **先查重再建项**：每条分析步骤与每张目标图面板必须先过 `rwiki find` 与 `rwiki check-dup`；共同分析归并进既有 26 个规范方法家族或补其分支，不另立重复方法或重复单图模板。
 5. **严禁散落临时代码与产物**：所有本地工程脚本必须按编号写入 `<sources_root>/papers/<paper_id>/src/`，严禁把临时调试脚本（如 `chk.R`、`a.py`）留在仓库根目录或桌面；每次任务收口运行 `rwiki clean` 核查。
-6. **1:1 视觉忠实度硬边界（严禁“出图就算”）**：
-   - **配色精确锁定**：出图前必须从 `upstream_repo/` 源码与原图 PNG（`sample_palette.py` / 像素采样）提取精确 Hex 色值与渐近色标，**严禁**凭空套用无关默认色盘（如随手用 `Set2`/`Dark 3`）。
-   - **整图与面板比例 1:1 锁定**：先量取原图宽高比与各 Panel (`A/B/C/...`) 栅格面积占比，精确匹配 `patchwork` `widths`/`heights`、图例停靠位置与边距（整图尺寸偏差控制在 `±5%` 内）。
-   - **图元与流形真实感一致**：相关性矩阵必须与原图一致（如 `corrplot` 全矩阵 + 聚类黑框，不能简化成单列条）；降维散点必须呈现连续密集细胞云团（禁止生成彼此孤立的散点团块）；图框、箭头坐标轴与字号对齐原图。
-   - **一步一跑 + 逐图打回制**：低配置机器必须**单进程串行渲染**（每次只跑 1 个脚本并即时 `gc()` 释放内存）；每张图完成后立刻目视核查 `side_by_side.png`（原图 vs 复刻图并排），**有一项不像立即打回重修，全部 1:1 过关后方能入库**。
+6. **1:1 视觉忠实度与数据真实性硬红线（严禁“出图就算”与“伪图型/死色带”）**：
+   - **逐 Panel 图型锁定（严禁图型降级或偷换）**：写绘图代码前必须按原图逐字母 Panel 锁定不可妥协的图元类型与原生绘图包——原文是和弦图（CellChat Chord）禁止降级为条形图；原文是 Sequence Motif Logo（`ggseqlogo`/`logomaker` 比例堆叠字母）禁止降级为普通柱状图；原文是树状图+连续细胞热图（`ComplexHeatmap`/`pheatmap`）禁止降级为无树状图粗糙马赛克；原文是分块热图带左侧分类色带与分块间隙禁止合并成无色带单块；原文是分组带左侧彩色竖条与组内渐变色条形图禁止画成无竖条平色柱子；原文是 Monocle2 DDRTree 树形分叉禁止用折线三角形冒充；原文是全矩阵相关性圆点+黑框禁止简化成单列条。
+   - **Panel 字母 100% 完整性守恒（严禁静默删减、强行合并或数据重复冒充）**：主图与附图的每一个字母 Panel（如 `S3 A–L`、`S5 A–J`、`S8 C/D`）必须 100% 对齐。凡因外部独立队列（如免疫治疗队列/泛癌多队列）在本机不可得而无法计算的子面板，**严禁静默删去、严禁强行合并两个独立 Panel（如把 C/D 合并成 C-D）、严禁拿无关指标顶包或把同一份结果表复制画两遍冒充两个不同基因/队列**；必须显式登记为 `excluded_external_cohort` 并在整图对应槽位清晰标出原因。
+   - **严禁伪统计公式与绘图前置数据真实性断言**：
+     1. 严禁任何“按比例硬凑数字”的伪统计代码（如 `n_inter = len(sig)//2` 凑 Venn 交集数），所有统计数必须由真实数据交集/检验直接算出；
+     2. 小样本抽样（`00_sample_data`）必须执行**「原文重点展示基因非零表达保底抽样」**；
+     3. 绘图脚本入图前必须执行自动化数据断言——热图每一行方差必须 `> 0`（拦截全零/常数基因渲染出的纯色“死色带”）、小提琴图展示基因不得全零扁平、多子图对照系列不得完全重复、多 panel GSEA leading-edge 注释不得雷同，触发断言即停机修数据，严禁带病出图。
+   - **配色与版面比例 1:1 锁定**：出图前必须从 `upstream_repo/` 源码与原图 PNG 采样精确 Hex 色值与渐近色标，匹配各 Panel 面积占比、色条/图例完整性、文字不截断与零标签重叠（整图尺寸偏差 `±5%` 内）。
+   - **一步一跑 + 100% 全图逐 Panel 五项并排审查表（禁止只抽查部分主图）**：低配置机器单进程串行渲染；**所有主图 + 所有附图**的每一个计算 Panel 均须通过 Coordinator 亲自目视并排审查（`side_by_side.png`），逐格核查 5 项硬指标——① 图型与原生包风格一致、② Panel 字母数与分块结构完整、③ 数据真实（无全零死色带、无重复系列、无硬凑数）、④ 色条/分组色带/图例齐全、⑤ 无文字截断与碰撞重叠——**任一 Panel 不合格立即打回重修，全部 100% PASS 后方能写入 `gallery/`**。
 7. **禁止复刻非计算示意图/纯显微影像（`excluded_schematic` / `excluded_imaging`）**：
    - 凡属研究设计流程图、机制通路卡通图（如 Fig. 1A 队列流程示意）一律标注 `excluded_schematic`，纯显微/IHC/mIF 影像一律标注 `excluded_imaging`，与湿实验（`excluded_wet_lab`）并列排除，严禁硬画矢量示意图或为其新建通用绘图模板。
 8. **真实数据 `example/`、Schema v2 硬门禁与 Output Slot 3 条硬门禁（v5.6+）**：
@@ -87,8 +91,8 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
 - **Figure Subagent**：调用 `sci-figure-replica` 对全量选定 Main + Supplementary 数据图的每个可复刻 Panel 做 1:1 复刻，开发源码放在 `src/figures/`；优先 `rwiki check-dup` 复用已有 `templates/`，对缺口图型或不同顶刊风格通过 `rwiki scaffold-template <短slug> --native --primary-method <规范方法id>` 建成独立绘图模板（`verify-template` 实跑通过），并用 `patchwork`/`matplotlib` 生成整图拼图与对比图。
 - **Coordinator 自审门禁（发布前必过）**：
   1. 对照正文 + 附加材料核查参数、随机种子、`scale_down_boundary` 声明与 `step_supp_map.json`；
-  2. 亲自看图审查每张 `side_by_side.png` 与整图拼图对比图；
-  3. 运行 `rwiki check-dup`、`rwiki check-entry <id>`、`rwiki lint`（必须 0 ERROR）及 `rwiki clean` 清理临时残留。
+  2. 对**全部主图与全部附图**的每一个字母 Panel 亲自看 `side_by_side.png` 并完成五项逐 Panel 红线核查（图型一致无降级、Panel 完整无静默删减/合并、数据真实无全零死色带无重复无硬凑公式、色条图例分组色带齐全、无文字截断重叠），0 抽查、0 蒙混，任何单项未过立即打回；
+  3. 运行 `rwiki check-dup`、`rwiki check-entry <id>`、`rwiki lint`（必须 0 ERROR）、`rwiki clean`，并实测线上 `/api/papers/{id}`、`/api/pages` 与 `/api/method-hubs?q=<中英文关键算法名>`。
 
 ### 阶段 5：知识库全闭环沉淀（Publish + Templates + Method Relations + Composable Decision Tree）
 

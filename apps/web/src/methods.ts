@@ -355,9 +355,13 @@ export function methodBrowseKind(query = ''): MethodBrowseKind {
   return params.has('domain') || params.has('purpose') ? 'analysis' : 'all';
 }
 export function matchesMethodQuery(meta: MethodMeta, query: string): boolean {
-  const words = [meta.id, meta.title, meta.summary ?? '', ...(meta.purposes ?? []),
-    ...(meta.tags ?? []), ...(meta.keywords ?? []), ...(meta.cite ?? []),
-    ...(meta.implementations ?? []).flatMap(i => [i.id, i.title, i.entrypoint, ...i.dependencies])];
+  const words = [meta.id, meta.title, meta.summary ?? '', ...(meta.aliases ?? []),
+    ...(meta.purposes ?? []), ...(meta.tags ?? []), ...(meta.keywords ?? []),
+    ...(meta.data_domains ?? []), ...(meta.data_domains ?? []).map(d => DATA_DOMAIN_LABEL[d] ?? d),
+    ...(meta.inputs ?? []), ...(meta.outputs ?? []),
+    ...(meta.cite ?? []), ...(meta.implementations ?? []).flatMap(i => [
+      i.id, i.title, i.entrypoint, i.language, i.modality ?? '', i.source_paper ?? '', ...i.dependencies,
+    ])];
   const text = words.join(' ').toLowerCase();
   return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => text.includes(word));
 }
