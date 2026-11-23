@@ -269,6 +269,25 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
                         errors.append(
                             f"panel-manifest.yaml panels[{idx}] template_disposition=reuse_identical 时必须声明非空字符串 disposition_note"
                         )
+                    desc_l = str(item.get("description") or "").casefold()
+                    tid_l = (tid or "").casefold()
+                    if desc_l and tid_l:
+                        if "scatter" in desc_l and not any(k in desc_l for k in ("chord", "ring", "circos")):
+                            if any(k in tid_l for k in ("ring", "chord", "circos")):
+                                errors.append(
+                                    f"panel-manifest.yaml panels[{idx}] 跨图型错归：散点图面板不得 reuse_identical 复用环形/弦图模板 ({tid})"
+                                )
+                        if ("slopegraph" in desc_l or "slope" in desc_l) and "stacked" not in desc_l:
+                            if "stacked-prop-bar" in tid_l or "count-bar" in tid_l:
+                                errors.append(
+                                    f"panel-manifest.yaml panels[{idx}] 跨图型错归：斜率图面板不得 reuse_identical 复用堆叠柱状模板 ({tid})"
+                                )
+                        for geom_kw in ("radar", "ternary", "venn", "upset", "forest"):
+                            if geom_kw in desc_l and geom_kw not in tid_l:
+                                if any(k in tid_l for k in ("boxplot", "violin", "stacked-prop-bar")):
+                                    errors.append(
+                                        f"panel-manifest.yaml panels[{idx}] 跨图型错归：{geom_kw} 面板不得 reuse_identical 复用基础模板 ({tid})"
+                                    )
                 elif disp == "paper_specific_only":
                     if tid is not None:
                         errors.append(
@@ -432,7 +451,35 @@ def manifest_facts_lines(config: Config, method_path: Path | str) -> list[str]:
         parts.append(f"剔除示意图 {stats['excluded_schematic']}")
     if stats["excluded_imaging"]:
         parts.append(f"剔除显微影像 {stats['excluded_imaging']}")
+    if stats["excluded_external_cohort"]:
+        parts.append(f"剔除外部队列 {stats['excluded_external_cohort']}")
     return [
         f"- 面板覆盖清单：{stats['figures']} 张图 / {stats['panels']} 条面板条目"
         f"（{'、'.join(parts)}），引用 {stats['templates']} 套去重模板"
     ]
+
+
+def panel_manifest_warnings(config: Config, method_path: Path | str) -> list[str]:
+    """Return non-fatal intake-quality warnings for `panel-manifest.yaml` (v5.9)."""
+    mpath = manifest_path_for(config, method_path)
+    if not mpath.is_file():
+        return []
+    try:
+        data = load_panel_manifest(mpath)
+    except WikiError:
+        return []
+    schema_version = data.get("schema_version")
+    if not (isinstance(schema_version, int) and not isinstance(schema_version, bool) and schema_version >= 2):
+        return []
+    panels = [p for p in (data.get("panels") or []) if isinstance(p, dict)]
+    computed = [p for p in panels if p.get("evidence_tier") not in EXCLUDED_EVIDENCE_TIERS]
+    if len(computed) < 20:
+        return []
+    reused = sum(1 for p in computed if p.get("template_disposition") == "reuse_identical")
+    ratio = reused / len(computed)
+    if ratio > 0.80:
+        return [
+            f"panel-manifest.yaml 过度复用告警：reuse_identical 占比 {ratio:.0%}（{reused}/{len(computed)} > 80%），"
+            "请逐面板核查是否漏提炼可独立复用的复合多轨图或顶刊 style_tier: variant 模板"
+        ]
+    return []

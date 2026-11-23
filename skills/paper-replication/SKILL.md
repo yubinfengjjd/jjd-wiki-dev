@@ -14,19 +14,25 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
 3. **作者开源仓库优先核对（只读起手）**：解析时自动追踪 `Data/Code Availability` 中的 GitHub/GitLab/Zenodo 仓库；先只读检查 `README`、许可证、依赖清单与脚本对应关系，再按 `research-wiki` 契约函数化提取，不直接盲跑未审阅的整库脚本。
 4. **先查重再建项**：每条分析步骤与每张目标图面板必须先过 `rwiki find` 与 `rwiki check-dup`；共同分析归并进既有 26 个规范方法家族或补其分支，不另立重复方法或重复单图模板。
 5. **严禁散落临时代码与产物**：所有本地工程脚本必须按编号写入 `<sources_root>/papers/<paper_id>/src/`，严禁把临时调试脚本（如 `chk.R`、`a.py`）留在仓库根目录或桌面；每次任务收口运行 `rwiki clean` 核查。
-6. **1:1 视觉忠实度与数据真实性硬红线（严禁“出图就算”与“伪图型/死色带”）**：
-   - **逐 Panel 图型锁定（严禁图型降级或偷换）**：写绘图代码前必须按原图逐字母 Panel 锁定不可妥协的图元类型与原生绘图包——原文是和弦图（CellChat Chord）禁止降级为条形图；原文是 Sequence Motif Logo（`ggseqlogo`/`logomaker` 比例堆叠字母）禁止降级为普通柱状图；原文是树状图+连续细胞热图（`ComplexHeatmap`/`pheatmap`）禁止降级为无树状图粗糙马赛克；原文是分块热图带左侧分类色带与分块间隙禁止合并成无色带单块；原文是分组带左侧彩色竖条与组内渐变色条形图禁止画成无竖条平色柱子；原文是 Monocle2 DDRTree 树形分叉禁止用折线三角形冒充；原文是全矩阵相关性圆点+黑框禁止简化成单列条。
-   - **Panel 字母 100% 完整性守恒（严禁静默删减、强行合并或数据重复冒充）**：主图与附图的每一个字母 Panel（如 `S3 A–L`、`S5 A–J`、`S8 C/D`）必须 100% 对齐。凡因外部独立队列（如免疫治疗队列/泛癌多队列）在本机不可得而无法计算的子面板，**严禁静默删去、严禁强行合并两个独立 Panel（如把 C/D 合并成 C-D）、严禁拿无关指标顶包或把同一份结果表复制画两遍冒充两个不同基因/队列**；必须显式登记为 `excluded_external_cohort` 并在整图对应槽位清晰标出原因。
+6. **1:1 视觉忠实度与数据真实性硬红线（严禁“出图就算”、“形似神不似”与“伪图型/死色带”）**：
+   - **原生绘图包调查先行 + 逐 Panel 图型锁定（严禁图型降级或偷换）**：写绘图代码前必须先核查 `upstream_repo/` 源码与原图视觉指纹，逐字母 Panel 查明原作者使用的原生专用包（如 `GseaVis::gseaNb`、`ggradar`、`CellChat::netAnalysis_signalingRole_scatter`/`netVisual_bubble`、`UpSetR::upset`、`ggVennDiagram`、`ggtern`、`ggh4x`、`scRNAtoolVis::jjVolcano`、`ggridges`、`ComplexHeatmap`、`circlize`），凡属专用包绘制必须优先调用原生包，非专用包绘制则直接 1:1 几何复刻；严禁和弦图降级条形图、Motif Logo 降级柱状图、树状图热图降级无树马赛克、分块间隙热图合并成单块、Monocle2/Slingshot 轨迹用折线冒充、全矩阵气泡黑框简化成单列条。
+   - **逐 Panel 几何宽窄、面积占比与内部比例 1:1 测量锁定（`Panel BBox Lock`）**：整图宽高比误差收紧至 **`≤ ±3%`**；写代码前必须从原图 PNG 实测各行高比、各列宽比及每个 Panel 的 Bounding-Box 占比（允许偏差 `≤ ±8%`）后精确写入 `patchwork::plot_layout(widths = ..., heights = ...)` / `cowplot` 坐标，并锁定内部坐标系比例（UMAP/空转强制 `coord_fixed()` 与紧致分位裁剪、热图单元格保持原图方/扁格长宽比、箱线/小提琴宽度与组间距一致），严禁凭感觉估宽窄导致子图被拉扁或挤窄。
+   - **字体族、字重、相对字号与描边线宽 1:1 锁定（`Typography & Stroke Parity`）**：必须 1:1 匹配原图字体族（例如 *JTM*/部分医学期刊主图使用衬线粗体 `Times New Roman`/`serif`，*Nature/Cell* 常用无衬线 `Arial`/`sans`）、斜体统计符号（*P* / *R*）、粗体字号层级（Panel 左上角粗体字母、主标题、轴标题、刻度与图例的相对视觉字号比例），以及轴线、外框线、箱体/小提琴描边、散点黑边（`shape=21, stroke`）、热图白/黑分隔线、虚线参考线的相对描边粗细，禁止出现“原图粗大醒目、复刻版细字发虚”。
+   - **逐 Panel 吸管级精确配色锁定（`Per-Panel Eyedropper Hex Lock`）**：除全局分类色板外，必须直接从原图对应 Panel 区域像素采样精确 Hex 与连续色标端点（low/mid/high 与渐变方向）、背景底色（纯白 / 淡蓝圆盘 `#EBF2F7` / 纯黑 `#000004`）和分节标题横幅底色，严禁跨图套用近似色或把原图粉红/绿红点阵擅自画成蓝灰色。
+   - **Panel 字母 100% 完整性守恒（严禁静默删减、强行合并或数据重复冒充）**：主图与附图的每一个字母 Panel（如 `S3 A–L`、`S5 A–J`、`S10 A–N`）必须 100% 对齐。凡因外部独立队列/登录受控数据集（如 ImmPort / dbGaP / 泛癌外部队列）在本机不可得而无法计算的子面板，**严禁静默删去、严禁强行合并两个独立 Panel、严禁拿无关指标顶包或把同一切片/结果表复制画两遍冒充两个不同队列**；必须显式登记为 `excluded_external_cohort` 并在整图对应槽位清晰标出原因。
    - **严禁伪统计公式与绘图前置数据真实性断言**：
      1. 严禁任何“按比例硬凑数字”的伪统计代码（如 `n_inter = len(sig)//2` 凑 Venn 交集数），所有统计数必须由真实数据交集/检验直接算出；
      2. 小样本抽样（`00_sample_data`）必须执行**「原文重点展示基因非零表达保底抽样」**；
      3. 绘图脚本入图前必须执行自动化数据断言——热图每一行方差必须 `> 0`（拦截全零/常数基因渲染出的纯色“死色带”）、小提琴图展示基因不得全零扁平、多子图对照系列不得完全重复、多 panel GSEA leading-edge 注释不得雷同，触发断言即停机修数据，严禁带病出图。
-   - **配色与版面比例 1:1 锁定**：出图前必须从 `upstream_repo/` 源码与原图 PNG 采样精确 Hex 色值与渐近色标，匹配各 Panel 面积占比、色条/图例完整性、文字不截断与零标签重叠（整图尺寸偏差 `±5%` 内）。
-   - **一步一跑 + 100% 全图逐 Panel 五项并排审查表（禁止只抽查部分主图）**：低配置机器单进程串行渲染；**所有主图 + 所有附图**的每一个计算 Panel 均须通过 Coordinator 亲自目视并排审查（`side_by_side.png`），逐格核查 5 项硬指标——① 图型与原生包风格一致、② Panel 字母数与分块结构完整、③ 数据真实（无全零死色带、无重复系列、无硬凑数）、④ 色条/分组色带/图例齐全、⑤ 无文字截断与碰撞重叠——**任一 Panel 不合格立即打回重修，全部 100% PASS 后方能写入 `gallery/`**。
+   - **一步一跑 + 100% 全图逐 Panel 六维并排审查表（禁止只抽查部分主图）**：低配置机器单进程串行渲染；**所有主图 + 所有附图**的每一个计算 Panel 均须通过 Coordinator 亲自目视并排审查（`side_by_side.png`），逐格核查 6 项硬指标——① 逐 Panel 吸管精确配色、② 整图（`±3%`）与逐 Panel 宽窄比例（`±8%`）、③ 原生包图元结构与坐标系保真、④ 字体族/字重/字号层级与描边线宽对齐、⑤ 数据真实无死色带/无重复/无硬凑、⑥ 零文字截断碰撞与排除边界诚实——**任一 Panel 不合格立即落盘书面返修规范打回重修，全部 100% PASS 后方能写入 `gallery/`**。
 7. **禁止复刻非计算示意图/纯显微影像（`excluded_schematic` / `excluded_imaging`）**：
    - 凡属研究设计流程图、机制通路卡通图（如 Fig. 1A 队列流程示意）一律标注 `excluded_schematic`，纯显微/IHC/mIF 影像一律标注 `excluded_imaging`，与湿实验（`excluded_wet_lab`）并列排除，严禁硬画矢量示意图或为其新建通用绘图模板。
-8. **真实数据 `example/`、Schema v2 硬门禁与 Output Slot 3 条硬门禁（v5.6+）**：
-   - **真实数据 `example/`**：从复刻论文提炼的 `wiki/templates/<slug>/`，其 `example/*.csv` 与 `code/render.*` 必须直接来自该论文对应 Panel 的真实分析/补表数据与精调绘图代码（单文件 `<= 500 KB`，严禁用随机高斯团块或假 H&E 方块应付 `verify-template`）。
+8. **真实数据 `example/`、Schema v2 硬门禁、反懒惰复用与 Output Slot 3 条硬门禁（v5.6+ / v5.9 强化）**：
+   - **真实数据 `example/`**：从复刻论文提炼的 `wiki/templates/<slug>/`，其 `example/*.csv` 与 `code/render.*` 必须直接来自该论文对应 Panel 的真实分析/补表数据与精调绘图代码（单文件 `<= 500 KB`，严禁用随机高斯团块或假 H&E 方块应付 `verify-template`），且必须对齐 `runtime.json` 依赖 SSOT。
+   - **严禁「一刀切懒惰复用（`reuse_identical` 滥用）」与跨图型错归（v5.9 硬标准）**：
+     - `reuse_identical` **仅允许用于**图元结构、多轨组合、坐标映射与顶刊画风**全部与既有模板高度一致**的面板；
+     - 下列 4 类面板**必须提炼为新建 `default` 或 `style_tier: variant` 模板（`paper_variant`）**，严禁偷懒一刀切归给旧模板：① 既有库内尚无该输出槽位的新图型（建 `default`）；② 原论文的**多轨/复合构图**（如顶部+左侧构成条配热图、上方折线配下方对齐热图、双环配斜率图、带 H&E/共表达/镜像云雨的空转卡、2D 分箱马赛克配堆叠边际密度等），严禁降级归给单图旧模板；③ 原论文呈现**显著不同的顶刊视觉变体**（如黑底 KDE+彩色等值线虚线、彩虹光谱密度岭线、`ggh4x` 白色列间距分块热图、带红字高亮与灰网格的 CellChat 气泡图），必须挂入同槽位 `style_tier: variant` 以支持真实课题一键切换画风；④ **严禁跨图型错归**（例如把散点图归给弦图、把双环斜率图归给普通堆叠条，由 `rwiki lint` 静态拦死为 `ERROR`）；
+     - 对计算面板数 `>= 20` 的复刻论文，若 `reuse_identical` 占比 `> 80%`，`rwiki lint` 将自动触发过度复用告警（`WARN`），Coordinator 必须在入库前逐面板复核是否存在漏提炼的复合图与画风变体。
    - **Output Slot 3 条硬门禁（`rwiki lint` 强制校验）**：同一篇论文内部视觉同质的多个 Panel 归并提炼为 **1 套**代表性画风模板，挂入对应的输出槽位 `(primary_method, chart_types[0])`。对包含至少 1 个声明了 `style_tier` 或 `journal_style` 的活跃槽位，必须同时满足：① **禁止孤立 `variant`**（槽位仅有 1 个活跃模板时不得标 `variant`，必须标 `default`）；② **多模板槽位完整性**（槽位有 `>= 2` 个活跃模板时，必须有且仅有 1 个 `default`，且全员均须声明非空 `journal_style` 与合法 `style_tier`）；③ **同槽位主标签对齐**（若 `default` 声明了非空 `tags`，同槽位每个 `variant` 的 `tags` 必须包含 `default.tags[0]`，防止筛选时变体隐身）。
    - **Schema v2 `panel-manifest.yaml` 硬门禁**：每篇复刻论文必须在 `methods/<workflow-id>/` 下产出 `schema_version: 2` 原子级 `panel-manifest.yaml`（`figXX/A`、`sfig03/B` 键）、`code/panels/` 逐计算 Panel 独立可运行 CLI 脚本及 `panel-receipts.json`。对**每一条非排除（`not excluded_*`）计算面板**强制执行：
      - `script_path` 必须非空且在 `methods/<workflow-id>/` 目录内真实存在；

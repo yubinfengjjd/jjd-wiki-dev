@@ -3,7 +3,16 @@ import subprocess
 from pathlib import Path
 
 from .aliases import DIR_TO_TYPE, alias_errors, resolve_page_ref
-from .catalog import LAYOUT_STATUSES, METHOD_STATUSES, STATUSES, TEMPLATE_STATUSES, page_paths, render_index
+from .catalog import (
+    ARCHIVE_INDEX,
+    LAYOUT_STATUSES,
+    METHOD_STATUSES,
+    STATUSES,
+    TEMPLATE_STATUSES,
+    page_paths,
+    render_archive_index,
+    render_index,
+)
 from .config import Config, read_json
 from .errors import WikiError
 from .links import extract_links, resolve
@@ -574,12 +583,14 @@ def lint(config: Config, ci: bool = False) -> list[str]:
                     errors.append(err)
         if not parse_error and meta.get("type") == "method":
             from .method_manifest import method_manifest_errors
-            from .panel_manifest import panel_manifest_errors
+            from .panel_manifest import panel_manifest_errors, panel_manifest_warnings
             errors.extend(relation_errors(config, meta))
             errors.extend(_render_bridge_target_errors(root, meta))
             errors.extend(_method_impl_slot_errors(meta))
             errors.extend(panel_manifest_errors(config, path))
             errors.extend(method_manifest_errors(config, path))
+            for pm_warn in panel_manifest_warnings(config, path):
+                report("WARN", path, pm_warn)
         elif "figure_relations" in meta:
             errors.append("figure_relations 只能在 method 页声明；图端关系由方法页反向计算")
         if not parse_error and meta.get("type") == "template":
@@ -693,8 +704,18 @@ def lint(config: Config, ci: bool = False) -> list[str]:
             report("ERROR", index, f"断链或嵌入目标不存在: {target}", resolve(root, target))
     # Malformed metadata still belongs in the directory; lint reports its problems separately.
     from .catalog import readable_pages
-    if actual_index != render_index(root, readable_pages(root)):
+    current_pages = readable_pages(root)
+    if actual_index != render_index(root, current_pages):
         report("WARN", index, "index.md 与页面不一致，请运行 save")
+    archive_index = root / ARCHIVE_INDEX
+    expected_archive = render_archive_index(root, current_pages)
+    actual_archive = archive_index.read_text(encoding="utf-8") if archive_index.exists() else ""
+    if actual_archive:
+        for target in extract_links(actual_archive):
+            if not resolve(root, target).exists():
+                report("ERROR", archive_index, f"断链或嵌入目标不存在: {target}", resolve(root, target))
+    if actual_archive != expected_archive:
+        report("WARN", archive_index, f"{ARCHIVE_INDEX} 与页面不一致，请运行 save")
     if vocab_error:
         diagnostics.append(f"ERROR taxonomy: {vocab_error}")
     # Enforce Output Slot governance per (primary_method, primary_chart_type) among active templates

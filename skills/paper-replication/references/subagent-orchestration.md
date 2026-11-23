@@ -51,13 +51,13 @@
 2. **执行代理交付要求（一步一跑）**：
    - 每完成 1 张 Figure，必须同时产出 `<paper_id>/review/<fig>_replica.png`（及 `.pdf`）与原图并排对比图 `<paper_id>/review/compare/<fig>_side_by_side.png`（高度 ≤ 1400 px、单文件 < 5 MB）；
    - 执行代理在宣告某张图完成前，必须自检其 `side_by_side.png` 是否已对齐配色、整图比例与子图布局。
-3. **总调度 6 维 1:1 视觉审查表（逐图打分，任一项 FAIL 即打回）**：
-   - **D1 精确配色**：主色、分组色、连续渐近色标（low/mid/high）与作者源码及原图采样 Hex 一致，无擅自替换调色板；
-   - **D2 整图高宽比与 Panel 面积占比**：整图宽高比误差 ≤ ±5%，各 Panel（A/B/C…）栅格行列位置、`widths`/`heights` 面积比与原图 1:1 对应；
-   - **D3 图元结构忠实度**：矩阵维度（如全对称聚类相关性矩阵 + 对角聚类黑框）、坐标形式（无轴 L 箭头 UMAP、带黑框气泡矩阵、边际柱状图、虚线分组椭圆等）与原图完全一致；
-   - **D4 生物流形与视觉密度**：UMAP/DiffusionMap/空间切片呈现连续密集点云与平滑空间边界，禁止孤立针孔散点团块或稀疏空洞；
-   - **D5 排版字号与零裁切**：Panel 字母标注（粗体左上角）、轴标签、色条标题、图例停靠位置一致，无重叠、无截断、无乱码；
-   - **D6 科学忠实度与排除边界**：非计算示意图（`excluded_schematic`）、纯显微影像（`excluded_imaging`）与湿实验面板（`excluded_wet_lab`）已剔除且注明，无把小规模数据夸大为原论文全队列结果；提炼的 `wiki/templates/` 使用真实数据 `example/`，无伪造随机噪声或假方块 H&E。
+3. **总调度 6 维 1:1 视觉审查表（逐图逐 Panel 打分，任一项 FAIL 即打回）**：
+   - **D1 逐 Panel 吸管级精确配色**：逐 Panel 核对主色、分类色板、连续色标（low/mid/high 与渐变方向）、背景色（纯白/淡蓝/纯黑）及分节横幅底色，必须与作者源码及原图对应 Panel 像素采样 Hex 1:1 一致，严禁擅自替换色系（如把原图粉红点阵画成蓝色）；
+   - **D2 整图（`±3%`）与逐 Panel 宽窄比例（`±8%`）**：整图宽高比误差收紧至 `≤ ±3%`；各 Panel（A/B/C…）在整图中的行列位置、Bounding-Box 宽窄/高矮占比（`widths`/`heights`）、以及内部几何比例（`coord_fixed()`、热图方/扁格长宽比、箱体/条形宽度与组间距）须与原图 1:1 对应；
+   - **D3 原生包与图元结构忠实度**：先核查作者源码与图面指纹，凡属原生专用包（`GseaVis::gseaNb`、`ggradar`、`CellChat::netAnalysis_signalingRole_scatter`/`netVisual_bubble`、`UpSetR`、`ggVennDiagram`、`ggtern`、`ggh4x`、`ComplexHeatmap`、`circlize` 等）必须调用原生包；非专用包面板直接 1:1 精确几何复刻，严禁简化降级；
+   - **D4 字体族、字重、字号层级与描边线宽（Typography & Stroke Parity）**：字体族必须匹配原图（如衬线 `Times New Roman`/`serif` vs 无衬线 `Arial`/`sans`），粗体 Panel 字母、主标题、轴标题、刻度、斜体 *P*/*R* 的相对字号与字重，以及轴线、外框、箱体/小提琴描边、散点黑边（`shape=21, stroke`）、热图白/黑分隔线、虚线参考线的相对线宽均须 1:1 对齐；
+   - **D5 生物流形密度与零裁切零重叠**：UMAP/空间切片紧致构图（收紧离群留白、蜂窝密铺无白孔），平滑 2D KDE 等值线虚线（禁止尖角凸包三角框），图例停靠位置一致，零文字重叠、零截断、零多余灰块、零乱码；
+   - **D6 科学忠实度、排除边界与反懒惰入库**：非计算示意图（`excluded_schematic`）、纯显微影像（`excluded_imaging`）、湿实验（`excluded_wet_lab`）与受控外部队列（`excluded_external_cohort`）均显式标注且零复制造假；阶段 5 入库须逐面板核查 `panel-manifest.yaml` 无跨图型错归、无 `reuse_identical > 80%` 懒惰漏提炼，所有新增模板（`default` 与 `variant`）均使用真实数据 `example/` 并实跑 `verify-template` PASS。
 4. **书面修改规则与返工闭环**：
    - 凡任意 Figure 在 D1–D6 存在缺陷，总调度必须落盘 `<paper_id>/review/revision_rules_round<N>.md`，逐图逐 Panel 写清：① 具体缺陷描述；② 目标修改参数（确切 Hex、行高列宽比、图元改法、字号与图例位置）；③ 验收判定条件；
    - 将修改规则精准回派执行代理定向修复**未通过的图**（已通过的图锁定不动），完成后总调度重新目视审查，直至全部 Figure 100% PASS 方可进入画廊归档与 `rwiki paper publish`。

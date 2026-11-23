@@ -550,3 +550,67 @@ def test_output_slot_gate_forbids_lone_variant_requires_completeness_and_tag_ali
     _write_tpl(cfg_legacy, "tpl-leg-1", status="draft", style_tier=None, journal_style=None, tags=["transcriptomics"])
     _write_tpl(cfg_legacy, "tpl-leg-2", status="draft", style_tier=None, journal_style=None, tags=[])
     assert [line for line in lint(cfg_legacy) if line.startswith("ERROR ")] == []
+
+
+def test_v59_rejects_cross_chart_misassignment_and_warns_excessive_reuse(tmp_path: Path):
+    from rwiki.panel_manifest import panel_manifest_warnings
+
+    cfg = _make_v56_wiki(tmp_path)
+    _write_tpl(cfg, "cellchat-signaling-ring")
+    _write_tpl(cfg, "stage-stacked-prop-bar")
+    _write_tpl(cfg, "tpl-ready-default")
+    _touch_panel_script(cfg, "code/panels/fig01_a.R")
+
+    # Cross-chart misassignment: scatter assigned to ring, slopegraph assigned to stacked-prop-bar
+    _write_manifest(
+        cfg,
+        {
+            "schema_version": 2,
+            "gallery_entry": "2026-test-entry",
+            "panels": [
+                {
+                    "panel_key": "fig01/A",
+                    "figure": "Fig. 1",
+                    "panel": "1A",
+                    "evidence_tier": "local_recompute",
+                    "template_disposition": "reuse_identical",
+                    "template_id": "cellchat-signaling-ring",
+                    "disposition_note": "misassigned scatter",
+                    "description": "CellChat CD86 signaling role scatter plot",
+                    "script_path": "code/panels/fig01_a.R",
+                },
+                {
+                    "panel_key": "fig01/B",
+                    "figure": "Fig. 1",
+                    "panel": "1B",
+                    "evidence_tier": "local_recompute",
+                    "template_disposition": "reuse_identical",
+                    "template_id": "stage-stacked-prop-bar",
+                    "disposition_note": "misassigned slopegraph",
+                    "description": "Paired donut and slopegraph across tissues",
+                    "script_path": "code/panels/fig01_a.R",
+                },
+            ],
+        },
+    )
+    errs = panel_manifest_errors(cfg, "wf-paper")
+    assert any("跨图型错归" in e and "散点图" in e for e in errs)
+    assert any("跨图型错归" in e and "斜率图" in e for e in errs)
+
+    # Excessive reuse_identical (>80% across >=20 panels) triggers warning
+    panels_many = [
+        {
+            "panel_key": f"fig01/P{i}",
+            "figure": "Fig. 1",
+            "panel": f"1P{i}",
+            "evidence_tier": "local_recompute",
+            "template_disposition": "reuse_identical",
+            "template_id": "tpl-ready-default",
+            "disposition_note": "reused",
+            "script_path": "code/panels/fig01_a.R",
+        }
+        for i in range(20)
+    ]
+    _write_manifest(cfg, {"schema_version": 2, "panels": panels_many})
+    warns = panel_manifest_warnings(cfg, "wf-paper")
+    assert any("过度复用告警" in w and "100%" in w for w in warns)
