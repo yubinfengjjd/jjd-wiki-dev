@@ -58,9 +58,13 @@ medfig-render、medpaper-pipeline 出图前先 `rwiki find`：有可用绘图模
 
 收尾顺序：逐页 check-entry → save → lint → 核对实际 API/前端显示与代码查看/下载。改前端时构建并通过 tools/deploy.py 同步安装副本；浏览器实际核对方法库检索、图库对应入口、详情分支/缺包标识。只报告本地提交不算完成前端同步，未操作界面时不得声称已展示。
 
-## 待办、体检与 Git
+## 待办、体检、记忆巩固与 Git
 
 - “处理待办”：`rwiki pending --json` 列出 agent 动作与待作者确认项；继续已有草稿，不重复新建。确认前 `rwiki check-entry <id>` 查缺项。
+- **离线记忆巩固（Dreaming）与聚焦记忆包**：
+  - `rwiki dream [--since-days 30] [--project-root <课题>] [--out <外部路径>]`：只读回放近期日志、课题走线卡排坑、本地 `_project/lessons`、验证陈旧度与历史配方覆盖，生成回流提案交作者拍板（严禁自动改正式 Wiki）。
+  - `rwiki pack --project/--scenario/--method [--stage <关键词>] [--project-root <课题>] [--max-chars 4000]`：按字符预算装配面向单阶段/子代理的只读聚焦简报（同时经 MCP `rwiki_pack` / `rwiki_dream` 暴露）。
+  - `rwiki log-rotate [--keep-days 30 --keep-entries 100] [--apply]`：按月将历史 `log.md` 归档到 `logs/YYYY-MM.md`（默认 dry-run）；只读历史 `recipes/` 索引已拆离至 `index-archive.md`。
 - `rwiki lint` 只查结构；`rwiki clean`（默认预览，`--apply` 执行）清理过期临时目录、UI 冒烟目录与已退役探针残留，开发或文献复刻收口前须运行核对。写操作最后 `rwiki save "<说明>"`（多数命令自带）；本地 main 可直接 save。
 - GitHub Issue/PR/评审是可选流程，推送 GitHub 时用：`gh start-task --worktree`（从 `origin/main` 切）→ `gh finish-task`（PR 到 `main`）→ 非编码 agent `gh review` → `gh merge`；批次只是 Milestone。`gh tier --range origin/main...HEAD` 自查风险档：`risk:low` CI 即合，`risk:normal` 再要 pass 评审，`risk:high` 同 normal，`high_requires_owner` 为 true 时再要 `owner-approved`（只由作者在网页添加，agent 禁止添加）。全部子命令、门禁与 `--repo` 见 references/github-workflow.md。
 - `config.json` 的 `env` 段给出代理与 gh 路径（`vars`、`path_prepend`），`wiki.py` 启动时自动设置；`install-hook` 的 hook 调用已部署副本，guard 改动部署后才生效。

@@ -235,8 +235,9 @@ def _base_patterns(config, root: Path) -> list[str]:
     patterns = ['/README.md', '/.gitattributes', '/.gitignore', '/.push-guard-allow',
                 '/tools/', '/docs/', '/.github/']
     patterns.extend(f'/{wiki}/{name}' for name in
-                    ('AGENTS.md', 'CLAUDE.md', 'catalog.jsonl', 'index.md', 'log.md',
+                    ('AGENTS.md', 'CLAUDE.md', 'catalog.jsonl', 'index.md', 'index-archive.md', 'log.md',
                      '.gitignore', '.protected-hashes.json'))
+    patterns.append(f'/{wiki}/logs/*.md')
     # These globs select direct children, not arbitrary nested README/data files.
     for kind in PAGE_KINDS:
         patterns += [f'/{wiki}/{kind}/*.md', f'/{wiki}/{kind}/',

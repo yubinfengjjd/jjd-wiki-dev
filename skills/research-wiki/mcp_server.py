@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from rwiki.config import Config, load_config, prepare_env
+from rwiki.context_pack import build_context_pack
+from rwiki.dream import consolidate_memory
 from rwiki.errors import WikiError
 from rwiki.finder import show as finder_show
 from rwiki.project_tracker import add_project_step
@@ -105,7 +107,68 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["project_id", "title"],
         },
     },
+    {
+        "name": "rwiki_dream",
+        "description": "运行只读离线记忆巩固（Dreaming），扫描近期日志、课题排坑、可选本地 _project lessons、验证陈旧度与历史配方覆盖，返回行动提案（绝不改正式 Wiki）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since_days": {"type": "integer", "default": 30, "description": "回读近期日志窗口天数"},
+                "project_roots": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                    "description": "可选本机课题目录列表（只读扫描 wiki-use/_project/project.json）",
+                },
+            },
+        },
+    },
+    {
+        "name": "rwiki_pack",
+        "description": "按课题、场景、方法或阶段装配一份受控字符预算的只读聚焦记忆包（Focused Context Pack），供子代理直接消费。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": "Wiki 课题卡 slug"},
+                "scenario_id": {"type": "string", "description": "决策树场景 id"},
+                "method_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                    "description": "目标分析方法 id 列表",
+                },
+                "stage": {"type": "string", "default": "", "description": "可选阶段过滤词"},
+                "project_root": {"type": "string", "description": "可选本机课题目录（纳入 _project/summary.md 与 accepted lessons）"},
+                "max_chars": {"type": "integer", "default": 4000, "description": "Markdown 字符预算上限（最小 400）"},
+            },
+        },
+    },
 ]
+
+
+def _strict_int(value: Any, name: str, default: int) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise WikiError(f"参数 {name} 必须为整数")
+    return value
+
+
+def _str_list(value: Any, name: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise WikiError(f"参数 {name} 必须为字符串列表")
+    return [item.strip() for item in value if item.strip()]
+
+
+def _opt_str(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise WikiError(f"参数 {name} 必须为字符串")
+    cleaned = value.strip()
+    return cleaned or None
 
 
 def call_tool(config: Config, name: str, arguments: dict[str, Any] | None = None) -> Any:
@@ -153,6 +216,26 @@ def call_tool(config: Config, name: str, arguments: dict[str, Any] | None = None
             next_branch=str(args.get("next_branch") or ""),
             project_title=args.get("project_title"),
             commit=True,
+        )
+    if name == "rwiki_dream":
+        roots = [Path(p) for p in _str_list(args.get("project_roots"), "project_roots")]
+        return consolidate_memory(
+            config,
+            since_days=_strict_int(args.get("since_days"), "since_days", 30),
+            project_roots=roots or None,
+        )
+    if name == "rwiki_pack":
+        methods = _str_list(args.get("method_ids"), "method_ids")
+        raw_proot = _opt_str(args.get("project_root"), "project_root")
+        proot = Path(raw_proot) if raw_proot else None
+        return build_context_pack(
+            config,
+            project_id=_opt_str(args.get("project_id"), "project_id"),
+            scenario_id=_opt_str(args.get("scenario_id"), "scenario_id"),
+            method_ids=methods or None,
+            stage=_opt_str(args.get("stage"), "stage"),
+            project_root=proot,
+            max_chars=_strict_int(args.get("max_chars"), "max_chars", 4000),
         )
     raise WikiError(f"未知 MCP 工具: {name}")
 

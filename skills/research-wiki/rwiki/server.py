@@ -684,10 +684,13 @@ def create_app(config: Config) -> FastAPI:
 
     @app.get("/api/log")
     def log():
-        entries = [{"time": time, "message": message} for time, message in
-                   re.findall(r"^## \[([^\]\n]+)\] (.*)$",
-                              (root / "log.md").read_text(encoding="utf-8"), re.M)]
-        # log.md is append-only, so file order is time order even within the same minute.
+        from .log_archive import read_all_log_entries
+
+        entries = [
+            {"time": item["time"], "message": item["message"]}
+            for item in read_all_log_entries(root)
+        ]
+        # logs/YYYY-MM.md (chronological) + log.md (append-only), so file order is time order.
         return entries[::-1]
 
     @app.post("/api/layouts/{entry_id}/signoff")

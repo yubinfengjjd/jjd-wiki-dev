@@ -10,6 +10,7 @@ METHOD_STATUSES = ("draft", "ready", "archived")
 STATUSES = ("draft", "ready", "archived")
 PAGE_DIRS = ("layouts", "templates", "methods", "interfaces", "chart-types", "projects",
              "sources", "recipes", "scenarios")
+ARCHIVE_INDEX = "index-archive.md"
 
 
 def page_paths(wiki_root: Path) -> list[Path]:
@@ -17,44 +18,83 @@ def page_paths(wiki_root: Path) -> list[Path]:
                   for path in (wiki_root / directory).glob("*.md"))
 
 
-def render_index(wiki_root: Path, pages: list[tuple[Path, dict]]) -> str:
-    lines = ["<!-- 由 wiki.py 生成，不要手改 -->", "", "# 目录", "",
-             "检索请用 `catalog.jsonl` 或 `wiki.py find`；本页按类型列出全部页面。", ""]
+def _append_pages(lines: list[str], wiki_root: Path, selected: list[tuple[Path, dict]]) -> None:
+    for path, meta in sorted(selected, key=lambda item: item[1]["title"]):
+        target = path.relative_to(wiki_root).with_suffix("").as_posix()
+        summary = " ".join(str(meta.get("summary") or "").split())
+        lines.append(f"- [[{target}|{meta['title']}]]" + (f" — {summary}" if summary else ""))
+    lines.append("")
 
-    def append_pages(selected: list[tuple[Path, dict]]) -> None:
-        for path, meta in sorted(selected, key=lambda item: item[1]["title"]):
-            target = path.relative_to(wiki_root).with_suffix("").as_posix()
-            summary = ' '.join(str(meta.get('summary') or '').split())
-            lines.append(f"- [[{target}|{meta['title']}]]" + (f" — {summary}" if summary else ''))
-        lines.append("")
+
+def render_archive_index(wiki_root: Path, pages: list[tuple[Path, dict]]) -> str:
+    """Render cold read-only historical recipe archive index (`index-archive.md`).
+
+    Returns an empty string when no historical `recipe` pages exist.
+    """
+    recipes = [(path, meta) for path, meta in pages if meta.get("type") == "recipe"]
+    if not recipes:
+        return ""
+    lines = [
+        "<!-- 由 wiki.py 生成，不要手改 -->",
+        "",
+        "# 历史归档目录（只读配方）",
+        "",
+        "返回活跃主目录：[[index|目录]]；检索请用 `catalog.jsonl` 或 `wiki.py find`。",
+        "",
+        "## 配方",
+        "",
+    ]
+    for status in STATUSES:
+        lines.extend([f"### {status}", ""])
+        _append_pages(lines, wiki_root, [(p, m) for p, m in recipes if m.get("status") == status])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_index(wiki_root: Path, pages: list[tuple[Path, dict]]) -> str:
+    """Render hot active index (`index.md`); cold historical recipes live in `index-archive.md`."""
+    lines = ["<!-- 由 wiki.py 生成，不要手改 -->", "", "# 目录", "",
+             "检索请用 `catalog.jsonl` 或 `wiki.py find`；本页列出活跃知识主干，历史只读配方已拆离至 `index-archive.md`。", ""]
 
     def by_status(title: str, kind: str, statuses: tuple[str, ...]) -> None:
         lines.extend([f"## {title}", ""])
         for status in statuses:
             lines.extend([f"### {status}", ""])
-            append_pages([(path, meta) for path, meta in pages
-                          if meta.get("type") == kind and meta.get("status") == status])
+            _append_pages(lines, wiki_root, [(path, meta) for path, meta in pages
+                                             if meta.get("type") == kind and meta.get("status") == status])
 
     lines.extend(["## 场景", ""])
-    append_pages([(path, meta) for path, meta in pages if meta.get("type") == "scenario"])
-    by_status("配方", "recipe", STATUSES)
+    _append_pages(lines, wiki_root, [(path, meta) for path, meta in pages if meta.get("type") == "scenario"])
+
+    lines.extend(["## 课题", ""])
+    _append_pages(lines, wiki_root, [(path, meta) for path, meta in pages if meta.get("type") == "project"])
+
     by_status("模板", "template", TEMPLATE_STATUSES)
     for title, method_kind in (("分析家族", "analysis"), ("组合流程", "workflow"),
                                ("技术资料", "technical"), ("待分类方法", None)):
         lines.extend([f"## {title}", ""])
         for status in (*METHOD_STATUSES, None):
-            selected = [(path, meta) for path, meta in pages if meta.get('type') == 'method'
-                        and (meta.get('method_kind') == method_kind if method_kind else
-                             meta.get('method_kind') not in ('analysis', 'workflow', 'technical'))
-                        and (meta.get('status') == status if status else meta.get('status') not in METHOD_STATUSES)]
+            selected = [(path, meta) for path, meta in pages if meta.get("type") == "method"
+                        and (meta.get("method_kind") == method_kind if method_kind else
+                             meta.get("method_kind") not in ("analysis", "workflow", "technical"))
+                        and (meta.get("status") == status if status else meta.get("status") not in METHOD_STATUSES)]
             if selected:
                 lines.extend([f"### {status or '状态待核对'}", ""])
-                append_pages(selected)
-    for title, page_type in (("来源", "source"), ("接口", "interface"), ("图型", "chart-type"),
-                             ("课题", "project")):
+                _append_pages(lines, wiki_root, selected)
+    for title, page_type in (("来源", "source"), ("接口", "interface"), ("图型", "chart-type")):
         lines.extend([f"## {title}", ""])
-        append_pages([(path, meta) for path, meta in pages if meta.get("type") == page_type])
+        _append_pages(lines, wiki_root, [(path, meta) for path, meta in pages if meta.get("type") == page_type])
     by_status("版式", "layout", LAYOUT_STATUSES)
+
+    recipes = [(path, meta) for path, meta in pages if meta.get("type") == "recipe"]
+    if recipes:
+        counts = {st: sum(1 for _, m in recipes if m.get("status") == st) for st in STATUSES}
+        lines.extend([
+            "## 历史归档索引",
+            "",
+            f"- [[index-archive|历史归档配方目录]] — 共 {len(recipes)} 条只读历史配方"
+            f"（ready: {counts['ready']} / draft: {counts['draft']} / archived: {counts['archived']}），已拆离以保持主索引精简。",
+            "",
+        ])
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -73,3 +113,7 @@ def readable_pages(wiki_root: Path) -> list[tuple[Path, dict]]:
 
 def build_index(wiki_root: Path) -> str:
     return render_index(wiki_root, readable_pages(wiki_root))
+
+
+def build_archive_index(wiki_root: Path) -> str:
+    return render_archive_index(wiki_root, readable_pages(wiki_root))

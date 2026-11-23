@@ -12,7 +12,7 @@ import yaml
 
 _YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
-from .catalog import build_index, page_paths
+from .catalog import page_paths
 from .errors import WikiError
 from .links import resolve
 from .pages import get_block, parse_page, write_page
@@ -399,6 +399,7 @@ def _apply_deletion(config, root, page, plan, changes, assets, asset_edits, snap
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     audit = root / 'deletion-records' / f'{stamp}-{page.stem}.json'
     index_path = root / 'index.md'
+    archive_index_path = root / 'index-archive.md'
     catalog_path = root / 'catalog.jsonl'
     log_path = root / 'log.md'
     staged_before = staged_paths(root)
@@ -413,7 +414,7 @@ def _apply_deletion(config, root, page, plan, changes, assets, asset_edits, snap
         # Facts refresh may rewrite pages outside the planned set: journal all of them.
         page_originals = {p: data for p, data in snapshot.items() if p.suffix == '.md' and p.parent.parent == root}
         derived_originals = {p: (p.read_bytes() if p.is_file() else None)
-                             for p in (index_path, catalog_path, log_path)}
+                             for p in (index_path, archive_index_path, catalog_path, log_path)}
         try:
             for p, meta, body in changes:
                 write_page(p, meta, body)

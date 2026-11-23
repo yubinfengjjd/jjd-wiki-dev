@@ -317,6 +317,28 @@ def parser() -> argparse.ArgumentParser:
     clean_cmd.add_argument("--include-backups", action="store_true", help="一并清理 skill-backup/audit/maintenance 历史快照")
     clean_cmd.add_argument("--include-caches", action="store_true", help="一并清理仓库 .pytest_cache 与根目录 Rplots.pdf")
     clean_cmd.add_argument("--json", action="store_true")
+
+    dream_cmd = commands.add_parser("dream", help="只读离线记忆巩固提案：扫描近期日志、课题排坑、验证陈旧度与历史配方覆盖")
+    dream_cmd.add_argument("--since-days", type=int, default=30, help="回读近期日志窗口天数（默认 30）")
+    dream_cmd.add_argument("--project-root", dest="project_roots", action="append", type=Path, default=[],
+                           help="可选本机课题目录（只读扫描 wiki-use/_project/project.json 的 lessons，可重复）")
+    dream_cmd.add_argument("--out", type=Path, help="可选导出报告路径（严禁指向正式 Wiki 目录内）")
+    dream_cmd.add_argument("--json", action="store_true")
+
+    pack_cmd = commands.add_parser("pack", help="生成面向单阶段/子代理的只读聚焦记忆包（严格受控字符预算）")
+    pack_cmd.add_argument("--project", dest="project_id", help="Wiki 课题卡 slug（wiki/projects/<slug>.md）")
+    pack_cmd.add_argument("--scenario", dest="scenario_id", help="决策树场景 id（wiki/scenarios/<id>.md）")
+    pack_cmd.add_argument("--method", dest="method_ids", action="append", default=[], help="目标分析方法 id（可重复）")
+    pack_cmd.add_argument("--stage", default="", help="可选阶段过滤词（如 Stage 3、空转、轨迹）")
+    pack_cmd.add_argument("--project-root", type=Path, help="可选本机课题目录（只读纳入 _project/summary.md 与 accepted lessons）")
+    pack_cmd.add_argument("--max-chars", type=int, default=4000, help="输出 Markdown 字符预算上限（默认 4000，最小 400）")
+    pack_cmd.add_argument("--json", action="store_true")
+
+    rot_cmd = commands.add_parser("log-rotate", help="按月归档历史 log.md 至 logs/YYYY-MM.md（默认 dry-run，加 --apply 生效）")
+    rot_cmd.add_argument("--keep-days", type=int, default=30, help="在活跃 log.md 中至少保留近 N 天日志（默认 30）")
+    rot_cmd.add_argument("--keep-entries", type=int, default=100, help="在活跃 log.md 中至少保留末尾 N 条日志（默认 100）")
+    rot_cmd.add_argument("--apply", action="store_true", help="实际执行归档并 save 提交（默认只读预览）")
+    rot_cmd.add_argument("--json", action="store_true")
     return result
 
 
@@ -475,7 +497,13 @@ def main(argv: list[str] | None = None) -> int:
                 'project', 'find', 'show', 'use', 'serve', 'lint', 'pending',
                 'suggest', 'suggest-methods', 'suggest-pipeline', 'discover-methods',
                 'next', 'contact-sheet', 'render', 'render-layout', 'check-entry',
-                'check-dup', 'curate-audit', 'clean'} and not (args.command == 'map-method' and args.audit) and not (args.command == 'paper' and args.paper_command != 'publish'):
+                'check-dup', 'curate-audit', 'clean', 'dream', 'pack'} and not (
+                    args.command == 'map-method' and args.audit
+                ) and not (
+                    args.command == 'paper' and args.paper_command != 'publish'
+                ) and not (
+                    args.command == 'log-rotate' and not args.apply
+                ):
             from .asset_checkout import assert_writable
             # run --dir writes only the already copied project directory.
             if not (args.command == 'run' and getattr(args, 'dir', None)):
@@ -502,6 +530,84 @@ def main(argv: list[str] | None = None) -> int:
                 include_caches=args.include_caches,
             )
             _print(res) if getattr(args, "json", False) else print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "dream":
+            import os
+            from .confine import confined
+            from .dream import consolidate_memory, format_dream_markdown
+
+            out_target: Path | None = None
+            if args.out is not None:
+                raw_out = Path(args.out)
+                if raw_out.exists() and raw_out.is_dir():
+                    raise WikiError("dream --out 必须指向文件路径，不能是已存在的目录")
+                abs_out = Path(os.path.normcase(os.path.abspath(str(raw_out))))
+                abs_wiki = Path(os.path.normcase(os.path.abspath(str(config.wiki_root))))
+                res_out = Path(os.path.normcase(str(raw_out.resolve())))
+                res_wiki = Path(os.path.normcase(str(config.wiki_root.resolve())))
+                inside_wiki = (
+                    abs_out == abs_wiki
+                    or abs_out.is_relative_to(abs_wiki)
+                    or res_out == res_wiki
+                    or res_out.is_relative_to(res_wiki)
+                    or confined(raw_out, config.wiki_root, config.wiki_root)
+                )
+                if inside_wiki:
+                    raise WikiError("dream 为只读巩固提案，禁止直接写入正式 Wiki 目录内；请输出到外部审阅路径")
+                out_target = raw_out.resolve()
+                if out_target.exists() and out_target.is_dir():
+                    raise WikiError("dream --out 必须指向文件路径，不能是已存在的目录")
+
+            report = consolidate_memory(
+                config,
+                since_days=args.since_days,
+                project_roots=args.project_roots or None,
+            )
+            rendered = json.dumps(report, ensure_ascii=False, indent=2) if args.json else format_dream_markdown(report)
+            if out_target is not None:
+                out_target.parent.mkdir(parents=True, exist_ok=True)
+                out_target.write_text(rendered + ("\n" if not rendered.endswith("\n") else ""), encoding="utf-8", newline="\n")
+            print(rendered)
+            return 0
+        if args.command == "pack":
+            from .context_pack import build_context_pack
+            payload = build_context_pack(
+                config,
+                project_id=args.project_id,
+                scenario_id=args.scenario_id,
+                method_ids=args.method_ids or None,
+                stage=args.stage or None,
+                project_root=args.project_root,
+                max_chars=args.max_chars,
+            )
+            if args.json:
+                _print(payload)
+            else:
+                print(payload["markdown"], end="")
+            return 0
+        if args.command == "log-rotate":
+            from .log_archive import rotate_log
+            res = rotate_log(
+                config,
+                keep_days=args.keep_days,
+                keep_entries=args.keep_entries,
+                apply=args.apply,
+            )
+            if args.json:
+                _print(res)
+            else:
+                if res["applied"]:
+                    mode = "已应用"
+                elif res.get("noop"):
+                    mode = "已应用（无需归档）"
+                else:
+                    mode = "仅预览（加 --apply 生效）"
+                print(
+                    f"[{mode}] 活跃 log.md 共 {res['total_active_entries']} 条："
+                    f"计划归档 {res['archive_count']} 条至 logs/YYYY-MM.md，保留 {res['keep_count']} 条。"
+                )
+                if res["months"]:
+                    print("归档月份分布：" + ", ".join(f"{m}({c})" for m, c in res["months"].items()))
             return 0
         if args.command == "paper":
             from . import paper as paper_mod

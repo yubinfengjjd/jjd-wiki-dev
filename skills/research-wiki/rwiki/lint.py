@@ -714,7 +714,7 @@ def lint(config: Config, ci: bool = False) -> list[str]:
         for target in extract_links(actual_archive):
             if not resolve(root, target).exists():
                 report("ERROR", archive_index, f"断链或嵌入目标不存在: {target}", resolve(root, target))
-    if actual_archive != expected_archive:
+    if bool(expected_archive) != archive_index.is_file() or actual_archive != expected_archive:
         report("WARN", archive_index, f"{ARCHIVE_INDEX} 与页面不一致，请运行 save")
     if vocab_error:
         diagnostics.append(f"ERROR taxonomy: {vocab_error}")

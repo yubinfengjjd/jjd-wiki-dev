@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock, RLock
 
-from .catalog import build_index
+from .catalog import ARCHIVE_INDEX, build_archive_index, build_index
 from .config import Config
 from .errors import WikiError
 from .process import run
@@ -103,7 +103,7 @@ def guarded(config: Config, *paths: Path):
     facts on other pages are recomputed by the next save.
     """
     root = config.wiki_root
-    watched = {Path(p) for p in paths} | {root / "index.md", root / "log.md", root / "catalog.jsonl"}
+    watched = {Path(p) for p in paths} | {root / "index.md", root / ARCHIVE_INDEX, root / "log.md", root / "catalog.jsonl"}
     with vault_write_lock(root):
         saved = {p: p.read_bytes() if p.is_file() else None for p in watched}
         staged_before = staged_paths(root) if (root / ".git").exists() or _in_git(root) else None
@@ -240,6 +240,13 @@ def _save(config: Config, message: str, *, only_refresh_paths: set[Path] | None 
         index_text = build_index(root)
         if not (root / "index.md").is_file() or (root / "index.md").read_text(encoding="utf-8") != index_text:
             (root / "index.md").write_text(index_text, encoding="utf-8", newline="\n")
+        archive_text = build_archive_index(root)
+        archive_path = root / ARCHIVE_INDEX
+        if archive_text:
+            if not archive_path.is_file() or archive_path.read_text(encoding="utf-8") != archive_text:
+                archive_path.write_text(archive_text, encoding="utf-8", newline="\n")
+        elif archive_path.is_file():
+            archive_path.unlink()
         if eff_refresh is None and eff_deleted is None:
             write_catalog(config)
         else:
