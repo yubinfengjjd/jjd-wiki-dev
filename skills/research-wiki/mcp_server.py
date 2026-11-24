@@ -7,11 +7,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from rwiki.agent_flow import list_playbooks, route_flow
 from rwiki.config import Config, load_config, prepare_env
 from rwiki.context_pack import build_context_pack
 from rwiki.dream import consolidate_memory
 from rwiki.errors import WikiError
 from rwiki.finder import show as finder_show
+from rwiki.method_verify import _sanitize_text
+from rwiki.paper_workflow import paper_next
 from rwiki.project_tracker import add_project_step
 from rwiki.search import search as wiki_search
 from rwiki.studio import dispatch_studio, render_studio_code
@@ -125,7 +128,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "rwiki_pack",
-        "description": "按课题、场景、方法或阶段装配一份受控字符预算的只读聚焦记忆包（Focused Context Pack），供子代理直接消费。",
+        "description": "按课题、场景、方法、阶段或文献复刻角色装配一份受控字符预算的只读聚焦记忆包（Focused Context Pack），供子代理直接消费。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -139,7 +142,41 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "stage": {"type": "string", "default": "", "description": "可选阶段过滤词"},
                 "project_root": {"type": "string", "description": "可选本机课题目录（纳入 _project/summary.md 与 accepted lessons）"},
+                "paper_id": {"type": "string", "description": "可选文献工作区 paper_id（生成子代理窄任务卡）"},
+                "role": {"type": "string", "enum": ["analysis", "figure"], "description": "配合 paper_id 使用的子代理角色"},
+                "target": {"type": "string", "description": "配合 paper_id 使用的目标步骤 step_id 或图号（如 fig01）"},
                 "max_chars": {"type": "integer", "default": 4000, "description": "Markdown 字符预算上限（最小 400）"},
+            },
+        },
+    },
+    {
+        "name": "rwiki_paper_next",
+        "description": "只读查询文献复刻工作区的实时 8 阶段状态机、Gate 1-4 门禁状态、失效原因与精确下一步 CLI 动作（绝不修改状态或代签审批）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "paper_id": {"type": "string", "description": "文献工作区 ID"},
+            },
+            "required": ["paper_id"],
+        },
+    },
+    {
+        "name": "rwiki_flow",
+        "description": "只读 Agent 课题调用路由器（analyze / plot / closeout / auto），支持流式脱敏 CSV/TSV 表头嗅探（零样本值泄漏）与防跳步作者确认清单，绝不改写正式 Wiki。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["auto", "analyze", "plot", "closeout"], "default": "auto"},
+                "intent": {"type": "string", "default": "", "description": "课题需求/分析问题/目标图型描述"},
+                "data_path": {"type": "string", "description": "可选本机 CSV/TSV 数据表路径（仅脱敏嗅探表头与类型）"},
+                "encoding": {"type": "string", "description": "可选编码（默认严格 utf-8-sig；旧中文表传 gb18030，禁用 latin-1）"},
+                "has_header": {"type": "boolean", "default": False, "description": "显式确认首行为表头行（默认 false，安全合成列名避免无表头样本泄漏）"},
+                "project_id": {"type": "string", "description": "可选 Wiki 课题卡 slug"},
+                "project_root": {"type": "string", "description": "可选本机课题目录（用于路径约束与只读读取 _project）"},
+                "method_id": {"type": "string", "description": "可选聚焦分析方法 id"},
+                "limit": {"type": "integer", "default": 3},
+                "since_days": {"type": "integer", "default": 30},
+                "list_playbooks": {"type": "boolean", "default": False, "description": "为 true 时仅返回全部剧本目录"},
             },
         },
     },
@@ -219,9 +256,12 @@ def call_tool(config: Config, name: str, arguments: dict[str, Any] | None = None
         )
     if name == "rwiki_dream":
         roots = [Path(p) for p in _str_list(args.get("project_roots"), "project_roots")]
+        days = _strict_int(args.get("since_days"), "since_days", 30)
+        if days < 1 or days > 3650:
+            raise WikiError("参数 since_days 必须为 1 到 3650 之间的整数")
         return consolidate_memory(
             config,
-            since_days=_strict_int(args.get("since_days"), "since_days", 30),
+            since_days=days,
             project_roots=roots or None,
         )
     if name == "rwiki_pack":
@@ -235,7 +275,41 @@ def call_tool(config: Config, name: str, arguments: dict[str, Any] | None = None
             method_ids=methods or None,
             stage=_opt_str(args.get("stage"), "stage"),
             project_root=proot,
+            paper_id=_opt_str(args.get("paper_id"), "paper_id"),
+            role=_opt_str(args.get("role"), "role"),
+            target=_opt_str(args.get("target"), "target"),
             max_chars=_strict_int(args.get("max_chars"), "max_chars", 4000),
+        )
+    if name == "rwiki_paper_next":
+        pid = _opt_str(args.get("paper_id"), "paper_id")
+        if not pid:
+            raise WikiError("参数 paper_id 必须为非空字符串")
+        return paper_next(config, pid)
+    if name == "rwiki_flow":
+        raw_list = args.get("list_playbooks", False)
+        if not isinstance(raw_list, bool):
+            raise WikiError("参数 list_playbooks 必须为布尔值")
+        if raw_list:
+            return list_playbooks()
+        raw_has_header = args.get("has_header", False)
+        if not isinstance(raw_has_header, bool):
+            raise WikiError("参数 has_header 必须为布尔值")
+        raw_mode = _opt_str(args.get("mode"), "mode") or "auto"
+        raw_intent = _opt_str(args.get("intent"), "intent") or ""
+        raw_data = _opt_str(args.get("data_path"), "data_path")
+        raw_proot = _opt_str(args.get("project_root"), "project_root")
+        return route_flow(
+            config,
+            mode=raw_mode,
+            intent=raw_intent,
+            data_path=Path(raw_data) if raw_data else None,
+            encoding=_opt_str(args.get("encoding"), "encoding"),
+            has_header=raw_has_header,
+            project_id=_opt_str(args.get("project_id"), "project_id"),
+            project_root=Path(raw_proot) if raw_proot else None,
+            method_id=_opt_str(args.get("method_id"), "method_id"),
+            limit=_strict_int(args.get("limit"), "limit", 3),
+            since_days=_strict_int(args.get("since_days"), "since_days", 30),
         )
     raise WikiError(f"未知 MCP 工具: {name}")
 
@@ -263,19 +337,27 @@ def dispatch_mcp_request(config: Config, message: dict[str, Any]) -> dict[str, A
             result = {"tools": TOOLS}
         elif method == "tools/call":
             tool_name = str(params.get("name") or "")
-            tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            try:
-                payload = call_tool(config, tool_name, tool_args)
+            raw_tool_args = params.get("arguments")
+            if raw_tool_args is not None and not isinstance(raw_tool_args, dict):
                 result = {
-                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
-                    "structuredContent": payload,
-                    "isError": False,
-                }
-            except (WikiError, KeyError, TypeError, ValueError) as exc:
-                result = {
-                    "content": [{"type": "text", "text": str(exc)}],
+                    "content": [{"type": "text", "text": "参数 arguments 必须为 JSON 对象"}],
                     "isError": True,
                 }
+            else:
+                tool_args = raw_tool_args if isinstance(raw_tool_args, dict) else {}
+                try:
+                    payload = call_tool(config, tool_name, tool_args)
+                    result = {
+                        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+                        "structuredContent": payload,
+                        "isError": False,
+                    }
+                except (WikiError, KeyError, TypeError, ValueError, OSError, OverflowError) as exc:
+                    msg = _sanitize_text(str(exc)) if isinstance(exc, WikiError) else _sanitize_text(f"{type(exc).__name__}: {exc}")
+                    result = {
+                        "content": [{"type": "text", "text": msg}],
+                        "isError": True,
+                    }
         else:
             return {
                 "jsonrpc": "2.0",

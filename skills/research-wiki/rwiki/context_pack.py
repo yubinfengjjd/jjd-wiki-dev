@@ -117,6 +117,123 @@ def _load_local_state(project_root: Path) -> dict[str, Any]:
     return out
 
 
+def _build_paper_brief(
+    config: Config,
+    paper_id: str,
+    *,
+    role: str | None,
+    target: str | None,
+) -> tuple[str, list[str]]:
+    """Build a bounded, path-redacted paper replication subagent brief and return (markdown_block, suggested_methods)."""
+    from .method_verify import _sanitize_text
+    from .panel_manifest import normalize_figure_slug
+    from .paper import _load_paper
+    from .paper_workflow import paper_next
+
+    pdir, meta = _load_paper(config, paper_id)
+    nxt = paper_next(config, paper_id)
+    target_q = (target or "").strip().casefold()
+    suggested_methods: list[str] = []
+
+    title = _sanitize_text(str(meta.get("title") or paper_id))
+    block = [
+        f"## 文献复刻任务卡：{title} (`{paper_id}`)",
+        f"- 当前阶段：Stage {nxt['stage_number']} `{nxt['stage']}` | revision=`{nxt['revision']}` | 角色：`{role or 'coordinator'}`",
+        f"- 本地工程目录：`<sources_root>/papers/{paper_id}/`（源码一律写 `src/`，严禁散落临时探针或绝对路径）",
+        f"- 门禁状态：Plan=`{nxt['gates']['plan']['status']}` | Deps=`{nxt['gates']['deps']['status']}` | Visual=`{nxt['gates']['visual']['status']}`",
+    ]
+    if nxt["stale_reasons"]:
+        block.append("- 失效提醒：" + "；".join(_compact(_sanitize_text(r), 140) for r in nxt["stale_reasons"][:3]))
+
+    scale = meta.get("scale_down_strategy") if isinstance(meta.get("scale_down_strategy"), dict) else {}
+    if scale:
+        block.append(
+            f"- 降维边界：max_cells={scale.get('max_cells')}, max_samples={scale.get('max_samples')}, "
+            f"seed={scale.get('seed', 42)}, include_supp={scale.get('include_supp_figures')}"
+        )
+
+    if role == "analysis":
+        steps = [s for s in (meta.get("steps") or []) if isinstance(s, dict)]
+        if target_q:
+            steps = [
+                s for s in steps
+                if target_q in str(s.get("step_id") or "").casefold()
+                or target_q in str(s.get("title") or "").casefold()
+            ]
+        block.append("### 目标分析步骤（Analysis Subagent）")
+        if not steps:
+            block.append("- 未命中指定分析步骤，请检查 `plan.md` 与 `extracted/methods_computational.md`。")
+        for st in steps[:5]:
+            existing = [m.get("id") for m in (st.get("existing_methods") or []) if isinstance(m, dict) and m.get("id")]
+            suggested_methods.extend(existing[:2])
+            scripts = ", ".join(st.get("repo_scripts") or []) or "按 Methods 重建"
+            block.append(
+                f"- **Step {st.get('order', '?')} `{st.get('step_id')}` · {_compact(_sanitize_text(st.get('title', '')), 80)}**"
+                f" | 参考脚本：`{_compact(_sanitize_text(scripts), 100)}`"
+                + (f" | 可复用家族：`{', '.join(existing[:3])}`" if existing else "")
+            )
+        block.append("- 强制规范：脚本编号入 `src/01_...`，真实日志写 `runs/`，禁擅自装包（先 `rwiki paper deps-check` 交作者批复），禁复刻湿实验。")
+    elif role == "figure":
+        from .paper_workflow import _resolve_fig_id_for_paper, make_paper_fig_id
+
+        figs = [f for f in (meta.get("figures") or []) if isinstance(f, dict)]
+        if target and target.strip():
+            # A4: Use the exact same kind-qualified figure resolver as Gate 3 (raises on ambiguous labels!)
+            resolved_fid = _resolve_fig_id_for_paper(meta, target.strip())
+            main_pdf_name = Path(str(meta.get("pdf_path") or "paper.pdf")).name
+            figs = [
+                f for f in figs
+                if str(
+                    f.get("fig_id")
+                    or make_paper_fig_id(
+                        str(f.get("figure") or ""),
+                        str(f.get("kind") or ""),
+                        source_file=str(f.get("source_file") or ""),
+                        main_pdf_name=main_pdf_name,
+                    )
+                ) == resolved_fid
+            ]
+        per_fig = nxt["gates"]["visual"].get("per_figure") or {}
+        block.append("### 目标复刻图表（Figure Subagent）")
+        if not figs:
+            block.append("- 未命中指定图表，请检查 `plan.md` 与 `extracted/captions.json`。")
+        for fg in figs[:6]:
+            raw_name = str(fg.get("figure") or "")
+            slug = str(fg.get("fig_id") or normalize_figure_slug(raw_name))
+            st_info = per_fig.get(slug) or {}
+            st_tag = st_info.get("status", "pending")
+            block.append(
+                f"- **{_sanitize_text(raw_name)} (`{slug}`, {fg.get('kind', 'main')}, review=`{st_tag}`)**："
+                f"{_compact(_sanitize_text(fg.get('legend_excerpt', '')), 150)}"
+            )
+            # H9: Derive revision rules path strictly from round number under confinement & extract ONLY this figure's block
+            if st_tag == "failed":
+                raw_round = st_info.get("round")
+                if isinstance(raw_round, int) and not isinstance(raw_round, bool) and raw_round >= 1:
+                    expected_rel = f"review/revision_rules_round{raw_round}.md"
+                    from .paper_workflow import _resolve_paper_rel_file
+                    try:
+                        safe_rel, rr_path = _resolve_paper_rel_file(pdir, expected_rel, "revision_rules")
+                        full_rr = rr_path.read_text(encoding="utf-8", errors="replace")
+                        start_m = f"<!-- fig:{slug}:start -->"
+                        end_m = f"<!-- fig:{slug}:end -->"
+                        m = re.search(re.escape(start_m) + r"([\s\S]*?)" + re.escape(end_m), full_rr)
+                        excerpt_src = m.group(1) if m else ""
+                        if excerpt_src.strip():
+                            rr_text = _sanitize_text(excerpt_src)
+                            block.append(f"  - 返修规范（`{safe_rel}`）：{_compact(rr_text, 220)}")
+                    except (WikiError, OSError):
+                        pass
+        block.append("- 强制规范：源码写 `src/figures/`，禁伪统计/死色带/偷换图型，完成后必须显式六维 `rwiki paper review-figure` 落账。")
+    else:
+        block.append(
+            f"- 进度概览：steps={len(meta.get('steps') or [])}, figures={len(meta.get('figures') or [])}, "
+            f"下一步：`{' '.join(nxt['next_action']['argv'])}`"
+        )
+
+    return "\n".join(block), suggested_methods
+
+
 def build_context_pack(
     config: Config,
     *,
@@ -125,6 +242,9 @@ def build_context_pack(
     method_ids: list[str] | None = None,
     stage: str | None = None,
     project_root: Path | None = None,
+    paper_id: str | None = None,
+    role: str | None = None,
+    target: str | None = None,
     max_chars: int = DEFAULT_MAX_CHARS,
 ) -> dict[str, Any]:
     """Assemble a concise, focused Markdown context pack for a task or subagent."""
@@ -133,8 +253,16 @@ def build_context_pack(
     explicit_methods = [m.strip() for m in (method_ids or []) if isinstance(m, str) and m.strip()]
     explicit_scenario = scenario_id.strip() if isinstance(scenario_id, str) and scenario_id.strip() else None
     clean_project_id = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
-    if not any((clean_project_id, explicit_scenario, explicit_methods, project_root)):
-        raise WikiError("至少需指定 --project、--scenario、--method 或 --project-root 之一")
+    clean_paper_id = paper_id.strip() if isinstance(paper_id, str) and paper_id.strip() else None
+    clean_role = role.strip().lower() if isinstance(role, str) and role.strip() else None
+    clean_target = target.strip() if isinstance(target, str) and target.strip() else None
+
+    if (clean_role or clean_target) and not clean_paper_id:
+        raise WikiError("指定 --role 或 --target 时必须同时指定 --paper <paper_id>")
+    if clean_role is not None and clean_role not in ("analysis", "figure"):
+        raise WikiError(f"--role 仅支持 analysis 或 figure（收到: {role!r}）")
+    if not any((clean_project_id, explicit_scenario, explicit_methods, project_root, clean_paper_id)):
+        raise WikiError("至少需指定 --project、--scenario、--method、--project-root 或 --paper 之一")
 
     root = config.wiki_root
     stage_query = stage.strip() if isinstance(stage, str) and stage.strip() else None
@@ -144,6 +272,7 @@ def build_context_pack(
         included: dict[str, Any] = {
             "project": None,
             "scenario": None,
+            "paper": None,
             "methods": [],
             "templates": [],
             "interfaces": [],
@@ -160,6 +289,10 @@ def build_context_pack(
 
         header_parts = ["# Research Wiki 聚焦记忆包（Focused Context Pack）"]
         scope_bits = []
+        if clean_paper_id:
+            scope_bits.append(f"paper=`{clean_paper_id}`" + (f"({clean_role})" if clean_role else ""))
+        if clean_target:
+            scope_bits.append(f"target=`{clean_target}`")
         if clean_project_id:
             scope_bits.append(f"project=`{clean_project_id}`")
         if inferred_scenario:
@@ -170,6 +303,19 @@ def build_context_pack(
             scope_bits.append(f"stage=`{stage_query}`")
         header_parts.append(f"> 范围：{' · '.join(scope_bits) if scope_bits else '本地课题现场'} | 预算上限：{max_chars} 字符 | 只读摘要")
         sections.append("\n".join(header_parts))
+
+        # 0. Optional paper replication subagent brief
+        if clean_paper_id:
+            paper_md, paper_methods = _build_paper_brief(
+                config,
+                clean_paper_id,
+                role=clean_role,
+                target=clean_target,
+            )
+            included["paper"] = clean_paper_id
+            sections.append(paper_md)
+            for pm in paper_methods:
+                target_methods.append((pm, False))
 
         # 1. Local project state (summary + accepted lessons)
         if project_root is not None:
@@ -428,6 +574,9 @@ def build_context_pack(
             "selectors": {
                 "project": clean_project_id,
                 "scenario": inferred_scenario,
+                "paper": clean_paper_id,
+                "role": clean_role,
+                "target": clean_target,
                 "methods": explicit_methods,
                 "stage": stage_query,
                 # Redact to basename only so local absolute paths never leak into logs or Wiki artifacts.

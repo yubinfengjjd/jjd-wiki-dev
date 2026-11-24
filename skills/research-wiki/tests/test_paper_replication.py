@@ -209,6 +209,31 @@ def test_paywall_fetch_blocks_honestly_and_user_pdf_flow_succeeds(tmp_path: Path
     planned_main = paper_status(config, "2023-example-hdwgcna")
     assert "Supplementary Figure 1" not in [f["figure"] for f in planned_main["figures"]]
 
+    # v5.9 Gates 1-3: approve plan, verify deps (0 missing -> not_required), review Figure 1 (D1-D6)
+    assert cli_main([
+        "--config", str(cfg_path),
+        "paper", "approve", "2023-example-hdwgcna",
+        "--gate", "plan", "--by", "author", "--json",
+    ]) == 0
+    from PIL import Image
+    sbs_png = paper_dir / "review" / "fig01_side_by_side.png"
+    out_png = paper_dir / "runs" / "fig01.png"
+    fig_script = paper_dir / "src" / "figures" / "fig01.R"
+    Image.new("RGB", (4, 4), color=(255, 0, 0)).save(sbs_png, format="PNG")
+    Image.new("RGB", (4, 4), color=(0, 255, 0)).save(out_png, format="PNG")
+    fig_script.write_text("# fig01 plot\n", encoding="utf-8")
+    assert cli_main([
+        "--config", str(cfg_path),
+        "paper", "review-figure", "2023-example-hdwgcna",
+        "--fig", "Figure 1",
+        "--d1", "pass", "--d2", "pass", "--d3", "pass",
+        "--d4", "pass", "--d5", "pass", "--d6", "pass",
+        "--side-by-side", "review/fig01_side_by_side.png",
+        "--outputs", "runs/fig01.png",
+        "--scripts", "src/figures/fig01.R",
+        "--by", "coordinator", "--json",
+    ]) == 0
+
     # Publish workflow into Wiki with code sync & validate lint passes cleanly
     wid = publish_paper_workflow(
         config,

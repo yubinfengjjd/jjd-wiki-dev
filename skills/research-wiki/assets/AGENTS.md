@@ -40,8 +40,8 @@
 
 ## 检索、调用与子代理聚焦
 
-- 常规链路：`find` → `show` → `use` → `render` / 方法调用。推荐前必读“适用 / 不适用 / 输入”，给作者 1–3 候选与画风差异并等选择；不猜列、不静默改统计。
-- **子代理聚焦记忆包**：派生子代理或进入具体阶段前，用 `rwiki pack --project/--scenario/--method [--stage …] [--project-root …]` 生成受控字符预算的只读简报，避免子代理重读全库。
+- 常规链路：`find` → `show` → `use` → `render` / 方法调用；课题选型/出图/收尾前可先运行只读 `rwiki flow route`（零样本泄漏表头嗅探 + 防跳步检查清单，歧义停机）。推荐前必读“适用 / 不适用 / 输入”，给作者 1–3 候选与画风差异并等选择；不猜列、不静默改统计。
+- **子代理聚焦记忆包**：派生子代理或进入具体阶段前，用 `rwiki pack --project/--scenario/--method/--paper [--role analysis|figure] [--stage …] [--project-root …]` 生成受控字符预算的只读简报，避免子代理重读全库。
 - 课题数据、脚本、成图留在课题目录；任务授权正式写 Wiki 时才 `record-use` / `record-method-use`。
 
 ## 环境、装包审批与文献复刻
@@ -85,3 +85,4 @@
 | `method-families.md` / `knowledge-linking.md` | 方法家族、多实现槽位、验证收据、`figure_relations` 与画风槽位 |
 | `project-reuse.md` / `project-state.md` | 课题选型适配、本地 `_project` 状态层、`lessons` 评审与恢复 |
 | `llm-wiki-mode.md` / `github-workflow.md` | LLM Wiki 三层与网页删除/Obsidian；GitHub Flow、风险档与 CI 跳过范围 |
+| `paper-workflow.md` | 文献复刻 8 阶段状态机与 Gate 1–4 门禁（`rwiki paper`）；Agent 课题只读路由（`rwiki flow route`） |

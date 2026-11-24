@@ -1,0 +1,1058 @@
+"""Read-only anti-skip agent workflow router (`rwiki flow route`) and privacy-safe table sniffer."""
+from __future__ import annotations
+
+import csv
+import io
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from .acceptance import ready_for_use
+from .adapters import CHART_RULES
+from .aliases import resolve_page_ref
+from .asset_checkout import assets_state, profile as checkout_profile
+from .catalog import readable_pages
+from .confine import confined
+from .config import Config
+from .context_pack import _load_local_state, build_context_pack
+from .discovery import discover_methods
+from .dream import consolidate_memory
+from .errors import WikiError
+from .method_verify import (
+    _UNC_PATH_RE,
+    _UNIX_ABS_PATH_RE,
+    _WIN_DRIVE_PATH_RE,
+    _assert_no_reparse_in_chain,
+    _is_reparse,
+    _sanitize_text,
+)
+from .pages import read_page
+from .project_tracker import get_project
+from .read_cache import read_session
+from .spec import load_spec
+from .suggest import suggest, suggest_methods
+from .verification import replay_available
+
+MAX_SNIFF_ROWS = 500
+MAX_SNIFF_BYTES = 2 * 1024 * 1024
+MAX_SNIFF_COLS = 60
+MAX_LIMIT = 100
+MAX_SINCE_DAYS = 3650
+_MAX_NUM_CELL_LEN = 64
+
+_ALLOWED_ENCODINGS = {
+    "utf-8-sig": "utf-8-sig",
+    "utf8-sig": "utf-8-sig",
+    "utf-8": "utf-8",
+    "utf8": "utf-8",
+    "gb18030": "gb18030",
+    "gbk": "gbk",
+}
+_FORBIDDEN_ENCODINGS = frozenset({"latin-1", "latin1", "iso-8859-1", "iso8859-1", "cp1252", "windows-1252"})
+
+# M6: Linear-time, zero-catastrophic-backtracking numeric regexes!
+_INT_RE = re.compile(r"^[+-]?\d+$")
+_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_BOOL_VALS = frozenset({"true", "false", "t", "f", "yes", "no"})
+_NULL_VALS = frozenset({"", "na", "n/a", "nan", "null", "none", "inf", "-inf"})
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SUSPICIOUS_ID_RE = re.compile(r"^(?:[A-Z]{2,6}[-_]\d{4,}|GSM\d+|TCGA-[A-Z0-9-]+|PAT[-_]?\d+|SUBJ[-_]?\d+)$", re.I)
+
+PLAYBOOKS: list[dict[str, Any]] = [
+    {
+        "mode": "analyze",
+        "title": "课题分析选型与实现分支核查",
+        "summary": "基于课题意图与可选数据表头（零样本泄漏），严格区分已验证可执行分析方法与未验证机会清单，输出作者确认闸门与真实可用 CLI 动作。",
+        "principles": [
+            "推荐前必核对适用/不适用与观测单位，等待作者选定方法与分支",
+            "严格区分 verified 可执行方法与 not_run 机会，绝不混淆",
+            "需要安装新包时先列缺失包清单并等作者按批次批准",
+        ],
+    },
+    {
+        "mode": "plot",
+        "title": "课题出图模板与多画风匹配（含显式 bindings 草表）",
+        "summary": "按图型/意图/表头聚合输出槽位（default + 多顶刊 variant 画风），仅对精确同名列生成 bindings 草表，未知列留 null，严禁猜列。",
+        "principles": [
+            "按 (primary_method, chart_types[0]) 槽位呈现主推 default 与可选 variant 画风，等作者挑选",
+            "bindings 仅精确同名自动填充，未知列留 null，附量纲/单位核对提醒",
+            "成图后必须目视检查，数据与成图保留在课题目录内",
+        ],
+    },
+    {
+        "mode": "closeout",
+        "title": "课题收尾复盘与只读记忆巩固提案",
+        "summary": "只读扫描课题本地 _project/、Wiki 课题步进卡与近期日志（复用 rwiki dream），输出待作者授权回写的清单（绝不自动修改正式 Wiki）。",
+        "principles": [
+            "严格只读，绝不自动写入正式 Wiki 页面或覆盖 <!-- user:start --> 区块",
+            "仅在获得作者明确授权后，按清单执行 record-use / record-method-use / project add-step",
+        ],
+    },
+]
+
+_MULTI_STAGE_PATTERNS = (
+    re.compile(r"先.{1,24}(?:再|然后|接着)"),
+    re.compile(r"\bfirst\b.{1,30}\bthen\b", re.I),
+    re.compile(r"\band\s+then\b", re.I),
+)
+_CLOSEOUT_KWS = (
+    "收尾", "复盘", "总结", "回流", "沉淀", "巩固", "经验", "闭环",
+    "closeout", "dream", "wrap up", "wrap-up", "summary", "lesson", "retrospective",
+)
+_PLOT_KWS = (
+    "画图", "出图", "绘图", "作图", "画风", "风格", "配色", "模板", "可视化", "复刻图",
+    "火山图", "热图", "箱线图", "小提琴", "气泡图", "点图", "柱状图", "桑基图", "弦图",
+    "森林图", "生存曲线", "瀑布图", "雷达图", "韦恩", "维恩", "棒棒糖", "三元", "泳道",
+    "volcano", "heatmap", "boxplot", "violin", "dotplot", "barplot", "sankey", "chord",
+    "circos", "forest", "waterfall", "radar", "venn", "upset", "lollipop", "ridge",
+    "plot", "figure", "chart", "visual", "template", "style", "journal",
+)
+_ANALYZE_KWS = (
+    "分析", "差异", "富集", "聚类", "降维", "拟时序", "轨迹", "通讯", "反卷积", "共表达",
+    "生存分析", "机器学习", "预处理", "质控", "批次", "注释", "还能做什么", "下一步", "方法",
+    "seurat", "scanpy", "deseq2", "edger", "limma", "gsea", "gsva", "cellchat", "wgcna",
+    "hdwgcna", "monocle", "slingshot", "rctd", "harmony", "progeny", "aucell",
+    "analyze", "analysis", "method", "differential", "enrichment", "clustering",
+    "trajectory", "deconvolution", "communication", "survival", "preprocess", "qc",
+)
+
+
+def list_playbooks() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "read_only": True,
+        "playbooks": PLAYBOOKS,
+    }
+
+
+def _normalize_encoding(encoding: str | None) -> str:
+    if encoding is None or not str(encoding).strip():
+        return "utf-8-sig"
+    low = str(encoding).strip().lower()
+    if low in _FORBIDDEN_ENCODINGS:
+        raise WikiError(
+            f"禁止使用 {encoding!r} 作为静默解码兜底（防止中文表头或字符静默乱码）；"
+            "请使用 utf-8-sig / utf-8，旧版中文表请显式传 --encoding gb18030"
+        )
+    mapped = _ALLOWED_ENCODINGS.get(low)
+    if not mapped:
+        raise WikiError(
+            f"不支持的编码 {encoding!r}；允许值：utf-8-sig、utf-8、gb18030、gbk"
+        )
+    return mapped
+
+
+def _assert_no_reparse_anywhere(path: Path, label: str) -> None:
+    """Reject symlinks/NTFS junctions anywhere along path up to its filesystem anchor."""
+    cur = Path(os.path.abspath(str(path)))
+    while True:
+        if os.path.lexists(cur) and _is_reparse(cur):
+            raise WikiError(f"禁止经由符号链接或目录联接访问: {label}")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+
+def _decode_bounded_prefix(raw: bytes, enc: str, *, bytes_truncated: bool) -> str:
+    """Decode strictly; when byte-truncated, trim at most 4 trailing incomplete multibyte bytes (never uses latin-1)."""
+    if not bytes_truncated:
+        try:
+            return raw.decode(enc, errors="strict")
+        except UnicodeDecodeError as exc:
+            raise WikiError(
+                f"数据表按 {enc} 严格解码失败（字节位置 {exc.start}）；禁用 latin-1 静默兜底，"
+                "若是旧版中文表请显式传入 --encoding gb18030"
+            ) from exc
+    for trim in range(0, min(5, len(raw))):
+        chunk = raw[: len(raw) - trim] if trim else raw
+        try:
+            return chunk.decode(enc, errors="strict")
+        except UnicodeDecodeError as exc:
+            if exc.start >= len(chunk) - 4:
+                continue
+            raise WikiError(
+                f"数据表按 {enc} 严格解码失败（字节位置 {exc.start}）；禁用 latin-1 静默兜底，"
+                "若是旧版中文表请显式传入 --encoding gb18030"
+            ) from exc
+    raise WikiError(
+        f"数据表按 {enc} 严格解码失败；禁用 latin-1 静默兜底，若是旧版中文表请显式传入 --encoding gb18030"
+    )
+
+
+def _extract_logical_records(
+    text: str,
+    delimiter: str,
+    *,
+    truncated: bool,
+    max_records: int,
+) -> tuple[list[list[str]], bool]:
+    """Strict RFC 4180 logical CSV record parser supporting CR/LF/CRLF, unclosed-quote detection, and lossless truncation."""
+    records: list[list[str]] = []
+    rows_truncated = False
+    n = len(text)
+    i = 0
+    row: list[str] = []
+    field: list[str] = []
+    in_quote = False
+    after_quote = False
+    field_started = False
+
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    field.append('"')
+                    i += 2
+                    continue
+                in_quote = False
+                after_quote = True
+                i += 1
+                continue
+            field.append(ch)
+            i += 1
+            continue
+
+        # C12: Strict RFC 4180 — after closing quote, ONLY delimiter, record terminator, or EOF is legal!
+        if after_quote:
+            if ch == delimiter:
+                row.append("".join(field))
+                field = []
+                field_started = False
+                after_quote = False
+                i += 1
+                continue
+            if ch == "\r" or ch == "\n":
+                row.append("".join(field))
+                field = []
+                field_started = False
+                after_quote = False
+                if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+                    i += 2
+                else:
+                    i += 1
+                if any(cell.strip() for cell in row):
+                    records.append(row)
+                    if len(records) > max_records:
+                        rows_truncated = True
+                        return records[:max_records], True
+                row = []
+                continue
+            raise WikiError("数据表 CSV/TSV 引号闭合后出现非法字符，拒绝解析")
+
+        if ch == '"':
+            if not field_started:
+                in_quote = True
+                field_started = True
+                i += 1
+                continue
+            raise WikiError("数据表 CSV/TSV 非引用字段内出现非法引号，拒绝解析")
+        if ch == delimiter:
+            row.append("".join(field))
+            field = []
+            field_started = False
+            i += 1
+            continue
+        if ch == "\r" or ch == "\n":
+            row.append("".join(field))
+            field = []
+            field_started = False
+            if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+                i += 2
+            else:
+                i += 1
+            if any(cell.strip() for cell in row):
+                records.append(row)
+                if len(records) > max_records:
+                    rows_truncated = True
+                    return records[:max_records], True
+            row = []
+            continue
+
+        field.append(ch)
+        field_started = True
+        i += 1
+
+    # End of buffer handling
+    if in_quote:
+        if not truncated:
+            raise WikiError("数据表 CSV/TSV 存在未闭合引号，拒绝解析")
+        # Truncated inside a quoted multiline record: discard ONLY this incomplete tail record!
+        return records, True
+
+    if row or field_started:
+        if truncated:
+            # Byte cutoff landed mid-record before a terminator: discard ONLY this incomplete tail record!
+            return records, True
+        row.append("".join(field))
+        if any(cell.strip() for cell in row):
+            records.append(row)
+            if len(records) > max_records:
+                return records[:max_records], True
+
+    return records, rows_truncated
+
+
+def _detect_delimiter(text: str, suffix: str, *, truncated: bool) -> str:
+    """Detect delimiter using full logical header records rather than raw physical lines."""
+    candidates = ("\t", ",", ";")
+    best_delim = "\t" if suffix.lower() in (".tsv", ".tab") else ","
+    best_score = -1
+    for delim in candidates:
+        try:
+            recs, _ = _extract_logical_records(text, delim, truncated=truncated, max_records=3)
+        except WikiError:
+            continue
+        if not recs:
+            continue
+        c0 = len(recs[0])
+        if c0 <= 1:
+            continue
+        consistent = sum(1 for r in recs[1:] if len(r) == c0)
+        score = c0 * 10 + consistent * 5 + (2 if (delim == "\t" and suffix.lower() in (".tsv", ".tab")) else 0)
+        if score > best_score:
+            best_score = score
+            best_delim = delim
+    return best_delim
+
+
+_EMBEDDED_POSIX_PATH_RE = re.compile(
+    r"(?:^|[\s(\[{'\"=,:;])/[A-Za-z0-9_\u4e00-\u9fff][^\s<>|\"'*?]*"
+)
+_EMBEDDED_WIN_DRIVE_RE = re.compile(
+    r"(?:^|[\s(\[{'\"=,:;])[A-Za-z]:[\\/][^<>|\"'*?\r\n]+"
+)
+_EMBEDDED_WIN_ROOT_RE = re.compile(
+    r"(?:^|[\s(\[{'\"=,:;])\\[^\\/<>|\"'*?\r\n]+(?:[\\/][^<>|\"'*?\r\n]+|\.[A-Za-z0-9]{1,8})"
+)
+
+
+def _is_path_or_unsafe_header_cell(cell: str) -> bool:
+    s = (cell or "").strip()
+    if not s:
+        return False
+    if _WIN_DRIVE_PATH_RE.search(s) or _UNC_PATH_RE.search(s) or _UNIX_ABS_PATH_RE.search(s):
+        return True
+    # A8 & C10: Catch BOTH whole-cell AND embedded local paths (e.g. "Sample output /opt/project", "data C:/foo", "\dir\file")
+    # while preserving legitimate bio ratio headers like "mg/mL", "Ro/e", "A/B_ratio", or "group / condition".
+    if _EMBEDDED_POSIX_PATH_RE.search(s) or _EMBEDDED_WIN_DRIVE_RE.search(s) or _EMBEDDED_WIN_ROOT_RE.search(s):
+        return True
+    if s.startswith("/") and len(s) >= 2:
+        return True
+    if s.startswith("\\") and len(s) >= 2:
+        return True
+    if _CONTROL_CHARS_RE.search(s):
+        return True
+    return False
+
+
+def _looks_headerless(row: list[str], *, explicit_header: bool = False) -> bool:
+    """Heuristically detect headerless data rows (numeric cells or sample IDs); path headers are sanitized per-column when explicit."""
+    if not row:
+        return False
+    for cell in row:
+        s = (cell or "").strip()
+        if not s:
+            continue
+        if len(s) <= _MAX_NUM_CELL_LEN and (_INT_RE.match(s) or _FLOAT_RE.match(s)):
+            return True
+        if not explicit_header and _is_path_or_unsafe_header_cell(s):
+            return True
+        if _SUSPICIOUS_ID_RE.match(s):
+            return True
+    return False
+
+
+def _infer_col_type(type_flags: set[str], non_null: int) -> str:
+    if non_null == 0:
+        return "empty"
+    if type_flags == {"integer"}:
+        return "integer"
+    if type_flags <= {"integer", "float"}:
+        return "float"
+    if type_flags == {"boolean"}:
+        return "boolean"
+    return "string"
+
+
+def sniff_table_safe(
+    path: Path,
+    *,
+    encoding: str | None = None,
+    max_rows: int = MAX_SNIFF_ROWS,
+    max_bytes: int = MAX_SNIFF_BYTES,
+    max_cols: int = MAX_SNIFF_COLS,
+    project_root: Path | None = None,
+    has_header: bool = False,
+) -> dict[str, Any]:
+    """Bounded streaming CSV/TSV schema sniffer with ZERO sample values and ZERO absolute paths.
+
+    A8 privacy guarantee: by default (`has_header=False`), row 1 is NEVER echoed as column names so
+    unconfirmed headerless pure-text data can never leak; pass `has_header=True` (`--has-header`) only
+    when the caller explicitly confirms row 1 is a non-sensitive schema header.
+    """
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+        raise WikiError("max_rows 必须为正整数")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 256:
+        raise WikiError("max_bytes 必须为 >= 256 的整数")
+    if isinstance(max_cols, bool) or not isinstance(max_cols, int) or max_cols < 1:
+        raise WikiError("max_cols 必须为正整数")
+    if not isinstance(has_header, bool):
+        raise WikiError("has_header 必须为布尔值")
+
+    enc = _normalize_encoding(encoding)
+    target = Path(path)
+    if project_root is not None:
+        proot = Path(project_root)
+        if not confined(target, proot, proot):
+            raise WikiError("数据表路径超出 --project-root 范围")
+        _assert_no_reparse_in_chain(target, proot, f"data ({target.name})")
+        _assert_no_reparse_anywhere(proot, "project_root")
+    else:
+        _assert_no_reparse_anywhere(target, f"data ({target.name})")
+
+    if not target.is_file():
+        raise WikiError(f"数据表不存在或不是普通文件: {target.name}")
+
+    try:
+        with target.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError as exc:
+        raise WikiError(f"无法读取数据表 {target.name}: {type(exc).__name__}") from exc
+
+    bytes_truncated = len(raw) > max_bytes
+    if bytes_truncated:
+        raw = raw[:max_bytes]
+
+    text = _decode_bounded_prefix(raw, enc, bytes_truncated=bytes_truncated)
+    if not text.strip():
+        raise WikiError(f"数据表内容为空: {target.name}")
+
+    delim = _detect_delimiter(text, target.suffix, truncated=bytes_truncated)
+    records, rows_truncated = _extract_logical_records(
+        text, delim, truncated=bytes_truncated, max_records=max_rows + 1
+    )
+    if not records:
+        if bytes_truncated:
+            raise WikiError("数据表首条逻辑记录超过安全字节上限，无法安全嗅探")
+        raise WikiError(f"数据表缺少可解析的完整记录: {target.name}")
+
+    header_warnings: list[str] = []
+    first_row = records[0]
+    treated_headerless = (not has_header) or _looks_headerless(first_row, explicit_header=has_header)
+
+    if treated_headerless:
+        if not has_header:
+            header_warnings.append("默认安全模式（未显式传 --has-header）：使用合成列名 col_1..col_N，绝不透出首行文本；确认首行为表头时请显式传 --has-header")
+        else:
+            header_warnings.append("首行疑似数据记录或含路径/样本标识，已降级使用合成列名 col_1..col_N（禁止自动绑定）")
+        raw_header = [f"col_{i + 1}" for i in range(len(first_row))]
+        data_rows = records[:max_rows]
+        if len(records) > max_rows:
+            rows_truncated = True
+    else:
+        raw_header = first_row
+        data_rows = records[1 : max_rows + 1]
+        if len(records) > max_rows + 1:
+            rows_truncated = True
+
+    total_columns = len(raw_header)
+    if total_columns == 0:
+        raise WikiError(f"数据表缺少表头列: {target.name}")
+
+    columns_truncated = total_columns > max_cols
+    inspected_raw = raw_header[:max_cols]
+
+    # Collision-free deduplication & sanitization of column names; track ambiguous/synthetic columns
+    used_names: set[str] = set()
+    raw_counts: dict[str, int] = {}
+    col_names: list[str] = []
+    ambiguous_columns: set[str] = set()
+
+    for idx, raw_name in enumerate(inspected_raw):
+        cleaned = _CONTROL_CHARS_RE.sub("", (raw_name or "").strip())
+        if not cleaned or _is_path_or_unsafe_header_cell(cleaned):
+            synth = f"col_{idx + 1}"
+            while synth in used_names:
+                synth = f"{synth}_x"
+            if not cleaned:
+                header_warnings.append(f"第 {idx + 1} 列为空表头，已临时命名为 {synth}")
+            else:
+                header_warnings.append(f"第 {idx + 1} 列表头含路径或非法字符，已脱敏命名为 {synth}")
+            used_names.add(synth)
+            col_names.append(synth)
+            ambiguous_columns.add(synth)
+            continue
+
+        cleaned = _sanitize_text(cleaned)
+        raw_counts[cleaned] = raw_counts.get(cleaned, 0) + 1
+        if cleaned not in used_names:
+            used_names.add(cleaned)
+            col_names.append(cleaned)
+            if treated_headerless:
+                ambiguous_columns.add(cleaned)
+        else:
+            # Mark both the original and renamed columns ambiguous so auto-binding never guesses!
+            ambiguous_columns.add(cleaned)
+            dup_idx = 2
+            while f"{cleaned}__dup{dup_idx}" in used_names:
+                dup_idx += 1
+            dedup_name = f"{cleaned}__dup{dup_idx}"
+            header_warnings.append(f"存在重复或碰撞列名 {cleaned}，第 {idx + 1} 列记为 {dedup_name}（禁止自动绑定）")
+            used_names.add(dedup_name)
+            col_names.append(dedup_name)
+            ambiguous_columns.add(dedup_name)
+
+    n_cols = len(col_names)
+    non_null = [0] * n_cols
+    type_flags: list[set[str]] = [set() for _ in range(n_cols)]
+    unique_hashes: list[set[int]] = [set() for _ in range(n_cols)]
+
+    rows_scanned = 0
+    for row in data_rows:
+        rows_scanned += 1
+        for i in range(min(n_cols, len(row))):
+            val = row[i].strip()
+            if val.lower() in _NULL_VALS:
+                continue
+            non_null[i] += 1
+            if len(unique_hashes[i]) < max_rows + 1:
+                unique_hashes[i].add(hash(val))
+            if len(val) > _MAX_NUM_CELL_LEN:
+                type_flags[i].add("string")
+            elif _INT_RE.match(val):
+                type_flags[i].add("integer")
+            elif _FLOAT_RE.match(val):
+                type_flags[i].add("float")
+            elif val.lower() in _BOOL_VALS:
+                type_flags[i].add("boolean")
+            else:
+                type_flags[i].add("string")
+
+    columns_meta = [
+        {
+            "name": col_names[i],
+            "inferred_type": _infer_col_type(type_flags[i], non_null[i]),
+            "non_null_count": non_null[i],
+            "unique_count": len(unique_hashes[i]),
+            "bindable": col_names[i] not in ambiguous_columns,
+        }
+        for i in range(n_cols)
+    ]
+
+    return {
+        "filename": target.name,
+        "delimiter": delim,
+        "encoding": enc,
+        "has_header": not treated_headerless,
+        "total_columns": total_columns,
+        "inspected_columns": n_cols,
+        "columns_truncated": columns_truncated,
+        "rows_scanned": rows_scanned,
+        "rows_truncated": rows_truncated,
+        "bytes_truncated": bytes_truncated,
+        "header_warnings": header_warnings,
+        "columns": columns_meta,
+    }
+
+
+def _classify_intent(intent: str) -> tuple[str | None, dict[str, list[str]]]:
+    low = (intent or "").strip().casefold()
+    if not low:
+        return None, {"analyze": [], "plot": [], "closeout": []}
+
+    hits = {
+        "closeout": [kw for kw in _CLOSEOUT_KWS if kw in low],
+        "plot": [kw for kw in _PLOT_KWS if kw in low],
+        "analyze": [kw for kw in _ANALYZE_KWS if kw in low],
+    }
+    active_modes = [m for m, ws in hits.items() if ws]
+    if not active_modes:
+        return None, hits
+
+    # M8: Explicit multi-stage phrasing OR hitting >= 2 distinct workflows ALWAYS stops for clarification!
+    if any(p.search(low) for p in _MULTI_STAGE_PATTERNS) and len(active_modes) >= 2:
+        return None, hits
+    if len(active_modes) >= 2:
+        return None, hits
+    return active_modes[0], hits
+
+
+def _infer_chart_types_from_intent(intent: str) -> list[str]:
+    low = (intent or "").casefold()
+    matched: list[str] = []
+    for slug, pattern in CHART_RULES:
+        if re.search(pattern, low, re.I):
+            matched.append(slug)
+    return matched
+
+
+def _exact_bindings_draft(spec: dict[str, Any], sniffed: dict[str, Any]) -> dict[str, Any]:
+    bindable_cols = {
+        c["name"] for c in (sniffed.get("columns") or [])
+        if isinstance(c, dict) and c.get("bindable", True)
+    }
+    tables_draft: dict[str, dict[str, Any]] = {}
+    missing_required: list[str] = []
+    matched_count = 0
+
+    for tbl_name, tbl_spec in (spec.get("tables") or {}).items():
+        if not isinstance(tbl_spec, dict):
+            continue
+        cols_spec = tbl_spec.get("columns") or {}
+        col_map: dict[str, str | None] = {}
+        for field_name, field_info in cols_spec.items():
+            is_required = True if not isinstance(field_info, dict) else bool(field_info.get("required", True))
+            if field_name in bindable_cols:
+                col_map[field_name] = field_name
+                matched_count += 1
+            else:
+                col_map[field_name] = None
+                if is_required:
+                    missing_required.append(f"{tbl_name}.{field_name}")
+        tables_draft[tbl_name] = {
+            "interface": tbl_spec.get("interface"),
+            "columns": col_map,
+        }
+
+    return {
+        "requires_author_confirmation": True,
+        "exact_matches_only": True,
+        "matched_columns_count": matched_count,
+        "unmatched_required_columns": missing_required,
+        "unit_granularity_reminder": (
+            "请作者逐列核对字段含义、每行观测单位与量纲（如 log2FC vs foldChange、padj vs p_val），"
+            "严禁按列名相似猜列、换算单位或静默聚合；未匹配或重复/无表头的必需列保持 null 待作者显式填写。"
+        ),
+        "tables": tables_draft,
+    }
+
+
+def _evidence_state_for_page(config: Config, page: Path, prof: str, *, verified_ok: bool) -> str:
+    if prof == "light":
+        st = assets_state(config, page)
+        if st.get("state") == "not_downloaded":
+            return "not_checked_in_light_checkout"
+    return "verified" if verified_ok else "not_verified"
+
+
+def _route_analyze(
+    config: Config,
+    *,
+    intent: str,
+    sniffed: dict[str, Any] | None,
+    project_id: str | None,
+    project_root: Path | None,
+    method_id: str | None,
+    limit: int,
+    prof: str,
+) -> dict[str, Any]:
+    col_csv = ",".join(c["name"] for c in sniffed["columns"] if c.get("bindable", True)) if sniffed else None
+    verified_raw = suggest_methods(config, query=intent, columns=col_csv or None, limit=limit)
+    disc_raw = discover_methods(config, query=intent, limit=max(limit * 2, 6))
+
+    verified_candidates: list[dict[str, Any]] = []
+    verified_ids: set[str] = set()
+    for item in verified_raw:
+        mid = str(item.get("id") or "")
+        verified_ids.add(mid)
+        mpage = config.wiki_root / str(item.get("page") or f"methods/{mid}.md")
+        impls = item.get("implementations") or []
+        ev_state = _evidence_state_for_page(config, mpage, prof, verified_ok=bool(impls))
+        verified_candidates.append({
+            "id": mid,
+            "title": item.get("title"),
+            "page": item.get("page"),
+            "status": item.get("status"),
+            "score": item.get("score"),
+            "reasons": item.get("reasons") or [],
+            "applicable": item.get("applicable") or "",
+            "not_applicable": item.get("not_applicable") or "",
+            "inputs": item.get("inputs") or [],
+            "outputs": item.get("outputs") or [],
+            "verified_implementations": [im.get("id") for im in impls if isinstance(im, dict)],
+            "evidence_state": ev_state,
+            "executable": ev_state == "verified" or (prof == "full" and item.get("status") == "ready"),
+        })
+
+    opportunity_candidates: list[dict[str, Any]] = []
+    for cand in disc_raw.get("candidates") or []:
+        cid = str(cand.get("id") or "")
+        if cid in verified_ids and cand.get("executable"):
+            continue
+        opportunity_candidates.append({
+            "id": cid,
+            "title": cand.get("title"),
+            "page": cand.get("page"),
+            "status": cand.get("status"),
+            "executable": False,
+            "evidence_state": "not_checked_in_light_checkout" if prof == "light" else "opportunity_only",
+            "gaps": cand.get("gaps") or [],
+            "reasons": cand.get("reasons") or [],
+        })
+        if len(opportunity_candidates) >= limit:
+            break
+
+    context_pack_summary = None
+    pack_methods = [method_id] if method_id else ([verified_candidates[0]["id"]] if verified_candidates else None)
+    if any((project_id, pack_methods, project_root)):
+        try:
+            pack = build_context_pack(
+                config,
+                project_id=project_id,
+                method_ids=pack_methods,
+                project_root=project_root,
+                max_chars=2400,
+            )
+            context_pack_summary = {
+                "included": pack["included"],
+                "char_count": pack["char_count"],
+                "truncated": pack["truncated"],
+                "markdown": pack["markdown"],
+            }
+        except WikiError:
+            context_pack_summary = None
+
+    actions: list[dict[str, Any]] = []
+    for cand in verified_candidates[:limit]:
+        cid = cand["id"]
+        actions.append({"label": f"查看方法详情与适用边界 ({cid})", "argv": ["rwiki", "show", cid], "requires_author_choice": False})
+        if cand["evidence_state"] == "not_checked_in_light_checkout":
+            actions.append({"label": f"轻量检出需先拉取条目资产 ({cid})", "argv": ["rwiki", "assets", "fetch", cid], "requires_author_choice": True})
+        actions.append({"label": f"作者选定后复制到课题目录 ({cid})", "argv": ["rwiki", "use", cid, "--project", "<课题目录>"], "requires_author_choice": True})
+    if project_id:
+        actions.append({
+            "label": "获得作者授权后登记课题步进卡",
+            "argv": ["rwiki", "project", "add-step", project_id, "--title", "<步骤标题>"],
+            "requires_author_choice": True,
+        })
+
+    return {
+        "verified_candidates": verified_candidates,
+        "opportunity_candidates": opportunity_candidates,
+        "opportunity_note": "opportunity_candidates 仅为未验证/缺分支研究机会，不可直接当作可执行推荐。",
+        "context_pack": context_pack_summary,
+        "author_gates": [
+            "推荐前必核对方法页的「适用 / 不适用 / 输入」与课题数据观测单位、量纲和统计前提",
+            "请作者在 verified_candidates 与实现分支中选定 1 套方案，再执行 rwiki use",
+            "若涉及新装 R/Python 包，先整理缺失包清单交作者按批次批准后再安装至 Wiki 专用环境",
+        ],
+        "actions": actions,
+    }
+
+
+def _route_plot(
+    config: Config,
+    *,
+    intent: str,
+    sniffed: dict[str, Any] | None,
+    method_id: str | None,
+    limit: int,
+    prof: str,
+) -> dict[str, Any]:
+    col_names = [c["name"] for c in sniffed["columns"] if c.get("bindable", True)] if sniffed else []
+    col_csv = ",".join(col_names) if col_names else None
+    chart_types = _infer_chart_types_from_intent(intent)
+
+    raw_hits = suggest(config, chart_types, col_csv, intent, max(limit * 3, 9))
+    hit_by_id = {str(h.get("id") or ""): h for h in raw_hits if h.get("kind") == "template"}
+
+    slot_members: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    tpl_meta_by_id: dict[str, tuple[Path, dict[str, Any]]] = {}
+    for path, meta in readable_pages(config.wiki_root):
+        if meta.get("type") != "template" or meta.get("status") == "archived":
+            continue
+        tid = str(meta.get("id") or path.stem)
+        tpl_meta_by_id[tid] = (path, meta)
+        pm = str(meta.get("primary_method") or "").strip()
+        cts = meta.get("chart_types") if isinstance(meta.get("chart_types"), list) else []
+        ct0 = str(cts[0]).strip() if cts else ""
+        if pm and ct0:
+            is_ready = ready_for_use(config, path, meta)
+            slot_members.setdefault((pm, ct0), []).append({
+                "id": tid,
+                "title": meta.get("title") or tid,
+                "status": meta.get("status"),
+                "ready_for_use": is_ready,
+                "style_tier": str(meta.get("style_tier") or "default"),
+                "journal_style": str(meta.get("journal_style") or ""),
+                "evidence_state": _evidence_state_for_page(
+                    config, path, prof, verified_ok=replay_available(path.with_suffix(""))
+                ),
+            })
+
+    canonical_method: str | None = None
+    if method_id:
+        mpage = resolve_page_ref(config.wiki_root, method_id, expected_type="method")
+        canonical_method = mpage.stem if mpage is not None else method_id
+
+    slots: list[dict[str, Any]] = []
+    seen_slots: set[str] = set()
+    actions: list[dict[str, Any]] = []
+
+    for hit in raw_hits:
+        if hit.get("kind") != "template":
+            continue
+        tid = str(hit.get("id") or "")
+        info = tpl_meta_by_id.get(tid)
+        if info is None:
+            continue
+        tpage, tmeta = info
+        pm = str(tmeta.get("primary_method") or "").strip()
+        if canonical_method and pm and pm != canonical_method:
+            continue
+        cts = tmeta.get("chart_types") if isinstance(tmeta.get("chart_types"), list) else []
+        ct0 = str(cts[0]).strip() if cts else ""
+        slot_key = f"{pm or 'unmapped'}::{ct0 or tid}"
+        if slot_key in seen_slots:
+            continue
+        seen_slots.add(slot_key)
+
+        members = slot_members.get((pm, ct0), []) if (pm and ct0) else []
+        # M7: Promote default member ONLY if it ALSO passed ready_for_use! Never downgrade a ready hit to draft!
+        eligible_default = next(
+            (m for m in members if m["style_tier"] == "default" and m["ready_for_use"]),
+            None,
+        )
+        lead_id = eligible_default["id"] if eligible_default else tid
+        lead_page, lead_meta = tpl_meta_by_id.get(lead_id, (tpage, tmeta))
+        lead_hit = hit_by_id.get(lead_id, hit)
+        variants = [m for m in members if m["id"] != lead_id]
+
+        lead_ev = _evidence_state_for_page(
+            config, lead_page, prof, verified_ok=replay_available(lead_page.with_suffix(""))
+        )
+        bindings_draft = None
+        try:
+            spec = load_spec(lead_page.with_suffix(""))
+            if sniffed is not None:
+                bindings_draft = _exact_bindings_draft(spec, sniffed)
+        except WikiError:
+            bindings_draft = None
+
+        slots.append({
+            "slot": slot_key,
+            "primary_method": pm or None,
+            "chart_type": ct0 or None,
+            "default_template": {
+                "id": lead_id,
+                "title": lead_meta.get("title") or lead_id,
+                "status": lead_meta.get("status"),
+                "page": f"templates/{lead_id}.md",
+                "preview": f"templates/{lead_id}/preview.png",
+                "journal_style": str(lead_meta.get("journal_style") or ""),
+                "style_tier": str(lead_meta.get("style_tier") or "default"),
+                "evidence_state": lead_ev,
+                "score": lead_hit.get("score"),
+                "reasons": lead_hit.get("reasons") or [],
+            },
+            "variants_count": len(variants),
+            "variants": variants,
+            "bindings_draft": bindings_draft,
+        })
+
+        actions.append({"label": f"查看主推模板说明与输入契约 ({lead_id})", "argv": ["rwiki", "show", lead_id], "requires_author_choice": False})
+        if lead_ev == "not_checked_in_light_checkout":
+            actions.append({"label": f"轻量检出需先拉取模板资产 ({lead_id})", "argv": ["rwiki", "assets", "fetch", lead_id], "requires_author_choice": True})
+        else:
+            actions.append({"label": f"作者选定画风后复制到课题目录 ({lead_id})", "argv": ["rwiki", "use", lead_id, "--project", "<课题目录>"], "requires_author_choice": True})
+            actions.append({
+                "label": f"作者确认 bindings.json 后渲染出图 ({lead_id})",
+                "argv": ["rwiki", "render", lead_id, "--data", "<数据目录>", "--out", "<输出目录>", "--bindings", "<bindings.json>"],
+                "requires_author_choice": True,
+            })
+        if len(slots) >= limit:
+            break
+
+    return {
+        "inferred_chart_types": chart_types,
+        "slots": slots,
+        "author_gates": [
+            "请作者在 default 与可选顶刊 variant 画风中确认目标模板",
+            "请作者逐列核对 bindings_draft（精确同名仅作初稿，未知或重复/无表头列为 null），确认单位、量纲与每行粒度，严禁猜列",
+            "渲染成图后必须目视检查标签、图例与坐标轴无截断碰撞",
+        ],
+        "actions": actions,
+    }
+
+
+def _route_closeout(
+    config: Config,
+    *,
+    project_id: str | None,
+    project_root: Path | None,
+    since_days: int,
+) -> dict[str, Any]:
+    local_state = None
+    if project_root is not None:
+        local_state = _load_local_state(Path(project_root))
+
+    wiki_project = None
+    project_warning = None
+    if project_id:
+        try:
+            proj = get_project(config, project_id)
+            wiki_project = {
+                "id": proj["id"],
+                "title": proj["title"],
+                "steps_count": len(proj.get("steps") or []),
+            }
+        except WikiError as exc:
+            project_warning = str(exc)
+
+    dream_report = consolidate_memory(
+        config,
+        since_days=since_days,
+        project_roots=[Path(project_root)] if project_root is not None else None,
+    )
+
+    # L1: Preserve --project-root placeholder when local project_root was scanned
+    dream_argv = ["rwiki", "dream", "--since-days", str(since_days)]
+    if project_root is not None:
+        dream_argv.extend(["--project-root", "<课题目录>"])
+
+    actions: list[dict[str, Any]] = [
+        {"label": "查看离线记忆巩固提案（只读）", "argv": dream_argv, "requires_author_choice": False},
+    ]
+    if project_id:
+        actions.append({
+            "label": "经作者授权后向课题步进卡追加总结步骤",
+            "argv": ["rwiki", "project", "add-step", project_id, "--title", "<阶段收尾标题>"],
+            "requires_author_choice": True,
+        })
+    actions.append({
+        "label": "经作者授权后登记绘图模板使用记录",
+        "argv": ["rwiki", "record-use", "<模板id>", "--project", project_id or "<课题slug>", "--title", "<标题>", "--output", "<成图路径>"],
+        "requires_author_choice": True,
+    })
+    actions.append({
+        "label": "经作者授权后登记分析方法使用记录",
+        "argv": ["rwiki", "record-method-use", "--method", "<方法id>", "--project", project_id or "<课题slug>", "--title", "<标题>", "--project-root", "<课题目录>", "--run", "<run_id>"],
+        "requires_author_choice": True,
+    })
+
+    return {
+        "wiki_project": wiki_project,
+        "project_warning": project_warning,
+        "local_state_summary": {
+            "has_summary": bool(local_state and local_state.get("summary")),
+            "accepted_lessons_count": len((local_state or {}).get("accepted_lessons") or []),
+            "warnings": (local_state or {}).get("warnings") or [],
+        } if local_state is not None else None,
+        "dream_summary": {
+            "since_days": since_days,
+            "proposals_count": len(dream_report.get("proposals") or []),
+            "proposals": (dream_report.get("proposals") or [])[:8],
+            "metrics": dream_report.get("metrics") or {},
+        },
+        "author_authorization_checklist": [
+            "本路由严格只读，绝不自动写入正式 Wiki 或修改 <!-- user:start --> 作者区块",
+            "请作者审阅上述提案与本地 _project/lessons，明确授权需要回写正式 Wiki 的条目",
+            "仅对作者批准的条目依次运行 record-use / record-method-use / project add-step 并 save",
+        ],
+        "actions": actions,
+    }
+
+
+def route_flow(
+    config: Config,
+    *,
+    mode: str = "auto",
+    intent: str = "",
+    data_path: Path | None = None,
+    encoding: str | None = None,
+    has_header: bool = False,
+    project_id: str | None = None,
+    project_root: Path | None = None,
+    method_id: str | None = None,
+    limit: int = 3,
+    since_days: int = 30,
+) -> dict[str, Any]:
+    """Strictly read-only anti-skip agent workflow router compatible with light & full checkouts."""
+    clean_mode = (mode or "auto").strip().lower()
+    if clean_mode not in ("auto", "analyze", "plot", "closeout"):
+        raise WikiError(f"--mode 必须为 auto / analyze / plot / closeout（收到: {mode!r}）")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_LIMIT:
+        raise WikiError(f"--limit 必须为 1 到 {MAX_LIMIT} 之间的整数")
+    if isinstance(since_days, bool) or not isinstance(since_days, int) or since_days < 1 or since_days > MAX_SINCE_DAYS:
+        raise WikiError(f"--since-days 必须为 1 到 {MAX_SINCE_DAYS} 之间的整数")
+
+    clean_intent = (intent or "").strip()
+    clean_project_id = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
+    clean_method_id = method_id.strip() if isinstance(method_id, str) and method_id.strip() else None
+
+    # M8: Classify intent FIRST before reading data_path so ambiguous/empty requests stop cleanly without touching disk!
+    resolved_mode: str | None = clean_mode
+    intent_hits: dict[str, list[str]] = {}
+    if clean_mode == "auto":
+        resolved_mode, intent_hits = _classify_intent(clean_intent)
+        if resolved_mode is None:
+            return {
+                "schema_version": 1,
+                "read_only": True,
+                "checkout_profile": checkout_profile(config),
+                "requested_mode": "auto",
+                "resolved_mode": None,
+                "needs_clarification": True,
+                "clarification_question": (
+                    "当前需求意图不够明确或同时涵盖多种工作流（分析选型 / 出图套模 / 课题收尾），"
+                    "请明确选择一种模式：analyze（选分析方法）、plot（选绘图模板与画风）或 closeout（课题收尾复盘）。"
+                ),
+                "intent_signals": intent_hits,
+                "table_schema": None,
+                "actions": [],
+            }
+
+    sniffed: dict[str, Any] | None = None
+    if data_path is not None:
+        sniffed = sniff_table_safe(
+            Path(data_path),
+            encoding=encoding,
+            project_root=project_root,
+            has_header=has_header,
+        )
+
+    prof = checkout_profile(config)
+    with read_session():
+        if resolved_mode == "analyze":
+            payload = _route_analyze(
+                config,
+                intent=clean_intent,
+                sniffed=sniffed,
+                project_id=clean_project_id,
+                project_root=project_root,
+                method_id=clean_method_id,
+                limit=limit,
+                prof=prof,
+            )
+        elif resolved_mode == "plot":
+            payload = _route_plot(
+                config,
+                intent=clean_intent,
+                sniffed=sniffed,
+                method_id=clean_method_id,
+                limit=limit,
+                prof=prof,
+            )
+        else:
+            payload = _route_closeout(
+                config,
+                project_id=clean_project_id,
+                project_root=project_root,
+                since_days=since_days,
+            )
+
+    return {
+        "schema_version": 1,
+        "read_only": True,
+        "checkout_profile": prof,
+        "requested_mode": clean_mode,
+        "resolved_mode": resolved_mode,
+        "needs_clarification": False,
+        "project_id": clean_project_id,
+        "project_root_name": (Path(project_root).name or "project") if project_root is not None else None,
+        "table_schema": sniffed,
+        **payload,
+    }

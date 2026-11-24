@@ -88,6 +88,10 @@ def confirm_method(config: Config, id: str) -> None:
         raise WikiError(f"方法必须为 draft: {id} ({meta['status']})")
     from .acceptance import entry_errors, record_acceptance
     errors = entry_errors(config, page)
+    if meta.get("method_kind") == "workflow":
+        from .paper_workflow import workflow_pre_ready_errors
+        pre = workflow_pre_ready_errors(config, page.stem, include_global_lint=True)
+        errors.extend(pre["errors"])
     if errors:
         raise WikiError('入库验收未通过：' + '；'.join(errors))
     # Receipt first (status is outside the snapshot): a failure never leaves a ready page without one.

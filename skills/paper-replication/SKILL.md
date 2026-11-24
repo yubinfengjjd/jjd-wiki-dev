@@ -7,6 +7,8 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
 
 本技能把“二手推文 / 文献线索 → 原文献与附加材料归档 → 正文/附加材料步骤对齐与非计算面板剥离 → 小规模复刻计划 → 子代理分步执行 → 主协调者自审验收 → 本地与 Wiki 双份固化”收口成一条可审计闭环。**动物实验、细胞培养/转染、WB/流式等湿实验（`excluded_wet_lab`）、非计算研究设计/机制模式示意图（`excluded_schematic`）与纯显微/IHC/mIF 影像（`excluded_imaging`）明确剔除，不纳入复刻或通用模板范围。**
 
+> **6 端统一状态机与门禁契约 SSOT**：完整命令面（`status --next` / `next` / `deps-check` / `approve` / `review-figure` / `publish --check-only` / `pack --paper`）与 Gate 1–4 失效矩阵统一维护于 `research-wiki` 技能目录的 `references/paper-workflow.md`（由 `tools/deploy.py` 自动同步全部 6 个宿主端）。每次推进阶段前先运行 `rwiki paper status <paper_id> --next`（或 MCP `rwiki_paper_next`）确认当前闸门与精确下一步。
+
 ## 底线与停机条件
 
 1. **禁止降级猜全文**：只准依据原文献全文 PDF + 附加材料（Supplementary Materials）+ 作者开源仓库做复刻；若 OA 链路失败、遇到付费墙或人机验证拦截，立即停机并请作者提供本地 HTML / PDF / 附加材料（`rwiki paper fetch <id> --pdf <路径> --supp <路径>`），禁止跳过原文仅凭推文脑补步骤。

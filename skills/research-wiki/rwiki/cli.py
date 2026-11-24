@@ -258,7 +258,7 @@ def parser() -> argparse.ArgumentParser:
     p_step.add_argument("--project-title", help="新建课题卡时的标题")
     p_step.add_argument("--json", action="store_true")
 
-    paper = commands.add_parser("paper", help="文献复刻流水线：trace / fetch / parse / plan / publish / status")
+    paper = commands.add_parser("paper", help="文献复刻流水线：trace / fetch / parse / plan / deps-check / approve / review-figure / publish / status / next")
     paper_sub = paper.add_subparsers(dest="paper_command", required=True)
     pp_trace = paper_sub.add_parser("trace", help="从二手推文/DOI/PMID/标题溯源原文献并初始化工作区")
     pp_trace.add_argument("--id", dest="paper_id", default="")
@@ -270,6 +270,7 @@ def parser() -> argparse.ArgumentParser:
     pp_trace.add_argument("--post-file", type=Path)
     pp_trace.add_argument("--repo", dest="repo_url", default="")
     pp_trace.add_argument("--offline", action="store_true")
+    pp_trace.add_argument("--force-reinit", action="store_true", help="显式重置已有 paper.json（先自动备份）")
     pp_trace.add_argument("--json", action="store_true")
 
     pp_fetch = paper_sub.add_parser("fetch", help="下载 OA 全文 PDF（不绕过付费墙）或导入本地 PDF 与附加材料，并克隆开源代码仓")
@@ -294,6 +295,42 @@ def parser() -> argparse.ArgumentParser:
     pp_plan.add_argument("--main-only", action="store_true", help="仅规划 Main Figures（排除附图）")
     pp_plan.add_argument("--json", action="store_true")
 
+    pp_deps = paper_sub.add_parser("deps-check", help="只读核查文献 R/Python 必需依赖（加 --record 落盘脱敏报告）")
+    pp_deps.add_argument("paper_id")
+    pp_deps.add_argument("--record", action="store_true", help="将脱敏依赖报告写入 review/deps_report.json")
+    pp_deps.add_argument("--json", action="store_true")
+
+    pp_approve = paper_sub.add_parser("approve", help="落账人工门禁审批（Gate 1: plan | Gate 2: deps）")
+    pp_approve.add_argument("paper_id")
+    pp_approve.add_argument("--gate", required=True, help="门禁名称：plan 或 deps（Gate 3 须用 review-figure）")
+    pp_approve.add_argument("--by", required=True, help="审批署名（仅作审计备注）")
+    pp_approve.add_argument("--note", default="", help="审批备注说明")
+    pp_approve.add_argument("--expect-revision", type=int, default=None, help="乐观并发校验 revision")
+    pp_approve.add_argument("--expect-digest", default=None, help="TOCTOU 摘要校验")
+    pp_approve.add_argument("--revoke", action="store_true", help="追加撤销记录（不删除历史）")
+    pp_approve.add_argument("--json", action="store_true")
+
+    pp_rev = paper_sub.add_parser("review-figure", help="逐图显式六维视觉复审落账（D1-D6，禁 --pass-all）")
+    pp_rev.add_argument("paper_id")
+    pp_rev.add_argument("--fig", dest="fig_id", default="")
+    pp_rev.add_argument("--d1", choices=("pass", "fail"))
+    pp_rev.add_argument("--d2", choices=("pass", "fail"))
+    pp_rev.add_argument("--d3", choices=("pass", "fail"))
+    pp_rev.add_argument("--d4", choices=("pass", "fail"))
+    pp_rev.add_argument("--d5", choices=("pass", "fail"))
+    pp_rev.add_argument("--d6", choices=("pass", "fail"))
+    pp_rev.add_argument("--by", required=True, help="复审署名（仅作审计备注）")
+    pp_rev.add_argument("--side-by-side", dest="side_by_side", default="", help="工作区内并排对比图相对路径")
+    pp_rev.add_argument("--outputs", nargs="*", default=[], help="工作区内复刻产物相对路径")
+    pp_rev.add_argument("--scripts", nargs="*", default=[], help="工作区内绘图脚本相对路径")
+    pp_rev.add_argument("--no-scripts-reason", dest="no_scripts_reason", default="", help="确无本地绘图脚本时的显式签注")
+    pp_rev.add_argument("--round", dest="round_num", type=int, default=1)
+    pp_rev.add_argument("--note", default="", help="复审说明或返修规范")
+    pp_rev.add_argument("--batch", type=Path, help="批量显式六维复审 JSON 文件路径")
+    pp_rev.add_argument("--skip-empty", dest="skip_empty", default="", help="0 计算图时的显式签字说明")
+    pp_rev.add_argument("--expect-revision", type=int, default=None)
+    pp_rev.add_argument("--json", action="store_true")
+
     pp_pub = paper_sub.add_parser("publish", help="将复刻串联流程及源码快照发布为 Wiki workflow 方法页")
     pp_pub.add_argument("paper_id")
     pp_pub.add_argument("--id", dest="workflow_id", required=True)
@@ -306,11 +343,35 @@ def parser() -> argparse.ArgumentParser:
     pp_pub.add_argument("--dedup-note", default="")
     pp_pub.add_argument("--no-sync-code", action="store_true")
     pp_pub.add_argument("--force", action="store_true")
+    pp_pub.add_argument("--check-only", action="store_true", help="只读预检（与正式发布共用门禁，不写文件）")
     pp_pub.add_argument("--json", action="store_true")
 
-    pp_stat = paper_sub.add_parser("status", help="查看文献工作区进度")
+    pp_stat = paper_sub.add_parser("status", help="查看文献工作区进度（单篇加 --next 计算实时状态机与下一步）")
     pp_stat.add_argument("paper_id", nargs="?", default="")
+    pp_stat.add_argument("--next", dest="show_next", action="store_true", help="实时计算 8 阶段状态、卡点与下一步 argv")
     pp_stat.add_argument("--json", action="store_true")
+
+    pp_next = paper_sub.add_parser("next", help="status <paper_id> --next 的只读薄别名")
+    pp_next.add_argument("paper_id")
+    pp_next.add_argument("--json", action="store_true")
+
+    flow_cmd = commands.add_parser("flow", help="Agent 课题调用只读路由与防跳步向导（零状态、兼容 light 检出）")
+    flow_sub = flow_cmd.add_subparsers(dest="flow_command", required=True)
+    f_route = flow_sub.add_parser("route", help="按模式与意图路由至 analyze / plot / closeout 剧本")
+    f_route.add_argument("--mode", choices=("auto", "analyze", "plot", "closeout"), default="auto")
+    f_route.add_argument("--intent", "--q", dest="intent", default="", help="课题需求/分析问题/目标图型描述")
+    f_route.add_argument("--data", type=Path, help="可选本地 CSV/TSV 数据表（流式脱敏嗅探，默认不透出首行文本）")
+    f_route.add_argument("--encoding", default=None, help="数据表编码（默认严格 utf-8-sig；旧版中文表显式传 gb18030）")
+    hdr_grp = f_route.add_mutually_exclusive_group()
+    hdr_grp.add_argument("--has-header", dest="has_header", action="store_true", help="显式确认首行为表头行（仅确认后才透出脱敏列名与精确 bindings）")
+    hdr_grp.add_argument("--no-header", dest="no_header", action="store_true", help="显式声明数据表无表头行（默认即安全合成列名）")
+    f_route.add_argument("--project", dest="project_id", help="可选 Wiki 课题卡 slug")
+    f_route.add_argument("--project-root", type=Path, help="可选本地课题目录（只读校验路径与 _project）")
+    f_route.add_argument("--method", dest="method_id", help="可选聚焦分析方法 id")
+    f_route.add_argument("--limit", type=int, default=3)
+    f_route.add_argument("--since-days", type=int, default=30)
+    f_route.add_argument("--list", dest="list_playbooks", action="store_true", help="列出全部可用剧本与核心原则")
+    f_route.add_argument("--json", action="store_true")
 
     clean_cmd = commands.add_parser("clean", help="盘点并清理过期临时目录、UI 冒烟目录与已退役探针残留")
     clean_cmd.add_argument("--apply", action="store_true", help="实际执行清理（默认仅 dry-run 预览）")
@@ -331,6 +392,9 @@ def parser() -> argparse.ArgumentParser:
     pack_cmd.add_argument("--method", dest="method_ids", action="append", default=[], help="目标分析方法 id（可重复）")
     pack_cmd.add_argument("--stage", default="", help="可选阶段过滤词（如 Stage 3、空转、轨迹）")
     pack_cmd.add_argument("--project-root", type=Path, help="可选本机课题目录（只读纳入 _project/summary.md 与 accepted lessons）")
+    pack_cmd.add_argument("--paper", dest="paper_id", help="可选文献工作区 paper_id（生成子代理窄任务卡）")
+    pack_cmd.add_argument("--role", choices=("analysis", "figure"), help="配合 --paper 使用的子代理角色")
+    pack_cmd.add_argument("--target", default="", help="配合 --paper 使用的目标步骤 step_id 或图号（如 fig01）")
     pack_cmd.add_argument("--max-chars", type=int, default=4000, help="输出 Markdown 字符预算上限（默认 4000，最小 400）")
     pack_cmd.add_argument("--json", action="store_true")
 
@@ -497,10 +561,10 @@ def main(argv: list[str] | None = None) -> int:
                 'project', 'find', 'show', 'use', 'serve', 'lint', 'pending',
                 'suggest', 'suggest-methods', 'suggest-pipeline', 'discover-methods',
                 'next', 'contact-sheet', 'render', 'render-layout', 'check-entry',
-                'check-dup', 'curate-audit', 'clean', 'dream', 'pack'} and not (
+                'check-dup', 'curate-audit', 'clean', 'dream', 'pack', 'flow'} and not (
                     args.command == 'map-method' and args.audit
                 ) and not (
-                    args.command == 'paper' and args.paper_command != 'publish'
+                    args.command == 'paper' and (args.paper_command != 'publish' or getattr(args, 'check_only', False))
                 ) and not (
                     args.command == 'log-rotate' and not args.apply
                 ):
@@ -578,12 +642,35 @@ def main(argv: list[str] | None = None) -> int:
                 method_ids=args.method_ids or None,
                 stage=args.stage or None,
                 project_root=args.project_root,
+                paper_id=args.paper_id,
+                role=args.role,
+                target=args.target or None,
                 max_chars=args.max_chars,
             )
             if args.json:
                 _print(payload)
             else:
                 print(payload["markdown"], end="")
+            return 0
+        if args.command == "flow":
+            from .agent_flow import list_playbooks, route_flow
+            if args.list_playbooks:
+                res = list_playbooks()
+            else:
+                res = route_flow(
+                    config,
+                    mode=args.mode,
+                    intent=args.intent,
+                    data_path=args.data,
+                    encoding=args.encoding,
+                    has_header=bool(getattr(args, "has_header", False)),
+                    project_id=args.project_id,
+                    project_root=args.project_root,
+                    method_id=args.method_id,
+                    limit=args.limit,
+                    since_days=args.since_days,
+                )
+            _print(res) if getattr(args, "json", False) else print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
         if args.command == "log-rotate":
             from .log_archive import rotate_log
@@ -611,6 +698,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "paper":
             from . import paper as paper_mod
+            from . import paper_workflow as pw_mod
             verb = args.paper_command
             if verb == "trace":
                 res = paper_mod.trace_paper(
@@ -624,6 +712,7 @@ def main(argv: list[str] | None = None) -> int:
                     source_text_path=args.post_file,
                     repo_url=args.repo_url,
                     offline=args.offline,
+                    force_reinit=args.force_reinit,
                 )
             elif verb == "fetch":
                 res = paper_mod.fetch_paper(
@@ -649,8 +738,43 @@ def main(argv: list[str] | None = None) -> int:
                     max_samples=args.max_samples,
                     include_supp=not args.main_only,
                 )
+            elif verb == "deps-check":
+                res = pw_mod.deps_check(config, args.paper_id, record=args.record)
+            elif verb == "approve":
+                res = pw_mod.approve_gate(
+                    config,
+                    args.paper_id,
+                    gate=args.gate,
+                    by=args.by,
+                    note=args.note,
+                    expect_revision=args.expect_revision,
+                    expect_digest=args.expect_digest,
+                    revoke=args.revoke,
+                )
+            elif verb == "review-figure":
+                dims = {
+                    d: getattr(args, d)
+                    for d in ("d1", "d2", "d3", "d4", "d5", "d6")
+                    if getattr(args, d) is not None
+                }
+                res = pw_mod.review_figure(
+                    config,
+                    args.paper_id,
+                    fig_id=args.fig_id or None,
+                    dims=dims or None,
+                    by=args.by,
+                    side_by_side=args.side_by_side,
+                    outputs=args.outputs or None,
+                    scripts=args.scripts or None,
+                    no_scripts_reason=args.no_scripts_reason,
+                    round_num=args.round_num,
+                    note=args.note,
+                    batch_path=args.batch,
+                    skip_empty_reason=args.skip_empty,
+                    expect_revision=args.expect_revision,
+                )
             elif verb == "publish":
-                wid = paper_mod.publish_paper_workflow(
+                pub_out = paper_mod.publish_paper_workflow(
                     config,
                     args.paper_id,
                     workflow_id=args.workflow_id,
@@ -663,10 +787,22 @@ def main(argv: list[str] | None = None) -> int:
                     dedup_note=args.dedup_note,
                     sync_code=not args.no_sync_code,
                     force=args.force,
+                    check_only=args.check_only,
                 )
-                res = {"workflow_id": wid, "paper_id": args.paper_id}
+                if args.check_only:
+                    res = pub_out
+                    _print(res) if getattr(args, "json", False) else print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return 0 if res.get("ok") else 1
+                res = {"workflow_id": pub_out, "paper_id": args.paper_id}
+            elif verb == "next":
+                res = pw_mod.paper_next(config, args.paper_id)
             else:
-                res = paper_mod.paper_status(config, args.paper_id)
+                if getattr(args, "show_next", False):
+                    if not (args.paper_id or "").strip():
+                        raise WikiError("使用 --next 时必须指定具体的 <paper_id>")
+                    res = pw_mod.paper_next(config, args.paper_id.strip())
+                else:
+                    res = paper_mod.paper_status(config, args.paper_id)
             _print(res) if getattr(args, "json", False) else print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
         if args.command == "gh":

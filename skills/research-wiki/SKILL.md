@@ -20,8 +20,9 @@ description: Use when the author wants a template, figure or analysis method fro
 - 参数以 `rwiki <命令> --help` 为准；命令输出里的 `wiki.py …` 换成 `rwiki …` 即可。
 - 写页面、收录或改状态前读总库 `AGENTS.md`（路径 = 本技能 config.json 的 `wiki_root`），底线以它为准。
 
-## 日常：找到并调用（find → show → use）
+## 日常：找到并调用（flow route → find → show → use）
 
+0. `rwiki flow route [--mode auto|analyze|plot|closeout] --intent "<需求>" [--data <csv/tsv>] [--project <slug>] [--project-root <dir>]`（及 MCP `rwiki_flow`）：只读防跳步路由与流式脱敏表头嗅探（零样本泄漏、兼容 `light` 检出、歧义时主动停机澄清）；`plot` 自动按槽位呈现 `default` + 多顶刊 `variant` 与精确同名 `bindings_draft`（未知留 `null`），`closeout` 复用 `dream` 输出授权回写清单。
 1. `rwiki find <场景/图型/分析名…> [--kind method|template|recipe|scenario|interface|chart-type|project|layout|source|item] [--scope knowledge|source] [--runnable]`：默认对完整知识正文按章节做离线 BM25 检索，页面合并后显示命中章节、片段和匹配原因；相关性优先。`source` 只搜索本机已下载的代码和来源说明。
 2. `rwiki show <id>`：用途、适用/不适用、输入、许可、最近运行。读完再给作者 1–3 个候选与差异，等作者选；已有选择就复用。
 3. `rwiki use <id> --project <课题目录>`：代码复制到 `<课题>\wiki-use\<名>\`，不改 Wiki。L0 条目要求来源 trusted。
@@ -92,5 +93,6 @@ medfig-render、medpaper-pipeline 出图前先 `rwiki find`：有可用绘图模
 - references/project-reuse.md、references/project-state.md：课题推荐、适配与课题状态层
 - references/llm-wiki-mode.md：LLM Wiki 模式、网页删除与预览、Obsidian
 - references/github-workflow.md：GitHub Flow、gh 子命令、风险档与门禁、env 段、CI 跳过范围
-- `paper-replication` 技能 & `rwiki paper`：文献复刻的详细前置审批、Panel 覆盖、排除枚举、真实数据、Schema v2 与前端实测规则以 `skills/paper-replication/SKILL.md` 为唯一规范；本技能只负责 CLI 路由与通用 Wiki 维护契约。
+- references/paper-workflow.md：文献复刻 8 阶段状态机与 Gate 1–4 门禁（`rwiki paper status --next` / `deps-check` / `approve` / `review-figure` / `publish --check-only`）、子代理任务卡（`rwiki pack --paper`）与课题只读路由（`rwiki flow route`）的 6 端统一契约 SSOT
+- `paper-replication` 技能 & `rwiki paper`：文献复刻的视觉 1:1、Panel 覆盖、排除枚举、真实数据与前端实测规则见 `skills/paper-replication/SKILL.md`；命令与状态机契约以 `references/paper-workflow.md` 为 6 端 SSOT。
 
