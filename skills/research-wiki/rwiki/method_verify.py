@@ -20,16 +20,47 @@ from .pages import read_page, write_page
 from .runtime_contract import read_manifest
 
 _SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_URL_PROTECT_RE = re.compile(r"(?:https?|ftp|doi|mailto|s3|gs)://[^\s'\"<>)\]]+", re.I)
+_STOPWORD_AHEAD = (
+    r"(?!(?:and|or|for|in|on|at|to|with|from|is|are|was|were|be|been|the|of|by|as|into|onto|via|then|that|this|which|but|not|if|when|where|while|after|before|under|over|about|using|use|see|run|has|have|had|can|will|should|done|exists|contains|failed|succeeded|written|saved|loaded|found|missing|created|updated|deleted|returned|produces|outputs|details|please|note|check|verify|continue)\b)"
+)
+_PATH_TOKEN_CHARS = r"[^\s'\"<>|,;:()\[\]{}，。；：（）【】、]"
+_ATTACHED_PAREN = r"(?:（[^）\r\n]{1,32}）|\([^)\r\n]{1,32}\))?"
+# R13-06: Handle full Unicode word chars (`\w` incl. Latin accents & CJK), space-separated parenthesized path segments
+# followed by `/` or `.ext` (e.g. `/mnt/private (stage 1)/file.csv`), and inline `and` ONLY before a path separator/ext!
+_SPACE_CONT_SEG = (
+    rf"(?:[ \t]+(?:"
+    rf"(?={_PATH_TOKEN_CHARS}*(?:[\\/]|\.[A-Za-z0-9]{{1,8}}(?:\b|$))){_PATH_TOKEN_CHARS}+{_ATTACHED_PAREN}"
+    rf"|\([^)\r\n]{{1,32}}\)(?=[\\/])(?:[\\/]{_PATH_TOKEN_CHARS}+{_ATTACHED_PAREN})*"
+    rf"|（[^）\r\n]{{1,32}}）(?=[\\/])(?:[\\/]{_PATH_TOKEN_CHARS}+{_ATTACHED_PAREN})*"
+    rf"|and(?=(?:[ \t]+[^\s'\"<>|,;:()\[\]{{}}]+){{1,4}}(?:[\\/]|\.[A-Za-z0-9]{{1,8}}(?:\b|$)))"
+    rf"|{_STOPWORD_AHEAD}(?:[\w][\w.\-]*{_ATTACHED_PAREN})"
+    rf"))*"
+)
 _UNC_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9:])\\\\[^\s'\"<>|\\]+\\[^\s'\"<>|\\]+"
-    r"(?:[\\/][^\s'\"<>|]*|(?:[ \t]+(?=[^\s'\"<>|]*(?:[\\/]|\.[A-Za-z0-9]{1,8}(?:\b|$)))[^\s'\"<>|]+))*"
+    rf"(?:[\\/][^\s'\"<>|,;:()\[\]{{}}，。；：（）【】]*{_ATTACHED_PAREN}|{_SPACE_CONT_SEG})*"
 )
 _WIN_DRIVE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]"
-    r"(?:[^\s'\"<>|]+(?:[ \t]+(?=[^\s'\"<>|]*(?:[\\/]|\.[A-Za-z0-9]{1,8}(?:\b|$)))[^\s'\"<>|]+)*)?"
+    rf"(?:[^\s'\"<>|,;:()\[\]{{}}，。；：（）【】]+{_ATTACHED_PAREN}{_SPACE_CONT_SEG})?"
 )
 _UNIX_ABS_PATH_RE = re.compile(
-    r"(?<![\w.])/(?:Users|home|private/tmp|tmp|var/folders)/[^\s'\"]*"
+    r"(?<![\w.:/])/(?:Users|home|private/tmp|tmp|var/folders|mnt|data|opt|etc|srv|root|Volumes)"
+    rf"(?:/[^\s'\"<>)\]|,;:()\[\]{{}}，。；：（）【】]+{_ATTACHED_PAREN}{_SPACE_CONT_SEG})?"
+)
+_FILE_URI_RE = re.compile(r"file://[^\s'\"<>)\]]*", re.I)
+_PATH_ONLY_START_RE = re.compile(
+    r"^(?:file://|[A-Za-z]:[\\/]|\\\\[^\s\\]+\\|/(?:Users|home|private/tmp|tmp|var/folders|mnt|data|opt|etc|srv|root|Volumes)(?:/|$)|/[^\s/]+/[^\s/]+)",
+    re.I,
+)
+_SECOND_PATH_OR_URL_RE = re.compile(
+    r"[ \t]+(?:(?:https?|ftp|doi|mailto|s3|gs|file)://|[A-Za-z]:[\\/]|\\\\|/(?:Users|home|private/tmp|tmp|var/folders|mnt|data|opt|etc|srv|root|Volumes)(?:/|$))",
+    re.I,
+)
+_PROSE_CLAUSE_RE = re.compile(
+    r"(?:[.;!?][ \t]+|[ \t]+(?:is|are|was|were|has|have|had|will|should|failed|succeeded|written|saved|loaded|found|missing|created|updated|deleted|returned|produces|outputs|exists|contains|continue|continues|for details)\b)",
+    re.I,
 )
 
 
@@ -73,11 +104,68 @@ def _sha256_file(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def _sanitize_text(text: str) -> str:
-    """Strip any machine-specific UNC, Windows drive (incl. spaces), or Unix home/tmp paths."""
-    cleaned = _UNC_PATH_RE.sub("<ABS_PATH>", text)
-    cleaned = _WIN_DRIVE_PATH_RE.sub("<ABS_PATH>", cleaned)
-    cleaned = _UNIX_ABS_PATH_RE.sub("<ABS_PATH>", cleaned)
+_QUOTED_ABS_PATH_RE = re.compile(
+    r"(?P<q>[\"'`])(?P<val>(?:[A-Za-z]:[\\/][^\"'`\r\n]+|\\\\[^\\/\s\"'`\r\n]+\\[^\"'`\r\n]+|/(?:[^\"'`\r\n/]+/)+[^\"'`\r\n/]+))(?P=q)"
+)
+_POSIX_SEG_CHAR = r"[^\s/\"'`<>|,;:()\[\]{}，。；：（）【】]"
+_GENERAL_POSIX_ABS_RE = re.compile(
+    rf"(?P<posix>(?<![\w.:/])/(?:{_POSIX_SEG_CHAR}+/)*(?:{_POSIX_SEG_CHAR}+)"
+    rf"(?:(?:[ \t]+(?=[^\s\"'`<>|,;:()\[\]{{}}，。；：（）【】]*(?:/|\.[A-Za-z0-9]{{1,8}}(?:\b|$)))"
+    rf"[^\s\"'`<>|,;:()\[\]{{}}，。；：（）【】]+)+|/{_POSIX_SEG_CHAR}+)"
+    rf"(?:/[^\s\"'`<>|,;:()\[\]{{}}，。；：（）【】]+|{_SPACE_CONT_SEG})*)"
+)
+
+
+def _strip_trailing_sentence_punct(match_text: str) -> tuple[str, str]:
+    """Keep trailing sentence punctuation (e.g. '.' at end of prose) while redacting the full path."""
+    trail = ""
+    while match_text and match_text[-1] in ".,;:!?":
+        trail = match_text[-1] + trail
+        match_text = match_text[:-1]
+    return match_text, trail
+
+
+def _sanitize_text(text: Any) -> str:
+    """Strip any machine-specific file:// URI, UNC, Windows drive, or POSIX abs paths (incl. path-only values, Unicode, spaces & parenthesized segments) while strictly protecting full URLs and prose (M2, M4, M5, M10, R9-M5, R10-M2, R13-06)."""
+    if text is None:
+        return ""
+    raw = text if isinstance(text, str) else str(text)
+    # R13-06: Treat standalone single-line path-only values as atomic path units (e.g., `/mnt/private for review`, `D:\private and research cohort`)!
+    stripped = raw.strip()
+    if (
+        stripped
+        and "\n" not in stripped
+        and "\r" not in stripped
+        and not _URL_PROTECT_RE.search(stripped)
+        and _PATH_ONLY_START_RE.match(stripped)
+        and not _SECOND_PATH_OR_URL_RE.search(stripped)
+        and not _PROSE_CLAUSE_RE.search(stripped)
+    ):
+        lead_ws = raw[: len(raw) - len(raw.lstrip())]
+        trail_ws = raw[len(raw.rstrip()) :]
+        _, punct = _strip_trailing_sentence_punct(stripped)
+        return f"{lead_ws}<ABS_PATH>{punct}{trail_ws}"
+
+    # R10-M2: Protect ALL full URL spans BEFORE running any filesystem substitution so URLs like https://.../a-/data/x are never corrupted!
+    protected_urls: list[str] = []
+
+    def _stash_url(match: re.Match[str]) -> str:
+        idx = len(protected_urls)
+        protected_urls.append(match.group(0))
+        return f"\x00RWIKIURL{idx}\x00"
+
+    cleaned = _URL_PROTECT_RE.sub(_stash_url, raw)
+    cleaned = _FILE_URI_RE.sub("<ABS_PATH>", cleaned)
+    cleaned = _QUOTED_ABS_PATH_RE.sub(lambda m: f"{m.group('q')}<ABS_PATH>{m.group('q')}", cleaned)
+    cleaned = _UNC_PATH_RE.sub(lambda m: "<ABS_PATH>" + _strip_trailing_sentence_punct(m.group(0))[1], cleaned)
+    cleaned = _WIN_DRIVE_PATH_RE.sub(lambda m: "<ABS_PATH>" + _strip_trailing_sentence_punct(m.group(0))[1], cleaned)
+    cleaned = _UNIX_ABS_PATH_RE.sub(lambda m: "<ABS_PATH>" + _strip_trailing_sentence_punct(m.group(0))[1], cleaned)
+    cleaned = _GENERAL_POSIX_ABS_RE.sub(
+        lambda m: "<ABS_PATH>" + _strip_trailing_sentence_punct(m.group("posix"))[1],
+        cleaned,
+    )
+    for idx, url in enumerate(protected_urls):
+        cleaned = cleaned.replace(f"\x00RWIKIURL{idx}\x00", url)
     return cleaned
 
 

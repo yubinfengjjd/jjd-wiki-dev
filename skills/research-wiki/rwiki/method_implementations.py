@@ -257,7 +257,7 @@ def implementation_status(page: Path, meta=None) -> list[dict]:
                     continue
                 if hashlib.sha256(current.read_bytes()).hexdigest() != digest.lower():
                     status['state'] = 'stale'
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
             status.update(state='invalid', scope='')
         result.append(status)
     # Duplicate ids invalidate every ambiguous branch.

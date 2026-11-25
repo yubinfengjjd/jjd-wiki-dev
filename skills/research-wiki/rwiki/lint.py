@@ -565,7 +565,12 @@ def lint(config: Config, ci: bool = False) -> list[str]:
     raw_parsed = []
     canonical_ids: dict[tuple[str, str], str] = {}
     for path in page_paths(root):
-        meta, body, parse_error = parse_page(path.read_text(encoding="utf-8"))
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raw_parsed.append((path, {}, "", f"页面无法按 UTF-8 读取（{type(exc).__name__}）"))
+            continue
+        meta, body, parse_error = parse_page(raw_text)
         raw_parsed.append((path, meta, body, parse_error))
         if not parse_error:
             ptype = meta.get("type")
@@ -698,24 +703,40 @@ def lint(config: Config, ci: bool = False) -> list[str]:
             if get_block(body, "facts") != page_facts(config, meta):
                 report("WARN", path, "facts 与资产不一致，请运行 save")
     index = root / "index.md"
-    actual_index = index.read_text(encoding="utf-8") if index.exists() else ""
-    for target in extract_links(actual_index):
-        if not resolve(root, target).exists():
-            report("ERROR", index, f"断链或嵌入目标不存在: {target}", resolve(root, target))
+    index_decode_failed = False
+    actual_index = ""
+    if index.exists():
+        try:
+            actual_index = index.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            index_decode_failed = True
+            report("ERROR", index, f"index.md 无法按 UTF-8 读取（{type(exc).__name__}），请核查或运行 save 重建")
+    if not index_decode_failed:
+        for target in extract_links(actual_index):
+            if not resolve(root, target).exists():
+                report("ERROR", index, f"断链或嵌入目标不存在: {target}", resolve(root, target))
     # Malformed metadata still belongs in the directory; lint reports its problems separately.
     from .catalog import readable_pages
     current_pages = readable_pages(root)
-    if actual_index != render_index(root, current_pages):
+    if not index_decode_failed and actual_index != render_index(root, current_pages):
         report("WARN", index, "index.md 与页面不一致，请运行 save")
     archive_index = root / ARCHIVE_INDEX
     expected_archive = render_archive_index(root, current_pages)
-    actual_archive = archive_index.read_text(encoding="utf-8") if archive_index.exists() else ""
-    if actual_archive:
-        for target in extract_links(actual_archive):
-            if not resolve(root, target).exists():
-                report("ERROR", archive_index, f"断链或嵌入目标不存在: {target}", resolve(root, target))
-    if bool(expected_archive) != archive_index.is_file() or actual_archive != expected_archive:
-        report("WARN", archive_index, f"{ARCHIVE_INDEX} 与页面不一致，请运行 save")
+    archive_decode_failed = False
+    actual_archive = ""
+    if archive_index.exists():
+        try:
+            actual_archive = archive_index.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            archive_decode_failed = True
+            report("ERROR", archive_index, f"{ARCHIVE_INDEX} 无法按 UTF-8 读取（{type(exc).__name__}），请核查或运行 save 重建")
+    if not archive_decode_failed:
+        if actual_archive:
+            for target in extract_links(actual_archive):
+                if not resolve(root, target).exists():
+                    report("ERROR", archive_index, f"断链或嵌入目标不存在: {target}", resolve(root, target))
+        if bool(expected_archive) != archive_index.is_file() or actual_archive != expected_archive:
+            report("WARN", archive_index, f"{ARCHIVE_INDEX} 与页面不一致，请运行 save")
     if vocab_error:
         diagnostics.append(f"ERROR taxonomy: {vocab_error}")
     # Enforce Output Slot governance per (primary_method, primary_chart_type) among active templates

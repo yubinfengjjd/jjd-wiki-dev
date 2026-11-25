@@ -684,14 +684,16 @@ def create_app(config: Config) -> FastAPI:
 
     @app.get("/api/log")
     def log():
-        from .log_archive import read_all_log_entries
+        from .log_archive import read_chronological_log_entries
 
-        entries = [
+        try:
+            items = read_chronological_log_entries(root, newest_first=True)
+        except WikiError as error:
+            raise HTTPException(503, detail=str(error), headers={"Retry-After": "1"}) from error
+        return [
             {"time": item["time"], "message": item["message"]}
-            for item in read_all_log_entries(root)
+            for item in items
         ]
-        # logs/YYYY-MM.md (chronological) + log.md (append-only), so file order is time order.
-        return entries[::-1]
 
     @app.post("/api/layouts/{entry_id}/signoff")
     def signoff(entry_id: str):

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .config import Config
 from .errors import WikiError
-from .pages import read_page, write_page
+from .pages import block_bounds, block_error, read_page, write_page
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 STEP_HEADING_RE = re.compile(
@@ -26,14 +26,58 @@ def _validate_id(project_id: str) -> str:
     return pid
 
 
+USER_START_MARKER = "<!-- user:start -->"
+USER_END_MARKER = "<!-- user:end -->"
+_PLAUSIBLE_USER_MARKER_RE = re.compile(r"<!--\s*user\s*:\s*(?:start|end)\b(?:[^>]*-->)?", re.I)
+
+
+def strip_author_block_safe(body: str) -> tuple[str, str | None]:
+    """Fail-closed removal of `<!-- user:start --> ... <!-- user:end -->` author-only content (M7, M8, R9-M2).
+
+    On canonical unique markers, removes the complete canonical delimiter pair and its inner
+    content while preserving public content on both sides. On malformed, non-canonical
+    (e.g. extra whitespace or case drift), unclosed, or duplicated user markers, truncates
+    strictly before the earliest plausible marker and returns a diagnostic warning so
+    author-only notes can NEVER leak into structured extraction. Genuinely markerless
+    legacy cards are preserved untouched.
+    """
+    plausible = list(_PLAUSIBLE_USER_MARKER_RE.finditer(body))
+    err = block_error(body, "user")
+    if err is None:
+        start, end = block_bounds(body, "user")
+        outer_start = start - len(USER_START_MARKER)
+        outer_end = end + len(USER_END_MARKER)
+        # R9-M2: Exclude the two exact canonical delimiter spans; flag any extra plausible marker outside them!
+        outside_plausible = [
+            m for m in plausible
+            if not (m.start() == outer_start and m.end() == start)
+            and not (m.start() == end and m.end() == outer_end)
+            and (m.start() < outer_start or m.start() >= outer_end)
+        ]
+        if not outside_plausible:
+            return body[:outer_start] + body[outer_end:], None
+        cut_at = min(outer_start, *(m.start() for m in outside_plausible))
+        return body[:cut_at], "作者保护区存在额外非标准 user 标记，已按保守策略截断最早标记之后内容以防私有笔记外泄"
+    if not plausible:
+        return body, None
+    cut_at = plausible[0].start()
+    return body[:cut_at], f"作者保护区 user 标记异常（{err}），已截断最早疑似标记之后内容以防私有笔记外泄"
+
+
+def _agent_body_only(body: str) -> str:
+    """Exclude author-only `user` block fail-closed before structured extraction (M7, M8)."""
+    return strip_author_block_safe(body)[0]
+
+
 def parse_steps(body: str) -> list[dict]:
-    """Parse `### Step N：...` sections with the 3-line stepwise card fields."""
-    matches = list(STEP_HEADING_RE.finditer(body))
+    """Parse `### Step N：...` sections from the agent-authored body (excluding the `user` block) (M7)."""
+    agent_body = _agent_body_only(body)
+    matches = list(STEP_HEADING_RE.finditer(agent_body))
     steps: list[dict] = []
     for idx, match in enumerate(matches):
         start = match.end()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(body)
-        chunk = body[start:end]
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(agent_body)
+        chunk = agent_body[start:end]
         # Stop before HTML comment markers or next level-2 heading
         stop = re.search(r"^(?:##\s|<!--\s*user:)", chunk, re.M)
         if stop:
@@ -67,6 +111,7 @@ def parse_steps(body: str) -> list[dict]:
 
 def _project_dict(config: Config, path: Path, meta: dict, body: str) -> dict:
     slug = str(meta.get("slug") or path.stem)
+    _, user_warn = strip_author_block_safe(body)
     return {
         "id": slug,
         "slug": slug,
@@ -75,25 +120,35 @@ def _project_dict(config: Config, path: Path, meta: dict, body: str) -> dict:
         "meta": meta,
         "steps": parse_steps(body),
         "body": body,
+        "user_block_warning": user_warn,
     }
 
 
-def list_projects(config: Config) -> list[dict]:
-    """List all non-template project pages under `wiki/projects/*.md`."""
+def list_projects_with_warnings(config: Config) -> tuple[list[dict], list[str]]:
+    """List all readable non-template project pages plus relative-path warnings for unreadable/corrupt files (M6)."""
     directory = _projects_dir(config)
     if not directory.is_dir():
-        return []
+        return [], []
     projects: list[dict] = []
+    warnings: list[str] = []
     for path in sorted(directory.glob("*.md")):
         if path.name.startswith("_"):
             continue
+        rel = path.relative_to(config.wiki_root).as_posix()
         try:
             meta, body = read_page(path)
-        except WikiError:
+        except (WikiError, OSError, UnicodeDecodeError) as exc:
+            warnings.append(f"课题页无法读取或解码，已跳过: {rel} ({type(exc).__name__})")
             continue
         if meta.get("type") != "project":
             continue
         projects.append(_project_dict(config, path, meta, body))
+    return projects, warnings
+
+
+def list_projects(config: Config) -> list[dict]:
+    """List all non-template project pages under `wiki/projects/*.md`."""
+    projects, _ = list_projects_with_warnings(config)
     return projects
 
 
@@ -123,50 +178,76 @@ def add_project_step(
     if not step_title:
         raise WikiError("步骤标题不能为空")
 
-    directory = _projects_dir(config)
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{pid}.md"
-    if path.is_file():
-        meta, body = read_page(path)
-    else:
-        heading = (project_title or pid).strip()
-        meta = {"type": "project", "slug": pid, "title": heading, "templates": []}
-        body = f"# {heading}\n\n## 课题步进记录\n\n<!-- user:start -->\n<!-- user:end -->\n"
+    # R11-9 & R12-F08: Reject author-protection markers AND embedded line breaks in single-line step fields BEFORE writing!
+    tpl_raw_check = " ".join(str(x) for x in templates) if isinstance(templates, list) else str(templates or "")
+    for field_name, field_val in (
+        ("title", step_title),
+        ("templates", tpl_raw_check),
+        ("observation", str(observation or "")),
+        ("next_branch", str(next_branch or "")),
+        ("project_title", str(project_title or "")),
+    ):
+        if _PLAUSIBLE_USER_MARKER_RE.search(field_val):
+            raise WikiError(
+                "步骤字段不能包含 <!-- user:start --> / <!-- user:end --> 作者保护区标记，请移除或改写后再追加步骤"
+            )
+        if "\n" in field_val or "\r" in field_val:
+            raise WikiError(
+                f"步骤单行字段 {field_name} 不能包含换行符（以防注入伪造标题或破坏步骤结构），请合并为单行后再写入"
+            )
 
-    existing = parse_steps(body)
-    step_num = (max(item["step"] for item in existing) + 1) if existing else 1
-
-    if isinstance(templates, list):
-        tpl_items = [str(item).strip() for item in templates if str(item).strip()]
-        tpl_text = "、".join(tpl_items)
-    else:
-        tpl_text = str(templates).strip()
-        tpl_items = [part.strip(" `") for part in re.split(r"[,，、;；]+", tpl_text) if part.strip(" `")]
-
-    recorded_tpls = meta.setdefault("templates", [])
-    if isinstance(recorded_tpls, list):
-        for item in tpl_items:
-            if item not in recorded_tpls and (config.wiki_root / "templates" / f"{item}.md").is_file():
-                recorded_tpls.append(item)
-
-    block = (
-        f"### Step {step_num}：{step_title}\n"
-        f"- **【所用模版】**：{tpl_text or '待补充'}\n"
-        f"- **【观察结果与排坑】**：{observation.strip() or '待补充'}\n"
-        f"- **【触发下一步】**：{next_branch.strip() or '待确定'}\n"
-    )
-    marker = "<!-- user:start -->"
-    if marker in body:
-        idx = body.index(marker)
-        prefix = body[:idx].rstrip()
-        new_body = f"{prefix}\n\n{block}\n{body[idx:]}"
-    else:
-        new_body = f"{body.rstrip()}\n\n{block}"
-
-    write_page(path, meta, new_body)
-    if commit and (config.wiki_root / ".git").exists():
-        from .store import save
-        save(config, f"project {pid}: step {step_num}")
     from .read_cache import invalidate_cache
-    invalidate_cache(config.wiki_root)
-    return _project_dict(config, path, meta, new_body)
+    from .store import save, vault_write_lock
+
+    with vault_write_lock(config.wiki_root):
+        directory = _projects_dir(config)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{pid}.md"
+        if path.is_file():
+            meta, body = read_page(path)
+            # R9-M3: Refuse to append steps when author-protection markers are malformed so hidden duplicates can never form!
+            _, user_warn = strip_author_block_safe(body)
+            if user_warn is not None:
+                raise WikiError(
+                    f"课题页 {pid} {user_warn}；请先修复标准 <!-- user:start --> / <!-- user:end --> 标记后再追加步骤"
+                )
+        else:
+            heading = (project_title or pid).strip()
+            meta = {"type": "project", "slug": pid, "title": heading, "templates": []}
+            body = f"# {heading}\n\n## 课题步进记录\n\n<!-- user:start -->\n<!-- user:end -->\n"
+
+        existing = parse_steps(body)
+        step_num = (max(item["step"] for item in existing) + 1) if existing else 1
+
+        if isinstance(templates, list):
+            tpl_items = [str(item).strip() for item in templates if str(item).strip()]
+            tpl_text = "、".join(tpl_items)
+        else:
+            tpl_text = str(templates).strip()
+            tpl_items = [part.strip(" `") for part in re.split(r"[,，、;；]+", tpl_text) if part.strip(" `")]
+
+        recorded_tpls = meta.setdefault("templates", [])
+        if isinstance(recorded_tpls, list):
+            for item in tpl_items:
+                if item not in recorded_tpls and (config.wiki_root / "templates" / f"{item}.md").is_file():
+                    recorded_tpls.append(item)
+
+        block = (
+            f"### Step {step_num}：{step_title}\n"
+            f"- **【所用模版】**：{tpl_text or '待补充'}\n"
+            f"- **【观察结果与排坑】**：{observation.strip() or '待补充'}\n"
+            f"- **【触发下一步】**：{next_branch.strip() or '待确定'}\n"
+        )
+        marker = "<!-- user:start -->"
+        if marker in body:
+            idx = body.index(marker)
+            prefix = body[:idx].rstrip()
+            new_body = f"{prefix}\n\n{block}\n{body[idx:]}"
+        else:
+            new_body = f"{body.rstrip()}\n\n{block}"
+
+        write_page(path, meta, new_body)
+        if commit and (config.wiki_root / ".git").exists():
+            save(config, f"project {pid}: step {step_num}")
+        invalidate_cache(config.wiki_root)
+        return _project_dict(config, path, meta, new_body)

@@ -116,7 +116,13 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "since_days": {"type": "integer", "default": 30, "description": "回读近期日志窗口天数"},
+                "since_days": {
+                    "type": "integer",
+                    "default": 30,
+                    "minimum": 1,
+                    "maximum": 3650,
+                    "description": "回读近期日志窗口天数（1-3650）",
+                },
                 "project_roots": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -314,15 +320,95 @@ def call_tool(config: Config, name: str, arguments: dict[str, Any] | None = None
     raise WikiError(f"未知 MCP 工具: {name}")
 
 
-def dispatch_mcp_request(config: Config, message: dict[str, Any]) -> dict[str, Any] | None:
-    """Handle one JSON-RPC 2.0 MCP request; return None for notifications."""
-    msg_id = message.get("id")
-    method = str(message.get("method") or "")
-    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+_MAX_JSON_DEPTH = 128
+_MAX_JSON_NODES = 100_000
 
-    if msg_id is None:
-        # Notifications (e.g. notifications/initialized) do not receive a JSON-RPC response.
-        return None
+
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-standard RFC 8259 numeric constants (`NaN`, `Infinity`, `-Infinity`) (L3)."""
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _validate_json_tree(value: Any, *, max_depth: int = _MAX_JSON_DEPTH, max_nodes: int = _MAX_JSON_NODES) -> str | None:
+    """Iteratively validate JSON tree depth, size, finite numbers, and Unicode scalars (no lone surrogates, no RecursionError) (M4, M9, L3)."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    nodes = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            return f"JSON nesting depth exceeds limit ({max_depth})"
+        nodes += 1
+        if nodes > max_nodes:
+            return f"JSON payload exceeds node limit ({max_nodes})"
+        if isinstance(cur, float) and (cur != cur or cur == float("inf") or cur == float("-inf")):
+            return "non-finite JSON number (NaN/Infinity)"
+        elif isinstance(cur, str):
+            try:
+                cur.encode("utf-8")
+            except UnicodeEncodeError:
+                return "invalid Unicode scalar (lone surrogate)"
+        elif isinstance(cur, list):
+            next_d = depth + 1
+            for item in cur:
+                stack.append((item, next_d))
+        elif isinstance(cur, dict):
+            next_d = depth + 1
+            for k, v in cur.items():
+                stack.append((k, next_d))
+                stack.append((v, next_d))
+    return None
+
+
+def dispatch_mcp_request(config: Config, message: dict[str, Any]) -> dict[str, Any] | None:
+    """Handle one JSON-RPC 2.0 MCP request; return None ONLY for valid notifications (M4, M9, L1)."""
+    if not isinstance(message, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+        }
+    tree_err = _validate_json_tree(message)
+    if tree_err is not None:
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": f"Invalid Request: {tree_err}"},
+        }
+    has_id = "id" in message
+    msg_id = message.get("id")
+    if has_id and msg_id is not None and (isinstance(msg_id, bool) or not isinstance(msg_id, (int, str))):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: id must be string, integer, or null"},
+        }
+    if message.get("jsonrpc") != "2.0":
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id if has_id else None,
+            "error": {"code": -32600, "message": "Invalid Request: jsonrpc version must be '2.0'"},
+        }
+    raw_method = message.get("method")
+    if not isinstance(raw_method, str) or not raw_method.strip():
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id if has_id else None,
+            "error": {"code": -32600, "message": "Invalid Request: missing or invalid method"},
+        }
+    method = raw_method.strip()
+    raw_params = message.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id if has_id else None,
+            "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+        }
+    params = raw_params if isinstance(raw_params, dict) else {}
+
+    if not has_id or msg_id is None:
+        # Valid notification (has valid method and no request id) does not receive a JSON-RPC response.
+        if not has_id:
+            return None
 
     try:
         if method == "initialize":
@@ -373,34 +459,248 @@ def dispatch_mcp_request(config: Config, message: dict[str, Any]) -> dict[str, A
         }
 
 
-def serve_stdio(config: Config) -> int:
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.lower().startswith("content-length:"):
-            length = int(line.split(":", 1)[1].strip())
-            # Read blank separator line and payload
-            while True:
-                sep = sys.stdin.readline()
-                if not sep or sep.strip() == "":
-                    break
-            body = sys.stdin.read(length)
-            if not body:
+_MAX_MCP_FRAME_BYTES = 16 * 1024 * 1024
+_MAX_MCP_HEADER_LINE_BYTES = 16 * 1024
+_MAX_MCP_HEADERS_TOTAL_BYTES = 64 * 1024
+
+
+def _read_exact_bytes(stream, count: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _readline_bounded(stream, max_bytes: int, *, drain_on_overflow: bool = True) -> tuple[bytes, bool]:
+    """Read one line up to `max_bytes` payload bytes.
+
+    When `drain_on_overflow=True` (NDJSON mode), drains remainder to the next newline so subsequent
+    messages stay synchronized. When `drain_on_overflow=False` (framed header mode, R10-M3), returns
+    immediately upon exceeding `max_bytes` without blocking for a delimiter on an open pipe!
+    """
+    limit = max_bytes + 2
+    chunk = stream.readline(limit + 1)
+    if not chunk:
+        return b"", False
+    if chunk.endswith(b"\n"):
+        payload = chunk.rstrip(b"\r\n")
+        if len(payload) > max_bytes:
+            return chunk[:64], True
+        return chunk, False
+    if len(chunk) <= max_bytes:
+        return chunk, False
+    prefix = chunk[:64]
+    if drain_on_overflow:
+        while True:
+            more = stream.readline(65536)
+            if not more or more.endswith(b"\n"):
                 break
-            req = json.loads(body)
-            resp = dispatch_mcp_request(config, req)
-            if resp is not None:
-                encoded = json.dumps(resp, ensure_ascii=False)
-                sys.stdout.write(f"Content-Length: {len(encoded.encode('utf-8'))}\r\n\r\n{encoded}")
-                sys.stdout.flush()
+    return prefix, True
+
+
+def _read_top_line_bounded(stream) -> tuple[bytes, bool, bool]:
+    """Read top-level line: immediately fail oversized framed headers without waiting for newline, while allowing NDJSON up to 16 MiB (R9-M6, R10-M3).
+
+    Returns `(line_or_prefix, oversized, is_framed_header_overflow)`.
+    """
+    first_limit = _MAX_MCP_HEADER_LINE_BYTES + 2
+    first = stream.readline(first_limit + 1)
+    if not first:
+        return b"", False, False
+    if first.endswith(b"\n"):
+        return first, False, False
+    if len(first) <= _MAX_MCP_HEADER_LINE_BYTES:
+        return first, False, False
+    # Exceeded header line cap without newline yet: if it starts like a framed header, reject IMMEDIATELY without blocking!
+    if first.lstrip().lower().startswith((b"content-length:", b"content-type:")):
+        return first[:64], True, True
+    # Otherwise NDJSON line > 16 KiB: continue reading up to _MAX_MCP_FRAME_BYTES
+    remaining_budget = (_MAX_MCP_FRAME_BYTES + 2 + 1) - len(first)
+    rest = stream.readline(remaining_budget) if remaining_budget > 0 else b""
+    full = first + rest
+    if full.endswith(b"\n"):
+        if len(full.rstrip(b"\r\n")) > _MAX_MCP_FRAME_BYTES:
+            return first[:64], True, False
+        return full, False, False
+    if len(full) <= _MAX_MCP_FRAME_BYTES:
+        return full, False, False
+    # Oversized NDJSON line -> drain to newline so next NDJSON message stays aligned
+    while True:
+        more = stream.readline(65536)
+        if not more or more.endswith(b"\n"):
+            break
+    return first[:64], True, False
+
+
+def _parse_strict_content_length(raw_len: bytes) -> int | None:
+    """Accept ONLY non-empty ASCII decimal digits (`^[0-9]+$`) within range without triggering int digit-limit ValueError (R10-L1, R12-F10)."""
+    if not raw_len or not raw_len.isascii():
+        return None
+    if not all(48 <= b <= 57 for b in raw_len):
+        return None
+    # R12-F10: Reject out-of-range digit counts BEFORE int() conversion so >4300-digit inputs never raise ValueError!
+    stripped_zeros = raw_len.lstrip(b"0") or b"0"
+    if len(stripped_zeros) > 10:
+        return None
+    try:
+        return int(stripped_zeros.decode("ascii"))
+    except ValueError:
+        return None
+
+
+def _write_mcp_response(out_buf, resp: dict[str, Any], *, framed: bool) -> None:
+    try:
+        encoded = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        encoded = json.dumps(resp, ensure_ascii=True).encode("ascii")
+    if framed:
+        header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
+        out_buf.write(header + encoded)
+    else:
+        out_buf.write(encoded + b"\n")
+    out_buf.flush()
+
+
+def _parse_error_resp(detail: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {detail}"}}
+
+
+def _invalid_request_resp(detail: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": f"Invalid Request: {detail}"}}
+
+
+def serve_stdio(config: Config) -> int:
+    """Serve JSON-RPC 2.0 over binary stdio supporting both Content-Length framing and NDJSON (H5, M9, R9-M6, R9-L3, R10-M3, R10-L1)."""
+    in_buf = sys.stdin.buffer
+    out_buf = sys.stdout.buffer
+
+    while True:
+        raw_line, line_oversized, is_hdr_overflow = _read_top_line_bounded(in_buf)
+        if not raw_line and not line_oversized:
+            break
+        if line_oversized:
+            if is_hdr_overflow:
+                _write_mcp_response(
+                    out_buf,
+                    _invalid_request_resp("header line exceeds maximum allowed byte length"),
+                    framed=True,
+                )
+                break
+            _write_mcp_response(
+                out_buf,
+                _invalid_request_resp("message exceeds maximum allowed byte length"),
+                framed=False,
+            )
+            continue
+        stripped = raw_line.strip()
+        if not stripped:
             continue
 
-        req = json.loads(line)
+        # Detect HTTP-style header framing (Content-Length / Content-Type)
+        lower_prefix = stripped.lower()
+        if lower_prefix.startswith((b"content-length:", b"content-type:")):
+            if len(raw_line.rstrip(b"\r\n")) > _MAX_MCP_HEADER_LINE_BYTES:
+                _write_mcp_response(
+                    out_buf,
+                    _invalid_request_resp("header line exceeds maximum allowed byte length"),
+                    framed=True,
+                )
+                break
+            headers: dict[bytes, bytes] = {}
+            cur_line: bytes | None = stripped
+            bad_header = False
+            duplicate_cl = False
+            header_bytes_total = len(raw_line)
+            header_oversized = False
+            while cur_line is not None:
+                if b":" in cur_line:
+                    hk, hv = cur_line.split(b":", 1)
+                    k_norm = hk.strip().lower()
+                    if k_norm == b"content-length" and k_norm in headers:
+                        duplicate_cl = True
+                    headers[k_norm] = hv.strip()
+                else:
+                    bad_header = True
+                # R10-M3: Do NOT drain framed headers on overflow — reject and terminate immediately!
+                next_line, next_oversized = _readline_bounded(
+                    in_buf, _MAX_MCP_HEADER_LINE_BYTES, drain_on_overflow=False
+                )
+                if next_oversized:
+                    header_oversized = True
+                    break
+                if not next_line or next_line.strip() == b"":
+                    break
+                header_bytes_total += len(next_line)
+                if header_bytes_total > _MAX_MCP_HEADERS_TOTAL_BYTES:
+                    header_oversized = True
+                    break
+                cur_line = next_line.strip()
+
+            if header_oversized:
+                _write_mcp_response(
+                    out_buf,
+                    _invalid_request_resp("headers exceed maximum allowed byte length"),
+                    framed=True,
+                )
+                break
+
+            # R9-L3 & R10-L1: Reject missing, duplicate, non-ASCII-decimal, or out-of-range Content-Length and terminate cleanly!
+            raw_len = headers.get(b"content-length")
+            if duplicate_cl:
+                _write_mcp_response(out_buf, _invalid_request_resp("duplicate Content-Length header"), framed=True)
+                break
+            if bad_header or raw_len is None:
+                _write_mcp_response(out_buf, _invalid_request_resp("missing Content-Length header"), framed=True)
+                break
+            length = _parse_strict_content_length(raw_len)
+            if length is None:
+                _write_mcp_response(out_buf, _invalid_request_resp("invalid Content-Length header"), framed=True)
+                break
+            if length < 0 or length > _MAX_MCP_FRAME_BYTES:
+                _write_mcp_response(out_buf, _invalid_request_resp("Content-Length out of allowed range"), framed=True)
+                break
+
+            body_bytes = _read_exact_bytes(in_buf, length)
+            if len(body_bytes) < length:
+                _write_mcp_response(out_buf, _parse_error_resp("truncated frame"), framed=True)
+                break
+            try:
+                req = json.loads(body_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                _write_mcp_response(out_buf, _parse_error_resp(type(exc).__name__), framed=True)
+                continue
+            except (RecursionError, ValueError, MemoryError):
+                _write_mcp_response(out_buf, _invalid_request_resp("JSON decoder depth, constant, or numeric limit exceeded"), framed=True)
+                continue
+            resp = dispatch_mcp_request(config, req)
+            if resp is not None:
+                _write_mcp_response(out_buf, resp, framed=True)
+            continue
+
+        # Newline-delimited JSON (NDJSON) mode
+        if len(stripped) > _MAX_MCP_FRAME_BYTES:
+            _write_mcp_response(
+                out_buf,
+                _invalid_request_resp("message exceeds maximum allowed byte length"),
+                framed=False,
+            )
+            continue
+        try:
+            req = json.loads(stripped.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            _write_mcp_response(out_buf, _parse_error_resp(type(exc).__name__), framed=False)
+            continue
+        except (RecursionError, ValueError, MemoryError):
+            _write_mcp_response(out_buf, _invalid_request_resp("JSON decoder depth, constant, or numeric limit exceeded"), framed=False)
+            continue
         resp = dispatch_mcp_request(config, req)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            _write_mcp_response(out_buf, resp, framed=False)
     return 0
 
 

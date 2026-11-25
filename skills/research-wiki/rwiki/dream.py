@@ -8,6 +8,7 @@ proposal without modifying any official Wiki files.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -16,21 +17,25 @@ from typing import Any
 
 from .aliases import resolve_page_ref
 from .asset_checkout import profile as checkout_profile
-from .catalog import readable_pages
+from .catalog import readable_pages_with_errors
 from .config import Config
 from .errors import WikiError
 from .links import extract_links
 from .log_archive import read_all_log_entries
 from .method_implementations import implementation_status
+from .method_verify import _sanitize_text
 from .pages import block_bounds, block_error, read_page, section_text
-from .project_tracker import list_projects
+from .project_tracker import list_projects_with_warnings, strip_author_block_safe
 from .read_cache import read_session
+from .recipes import current_run as recipe_current_run
 from .verification import replay_available
 
 AGENTS_SIZE_WARN_BYTES = 16 * 1024
 INDEX_SIZE_WARN_BYTES = 48 * 1024
 LOG_ROTATE_ENTRIES_THRESHOLD = 400
 LOG_ROTATE_BYTES_THRESHOLD = 50 * 1024
+MIN_SINCE_DAYS = 1
+MAX_SINCE_DAYS = 3650
 
 PITFALL_SECTION_NAMES = (
     "踩坑与工程避障记录",
@@ -44,40 +49,39 @@ PITFALL_ITEM_RE = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+(.+?)\s*$")
 ACTION_WORD_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]{1,30})")
 
 
+_SAFE_WIKI_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_UNSAFE_REF_RE = re.compile(r"(?:[\\:]|\.\.|^/|file://|\s)", re.I)
+
+
 def _safe_section_text(body: str, heading: str) -> str:
-    if block_error(body, "user") is None:
-        try:
-            return section_text(body, heading)
-        except WikiError:
-            return ""
-    match = re.search(rf"^## {re.escape(heading)}[ \t]*\r?\n(.*?)(?=^## |<!-- user:|\Z)", body, re.M | re.S)
+    """Extract a level-2 section strictly from fail-closed agent-authored content (R9-M4)."""
+    agent_body = strip_author_block_safe(body)[0]
+    match = re.search(rf"^## {re.escape(heading)}[ \t]*\r?\n(.*?)(?=^## |\Z)", agent_body, re.M | re.S)
     return match.group(1).strip() if match else ""
 
 
 def _strip_user_block(body: str) -> str:
-    if block_error(body, "user") is not None:
-        return body
-    start, end = block_bounds(body, "user")
-    return body[:start] + body[end:]
+    return strip_author_block_safe(body)[0]
 
 
 def _extract_pitfalls(body: str, steps: list[dict]) -> list[str]:
     notes: list[str] = []
     seen: set[str] = set()
+    agent_body = _strip_user_block(body)
     for heading in PITFALL_SECTION_NAMES:
-        sec = _safe_section_text(body, heading)
+        sec = _safe_section_text(agent_body, heading)
         if not sec:
             continue
         for line in sec.splitlines():
             m = PITFALL_ITEM_RE.match(line)
             if not m:
                 continue
-            item = " ".join(m.group(1).split())
+            item = _sanitize_text(" ".join(m.group(1).split()))
             if item and item not in seen:
                 seen.add(item)
                 notes.append(item)
     for step in steps:
-        obs = " ".join(str(step.get("observation") or "").split())
+        obs = _sanitize_text(" ".join(str(step.get("observation") or "").split()))
         if obs and any(tok in obs for tok in ("边界", "排坑", "踩坑", "代理", "排除", "缺", "兼容", "死锁", "笔误")):
             entry = f"Step {step.get('step')}: {obs[:180]}"
             if entry not in seen:
@@ -86,18 +90,46 @@ def _extract_pitfalls(body: str, steps: list[dict]) -> list[str]:
     return notes
 
 
-def _recipe_has_pass_run(recipe_dir: Path) -> bool:
+def _recipe_has_historical_pass_run(recipe_dir: Path) -> bool:
     runs_dir = recipe_dir / "runs"
     if not runs_dir.is_dir():
         return False
     for rfile in sorted(runs_dir.glob("*.json")):
         try:
             payload = json.loads(rfile.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
             continue
         if isinstance(payload, dict) and payload.get("state") == "pass":
             return True
     return False
+
+
+def _recipe_has_current_as_is_pass(config: Config, page_path: Path) -> bool:
+    """Return True iff the recipe has a current source-hash-matching canonical `as-is` pass receipt (M5, M6, M7)."""
+    try:
+        receipt = recipe_current_run(config, page_path)
+    except (WikiError, OSError, UnicodeDecodeError, ValueError, TypeError, AttributeError, RecursionError):
+        return False
+    if not isinstance(receipt, dict):
+        return False
+    return receipt.get("state") == "pass" and receipt.get("scope") == "as-is"
+
+
+def _malformed_recipe_receipt_warnings(root: Path, recipe_dir: Path) -> list[str]:
+    runs_dir = recipe_dir / "runs"
+    if not runs_dir.is_dir():
+        return []
+    warns: list[str] = []
+    for rfile in sorted(runs_dir.glob("*.json")):
+        rel = rfile.relative_to(root).as_posix()
+        try:
+            payload = json.loads(rfile.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            warns.append(f"配方运行收据读取或解析失败，已跳过: {rel} ({type(exc).__name__})")
+            continue
+        if not isinstance(payload, dict):
+            warns.append(f"配方运行收据根节点不是 JSON 对象，已跳过: {rel}")
+    return warns
 
 
 def _is_within_root(target: Path, root: Path) -> bool:
@@ -118,8 +150,18 @@ def _scan_local_project_lessons(project_roots: list[Path]) -> dict[str, Any]:
     pending: list[dict[str, Any]] = []
     warnings: list[str] = []
     scanned = 0
+    seen_roots: set[str] = set()
+
     for raw_root in project_roots:
         proot = Path(raw_root)
+        try:
+            canon_key = os.path.normcase(os.path.abspath(str(proot.resolve())))
+        except OSError:
+            canon_key = os.path.normcase(os.path.abspath(str(proot)))
+        if canon_key in seen_roots:
+            continue
+        seen_roots.add(canon_key)
+
         label = proot.name or "project"
         pfile = proot / "wiki-use" / "_project" / "project.json"
         if not pfile.exists():
@@ -130,14 +172,14 @@ def _scan_local_project_lessons(project_roots: list[Path]) -> dict[str, Any]:
             continue
         try:
             state = json.loads(pfile.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
             warnings.append(f"读取课题状态失败 ({label}): {_safe_err_reason(exc)}")
             continue
         if not isinstance(state, dict):
             warnings.append(f"课题状态格式异常 ({label})")
             continue
         scanned += 1
-        proj_id = str(state.get("id") or label)
+        proj_id = _sanitize_text(str(state.get("id") or label))
         lessons = state.get("lessons") or {}
         items = list(lessons.values()) if isinstance(lessons, dict) else (lessons if isinstance(lessons, list) else [])
         for lesson in items:
@@ -148,12 +190,12 @@ def _scan_local_project_lessons(project_roots: list[Path]) -> dict[str, Any]:
             ev_count = len(raw_ev) if isinstance(raw_ev, list) else 0
             record = {
                 "project": proj_id,
-                "id": str(lesson.get("id") or ""),
-                "claim": str(lesson.get("claim") or ""),
-                "applies_to": str(lesson.get("applies_to") or ""),
-                "link": str(lesson.get("link") or ""),
+                "id": _sanitize_text(str(lesson.get("id") or "")),
+                "claim": _sanitize_text(str(lesson.get("claim") or "")),
+                "applies_to": _sanitize_text(str(lesson.get("applies_to") or "")),
+                "link": _sanitize_text(str(lesson.get("link") or "")),
                 "evidence_count": ev_count,
-                "decision": str(lesson.get("decision") or ""),
+                "decision": _sanitize_text(str(lesson.get("decision") or "")),
                 "state": lstate,
             }
             if lstate == "accepted":
@@ -168,6 +210,19 @@ def _scan_local_project_lessons(project_roots: list[Path]) -> dict[str, Any]:
     }
 
 
+def _safe_unresolved_stem(raw_ref: str) -> tuple[str, bool]:
+    """Validate an unresolved typed ref stem so machine-specific paths are NEVER echoed in dream output (R9-M5)."""
+    cleaned = str(raw_ref or "").strip()
+    if not cleaned:
+        return "", True
+    if _UNSAFE_REF_RE.search(cleaned):
+        return "<INVALID_REF>", False
+    stem = cleaned.split("/", 1)[-1].removesuffix(".md")
+    if not stem or "/" in stem or not _SAFE_WIKI_SLUG_RE.fullmatch(stem):
+        return "<INVALID_REF>", False
+    return stem, True
+
+
 def _canonical_ref_stem(root: Path, ref: str, expected_type: str) -> str:
     cleaned = str(ref or "").strip()
     if not cleaned:
@@ -175,7 +230,8 @@ def _canonical_ref_stem(root: Path, ref: str, expected_type: str) -> str:
     resolved = resolve_page_ref(root, cleaned, expected_type=expected_type)
     if resolved is not None:
         return resolved.stem
-    return cleaned.split("/", 1)[-1].removesuffix(".md")
+    stem, _ok = _safe_unresolved_stem(cleaned)
+    return stem
 
 
 def consolidate_memory(
@@ -186,8 +242,8 @@ def consolidate_memory(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Run a read-only offline consolidation audit across the Wiki."""
-    if isinstance(since_days, bool) or not isinstance(since_days, int) or since_days < 1:
-        raise WikiError("since_days 必须为正整数")
+    if isinstance(since_days, bool) or not isinstance(since_days, int) or since_days < MIN_SINCE_DAYS or since_days > MAX_SINCE_DAYS:
+        raise WikiError(f"since_days 必须为 {MIN_SINCE_DAYS} 到 {MAX_SINCE_DAYS} 之间的整数")
 
     root = config.wiki_root
     ref_now = now or datetime.now(timezone.utc)
@@ -196,6 +252,7 @@ def consolidate_memory(
     cutoff = ref_now - timedelta(days=since_days)
     mode_profile = checkout_profile(config)
     is_light = mode_profile == "light"
+    warnings: list[str] = []
 
     with read_session():
         # 1. Transcripts / log.md analysis
@@ -260,8 +317,14 @@ def consolidate_memory(
             "archive_index_bytes": archive_index_bytes,
         }
 
-        # Load pages once
-        pages = readable_pages(root)
+        # Load pages once and collect first-pass decode/read errors so corrupt pages are NEVER dropped silently (M6, R9-L2)
+        pages, unreadable_pages = readable_pages_with_errors(root)
+        for bad_path, bad_reason in unreadable_pages:
+            rel = bad_path.relative_to(root).as_posix()
+            # Projects emit their own dedicated warning in `list_projects_with_warnings` below
+            if rel.startswith("projects/"):
+                continue
+            warnings.append(f"页面无法读取或解码，已跳过: {rel} ({bad_reason})")
         methods_by_id: dict[str, tuple[Path, dict, str]] = {}
         templates_by_id: dict[str, tuple[Path, dict, str]] = {}
         recipes_by_id: dict[str, tuple[Path, dict]] = {}
@@ -270,19 +333,33 @@ def consolidate_memory(
         for path, meta in pages:
             ptype = meta.get("type")
             pid = str(meta.get("id") or meta.get("slug") or path.stem)
+            rel = path.relative_to(root).as_posix()
             if ptype == "method":
-                _, body = read_page(path)
+                try:
+                    _, body = read_page(path)
+                except (WikiError, OSError, UnicodeDecodeError) as exc:
+                    warnings.append(f"方法页无法读取，已跳过: {rel} ({type(exc).__name__})")
+                    continue
+                # R10-L2: Carry malformed method author-marker diagnostic once per method page!
+                _, m_user_warn = strip_author_block_safe(body)
+                if m_user_warn:
+                    warnings.append(f"{rel}: {m_user_warn}")
                 methods_by_id[path.stem] = (path, meta, body)
             elif ptype == "template":
-                _, body = read_page(path)
+                try:
+                    _, body = read_page(path)
+                except (WikiError, OSError, UnicodeDecodeError) as exc:
+                    warnings.append(f"模板页无法读取，已跳过: {rel} ({type(exc).__name__})")
+                    continue
                 templates_by_id[path.stem] = (path, meta, body)
             elif ptype == "recipe":
                 recipes_by_id[path.stem] = (path, meta)
             elif ptype == "scenario":
                 scenarios_by_id[pid] = (path, meta)
 
-        # 3. Project step cards & pitfall promotion candidates
-        projects = list_projects(config)
+        # 3. Project step cards & pitfall promotion candidates (M6, M7)
+        projects, project_warnings = list_projects_with_warnings(config)
+        warnings.extend(project_warnings)
         method_usage: Counter[str] = Counter()
         template_usage: Counter[str] = Counter()
         project_pitfalls: list[dict[str, Any]] = []
@@ -291,6 +368,8 @@ def consolidate_memory(
         for proj in projects:
             meta = proj["meta"]
             body = proj["body"]
+            if proj.get("user_block_warning"):
+                warnings.append(f"{proj['path']}: {proj['user_block_warning']}")
             raw_fm_methods = meta.get("methods")
             raw_fm_templates = meta.get("templates")
             fm_methods = (
@@ -347,7 +426,7 @@ def consolidate_memory(
             if pitfalls:
                 project_pitfalls.append({
                     "project": proj["id"],
-                    "title": proj["title"],
+                    "title": _sanitize_text(proj["title"]),
                     "pitfall_count": len(pitfalls),
                     "samples": pitfalls[:5],
                 })
@@ -364,7 +443,7 @@ def consolidate_memory(
             if not usage_sec or not not_applicable_sec:
                 high_freq_methods_missing_usage.append({
                     "method_id": mid,
-                    "title": mmeta.get("title", mid),
+                    "title": _sanitize_text(mmeta.get("title", mid)),
                     "project_count": count,
                     "missing_usage_log": not bool(usage_sec),
                     "missing_not_applicable": not bool(not_applicable_sec),
@@ -399,12 +478,13 @@ def consolidate_memory(
                 if bad:
                     stale_methods.append({
                         "method_id": mid,
-                        "title": meta.get("title", mid),
+                        "title": _sanitize_text(meta.get("title", mid)),
                         "status": meta.get("status"),
                         "issues": bad,
                     })
 
         ready_template_slots: set[tuple[str, str]] = set()
+        verified_ready_template_slots: set[tuple[str, str]] = set()
         draft_templates: list[str] = []
         templates_unverified: list[str] = []
         templates_missing_style_meta: list[str] = []
@@ -414,18 +494,22 @@ def consolidate_memory(
                 continue
             if meta.get("status") == "draft":
                 draft_templates.append(tid)
-            if not is_light and not replay_available(path.with_suffix("")):
+            has_replay = False if is_light else replay_available(path.with_suffix(""))
+            if not is_light and not has_replay:
                 templates_unverified.append(tid)
             pm = str(meta.get("primary_method") or "").strip()
             charts = meta.get("chart_types")
             primary_chart = str(charts[0]).strip() if isinstance(charts, list) and charts and isinstance(charts[0], str) else ""
             if meta.get("status") == "ready" and pm and primary_chart:
                 canonical_pm = _canonical_ref_stem(root, pm, "method")
-                ready_template_slots.add((canonical_pm, primary_chart))
+                slot = (canonical_pm, primary_chart)
+                ready_template_slots.add(slot)
+                if has_replay:
+                    verified_ready_template_slots.add(slot)
             if not meta.get("style_tier") or not meta.get("journal_style"):
                 templates_missing_style_meta.append(tid)
 
-        # Legacy recipes coverage & decay
+        # Legacy recipes coverage & decay (M5)
         recipe_map_path = root / "recipes" / "method-map.json"
         recipe_mappings: dict[str, list[str]] = {}
         unmapped_in_file: set[str] = set()
@@ -445,12 +529,15 @@ def consolidate_memory(
                     raw_unmapped = raw_map.get("unmapped")
                     if isinstance(raw_unmapped, list):
                         unmapped_in_file = {str(r).strip() for r in raw_unmapped if isinstance(r, str) and str(r).strip()}
-            except (OSError, UnicodeDecodeError, ValueError):
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError):
                 pass
 
         recipe_status_counts: Counter[str] = Counter()
         recipes_covered_by_template: list[str] = []
+        recipes_covered_by_verified_template: list[str] = []
+        recipes_covered_by_unverified_ready: list[str] = []
         recipes_draft_no_pass: list[str] = []
+        recipes_with_stale_pass: list[str] = []
         recipes_unmapped: list[str] = []
 
         for rid, (path, meta) in sorted(recipes_by_id.items()):
@@ -458,8 +545,14 @@ def consolidate_memory(
             recipe_status_counts[st] += 1
             if st == "archived":
                 continue
-            if not is_light and st == "draft" and not _recipe_has_pass_run(path.with_suffix("")):
-                recipes_draft_no_pass.append(rid)
+            if not is_light:
+                warnings.extend(_malformed_recipe_receipt_warnings(root, path.with_suffix("")))
+                has_current_pass = _recipe_has_current_as_is_pass(config, path)
+                has_hist_pass = _recipe_has_historical_pass_run(path.with_suffix(""))
+                if st == "draft" and not has_current_pass:
+                    recipes_draft_no_pass.append(rid)
+                if has_hist_pass and not has_current_pass:
+                    recipes_with_stale_pass.append(rid)
             mapped_methods = recipe_mappings.get(rid) or []
             if not mapped_methods or rid in unmapped_in_file:
                 recipes_unmapped.append(rid)
@@ -470,11 +563,46 @@ def consolidate_memory(
                     if isinstance(raw_charts, list)
                     else []
                 )
-                if any((m, c) in ready_template_slots for m in mapped_methods for c in charts):
+                in_ready = any((m, c) in ready_template_slots for m in mapped_methods for c in charts)
+                in_verified = any((m, c) in verified_ready_template_slots for m in mapped_methods for c in charts)
+                if in_ready:
                     recipes_covered_by_template.append(rid)
+                    if in_verified:
+                        recipes_covered_by_verified_template.append(rid)
+                    elif not is_light:
+                        recipes_covered_by_unverified_ready.append(rid)
 
-        # 5. Scenario draft/unverified references
+        # 5. Scenario draft/missing/archived references across BOTH picks AND steps (L4)
         scenario_gaps: list[dict[str, Any]] = []
+        scenario_step_gaps: list[dict[str, Any]] = []
+
+        def _classify_ref(ref: str, expected_kind: str | None = None, *, scenario_id: str = "") -> tuple[str | None, str]:
+            cleaned = ref.strip()
+            if not cleaned:
+                return None, ""
+            if cleaned.startswith("templates/") or expected_kind == "template":
+                resolved = resolve_page_ref(root, cleaned, expected_type="template")
+                if resolved is not None and resolved.stem in templates_by_id:
+                    tid = resolved.stem
+                    st = str(templates_by_id[tid][1].get("status") or "")
+                    return (st if st in ("draft", "archived") else None), f"templates/{tid}"
+                stem, ok = _safe_unresolved_stem(cleaned)
+                if not ok:
+                    warnings.append(f"场景 {scenario_id} 引用了非法模板路径，已脱敏拦截")
+                return "missing", f"templates/{stem}"
+            if cleaned.startswith("methods/") or expected_kind == "method":
+                resolved = resolve_page_ref(root, cleaned, expected_type="method")
+                if resolved is not None and resolved.stem in methods_by_id:
+                    mid = resolved.stem
+                    st = str(methods_by_id[mid][1].get("status") or "")
+                    return (st if st in ("draft", "archived") else None), f"methods/{mid}"
+                stem, ok = _safe_unresolved_stem(cleaned)
+                if not ok:
+                    warnings.append(f"场景 {scenario_id} 引用了非法方法路径，已脱敏拦截")
+                return "missing", f"methods/{stem}"
+            safe_stem, ok = _safe_unresolved_stem(cleaned)
+            return None, (cleaned if ok else safe_stem)
+
         for sid, (_path, meta) in sorted(scenarios_by_id.items()):
             if meta.get("status") == "archived":
                 continue
@@ -486,13 +614,49 @@ def consolidate_memory(
                 if ref.startswith("templates/"):
                     tid = _canonical_ref_stem(root, ref, "template")
                     if tid in templates_by_id and templates_by_id[tid][1].get("status") == "draft":
-                        draft_refs.append(ref)
+                        draft_refs.append(f"templates/{tid}")
                 elif ref.startswith("methods/"):
                     mid = _canonical_ref_stem(root, ref, "method")
                     if mid in methods_by_id and methods_by_id[mid][1].get("status") == "draft":
-                        draft_refs.append(ref)
+                        draft_refs.append(f"methods/{mid}")
             if draft_refs:
                 scenario_gaps.append({"scenario_id": sid, "draft_picks": sorted(set(draft_refs))})
+
+            step_draft: set[str] = set()
+            step_missing: set[str] = set()
+            step_archived: set[str] = set()
+            raw_steps = meta.get("steps")
+            steps_list = raw_steps if isinstance(raw_steps, list) else []
+            for st in steps_list:
+                if not isinstance(st, dict):
+                    continue
+                mid_raw = str(st.get("method_id") or "").strip()
+                if mid_raw:
+                    kind_state, canon_ref = _classify_ref(mid_raw, "method", scenario_id=sid)
+                    if kind_state == "draft":
+                        step_draft.add(canon_ref)
+                    elif kind_state == "missing":
+                        step_missing.add(canon_ref)
+                    elif kind_state == "archived":
+                        step_archived.add(canon_ref)
+                raw_st_tpls = st.get("templates") if isinstance(st.get("templates"), list) else []
+                for tref in raw_st_tpls:
+                    if not isinstance(tref, str) or not tref.strip():
+                        continue
+                    kind_state, canon_ref = _classify_ref(tref, "template", scenario_id=sid)
+                    if kind_state == "draft":
+                        step_draft.add(canon_ref)
+                    elif kind_state == "missing":
+                        step_missing.add(canon_ref)
+                    elif kind_state == "archived":
+                        step_archived.add(canon_ref)
+            if step_draft or step_missing or step_archived:
+                scenario_step_gaps.append({
+                    "scenario_id": sid,
+                    "draft_refs": sorted(step_draft),
+                    "missing_refs": sorted(step_missing),
+                    "archived_refs": sorted(step_archived),
+                })
 
         # 6. Actionable proposals (ranked P0 -> P2)
         proposals: list[dict[str, str]] = []
@@ -505,7 +669,18 @@ def consolidate_memory(
                     f"当前 wiki/AGENTS.md={agents_bytes/1024:.1f} KB ({agents_lines} 行)，"
                     f"与 assets/AGENTS.md 一致={agents_in_sync}"
                 ),
-                "suggested_command": "核对 wiki/AGENTS.md 与 assets/AGENTS.md 后运行 rwiki save",
+                "suggested_command": "核对 assets/AGENTS.md 差异后同步至 wiki/AGENTS.md（或执行 rwiki init 更新内置规则）并运行 rwiki save",
+            })
+        if context_hygiene["index_bloated"]:
+            proposals.append({
+                "priority": "P1",
+                "category": "context_hygiene",
+                "title": "精简活跃 index.md 以控制常驻上下文体积",
+                "detail": (
+                    f"当前 wiki/index.md={index_bytes/1024:.1f} KB ({index_lines} 行)，"
+                    f"超过建议阈值 {INDEX_SIZE_WARN_BYTES/1024:.0f} KB"
+                ),
+                "suggested_command": "检查过长摘要与冷条目归档后运行 rwiki save 重建索引",
             })
         if rotate_recommended:
             proposals.append({
@@ -556,12 +731,12 @@ def consolidate_memory(
                 "detail": "代码或示例变动后旧收据已失效或尚未回放",
                 "suggested_command": "rwiki verify-template <template_id>",
             })
-        if recipes_covered_by_template:
+        if recipes_covered_by_verified_template:
             proposals.append({
                 "priority": "P2",
                 "category": "legacy_cleanup",
-                "title": f"{len(recipes_covered_by_template)} 个历史只读配方已被同槽位 ready 模板覆盖",
-                "detail": "已移至冷索引 index-archive.md，可按需批量评估归档或继续保留追溯",
+                "title": f"{len(recipes_covered_by_verified_template)} 个历史只读配方已被同槽位且通过当前回放的 ready 模板覆盖",
+                "detail": "已移至冷索引 index-archive.md，且替代模板具备当前有效回放收据，可按需批量评估归档",
                 "suggested_command": "按需审阅后通过网页或 CLI 标记 archived",
             })
         if methods_without_next_steps:
@@ -578,6 +753,7 @@ def consolidate_memory(
             "checkout_profile": mode_profile,
             "asset_checks_skipped": is_light,
             "generated_at": ref_now.isoformat(),
+            "warnings": [_sanitize_text(w) for w in warnings],
             "recent_activity": recent_activity,
             "context_hygiene": context_hygiene,
             "lesson_promotions": {
@@ -599,13 +775,18 @@ def consolidate_memory(
                 "recipes_by_status": dict(sorted(recipe_status_counts.items())),
                 "recipes_covered_by_ready_template_count": len(recipes_covered_by_template),
                 "recipes_covered_by_ready_template_sample": recipes_covered_by_template[:20],
+                "recipes_covered_by_verified_template_count": len(recipes_covered_by_verified_template),
+                "recipes_covered_by_verified_template_sample": recipes_covered_by_verified_template[:20],
+                "recipes_covered_by_unverified_ready_template_count": len(recipes_covered_by_unverified_ready),
                 "recipes_draft_without_pass_count": len(recipes_draft_no_pass),
+                "recipes_with_stale_pass_count": len(recipes_with_stale_pass),
                 "recipes_unmapped_count": len(recipes_unmapped),
             },
             "semantic_gaps": {
                 "methods_without_next_steps": methods_without_next_steps,
                 "methods_without_figure_relations": methods_without_figures,
                 "scenarios_with_draft_picks": scenario_gaps,
+                "scenarios_with_step_gaps": scenario_step_gaps,
             },
             "proposals": proposals,
         }
@@ -630,6 +811,10 @@ def format_dream_markdown(report: dict[str, Any]) -> str:
             "> [提示] 当前为 `light` 轻量检出，已跳过依赖本机资产文件的实跑/回放收据核查；完整核查请切换 `rwiki checkout --profile full`。",
             "",
         ])
+    for warn in report.get("warnings") or []:
+        lines.append(f"> [警告] {warn}")
+    if report.get("warnings"):
+        lines.append("")
 
     lines.extend(["## 1. 优先行动提案", ""])
     if not report["proposals"]:
@@ -646,7 +831,9 @@ def format_dream_markdown(report: dict[str, Any]) -> str:
         f"- 近期活动（近 {ra['since_days']} 天）：{ra['recent_entries']} 条 / 活跃 `log.md` 共 {ra['active_log_entries']} 条（{ra['active_log_bytes']/1024:.1f} KB）"
         + (" — **建议轮转归档**" if ra["log_rotation_recommended"] else ""),
         f"- `AGENTS.md`：{ch['agents_lines']} 行 / {ch['agents_bytes']/1024:.1f} KB（与内置模板同步：{ch['agents_matches_bundled_asset']}）",
-        f"- `index.md`：{ch['index_lines']} 行 / {ch['index_bytes']/1024:.1f} KB；冷归档 `index-archive.md` 存在：{ch['archive_index_exists']}（{ch['archive_index_bytes']/1024:.1f} KB）",
+        f"- `index.md`：{ch['index_lines']} 行 / {ch['index_bytes']/1024:.1f} KB"
+        + (" — **超出阈值，建议精简或归档**" if ch["index_bloated"] else "")
+        + f"；冷归档 `index-archive.md` 存在：{ch['archive_index_exists']}（{ch['archive_index_bytes']/1024:.1f} KB）",
         "",
         "## 3. 课题经验与排坑回流线索",
         "",
@@ -674,8 +861,11 @@ def format_dream_markdown(report: dict[str, Any]) -> str:
         "",
         f"- 分析方法：`draft` {len(sd['draft_methods'])} 个；含 `not_run`/`stale`/`invalid` 实现 {len(sd['stale_or_unverified_methods'])} 个",
         f"- 绘图模板：`draft` {len(sd['draft_templates'])} 个；缺有效回放 {len(sd['unverified_templates'])} 个；待补画风元数据 {sd['templates_missing_style_meta_count']} 个",
-        f"- 历史配方（只读归档）：共 {sd['recipes_total']} 个，已被同槽位 ready 模板覆盖 {sd['recipes_covered_by_ready_template_count']} 个，无 pass 的 draft {sd['recipes_draft_without_pass_count']} 个，未映射 {sd['recipes_unmapped_count']} 个",
-        f"- 导航缺口：缺 `next_steps` 方法 {len(sg['methods_without_next_steps'])} 个；缺 `figure_relations` 方法 {len(sg['methods_without_figure_relations'])} 个；含 draft 首选的场景 {len(sg['scenarios_with_draft_picks'])} 个",
+        f"- 历史配方（只读归档）：共 {sd['recipes_total']} 个，同槽位 ready 模板覆盖 {sd['recipes_covered_by_ready_template_count']} 个"
+        f"（其中当前回放验证通过 {sd.get('recipes_covered_by_verified_template_count', 0)} 个），"
+        f"无当前 as-is pass 的 draft {sd['recipes_draft_without_pass_count']} 个，过时历史 pass {sd.get('recipes_with_stale_pass_count', 0)} 个，未映射 {sd['recipes_unmapped_count']} 个",
+        f"- 导航缺口：缺 `next_steps` 方法 {len(sg['methods_without_next_steps'])} 个；缺 `figure_relations` 方法 {len(sg['methods_without_figure_relations'])} 个；"
+        f"含 draft 首选的场景 {len(sg['scenarios_with_draft_picks'])} 个；含步骤引用缺口的场景 {len(sg.get('scenarios_with_step_gaps') or [])} 个",
         "",
     ])
     return "\n".join(lines)

@@ -118,7 +118,7 @@ def replay_available(target: Path) -> bool:
                        if (target / f'verify/figure.{ext}').stat().st_size > 0}
             return (len(outputs) == 3 and outputs == receipt.get('outputs')
                     and digest(target / 'preview.png') == outputs['png'])
-        except (OSError, ValueError, AttributeError, KeyError, TypeError, WikiError):
+        except (OSError, ValueError, AttributeError, KeyError, TypeError, WikiError, RecursionError):
             return False
     return remember(('replay-available', str(target)), build)
 

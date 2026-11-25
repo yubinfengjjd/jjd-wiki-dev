@@ -198,16 +198,20 @@ def contains_secret(text: str) -> bool:
     return False
 
 
-def assert_no_sensitive_changes(wiki_root: Path) -> None:
-    """检查即将由 save 暂存的文件，防止秘密先进入本地 Git 历史。"""
-    head = subprocess.run(["git", "-C", str(wiki_root), "rev-parse", "--verify", "-q", "HEAD"],
-                          capture_output=True)
-    tracked = (git(wiki_root, "diff", "--relative", "--name-only", "--diff-filter=ACMRT", "-z", "HEAD", "--", ".")
-               if head.returncode == 0 else git(wiki_root, "ls-files", "--cached", "-z", "--", "."))
-    untracked = git(wiki_root, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
+def assert_no_sensitive_changes(wiki_root: Path, *, paths: list[str] | None = None) -> None:
+    """检查即将提交的文件，防止秘密先进入本地 Git 历史（支持按 paths 限定事务范围）。"""
+    if paths is not None:
+        candidate_names = sorted({str(p).replace("\\", "/").lstrip("/") for p in paths if str(p).strip()})
+    else:
+        head = subprocess.run(["git", "-C", str(wiki_root), "rev-parse", "--verify", "-q", "HEAD"],
+                              capture_output=True)
+        tracked = (git(wiki_root, "diff", "--relative", "--name-only", "--diff-filter=ACMRT", "-z", "HEAD", "--", ".")
+                   if head.returncode == 0 else git(wiki_root, "ls-files", "--cached", "-z", "--", "."))
+        untracked = git(wiki_root, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
+        candidate_names = sorted(set(filter(None, (tracked + "\0" + untracked).split("\0"))))
     rules = Rules(sys.maxsize, (), (), (), (("abs-path", "**"), ("size", "**")))
     blocked = []
-    for name in sorted(set(filter(None, (tracked + "\0" + untracked).split("\0")))):
+    for name in candidate_names:
         path = wiki_root / name
         if not path.is_file():
             continue

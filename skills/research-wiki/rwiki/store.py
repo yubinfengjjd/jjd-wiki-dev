@@ -1,5 +1,9 @@
+import hashlib
 import os
 import shutil
+import subprocess
+import tempfile
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -13,9 +17,160 @@ from .process import run
 from .read_cache import invalidate_cache
 
 
-_WRITE_LOCKS: dict[str, RLock] = {}
+_WRITE_LOCKS: dict[str, "_VaultWriteLock"] = {}
 _WRITE_LOCKS_GUARD = Lock()
 _INCREMENTAL_SAVE: ContextVar[tuple[set[Path], set[str]] | None] = ContextVar("rwiki_incremental_save", default=None)
+_LOCK_WAIT_TIMEOUT_SEC = 120.0
+
+
+def _resolve_git_meta_dir(root: Path) -> Path | None:
+    """Return absolute `.git` dir for `root` if inside a Git repo (read-only, zero index touch)."""
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-dir"],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            gdir = Path(proc.stdout.rstrip("\r\n"))
+            if not gdir.is_absolute():
+                gdir = (root / gdir).resolve()
+            if gdir.is_dir():
+                return gdir
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _vault_lock_file(root: Path) -> Path:
+    """Store cross-process lock file in system temp dir (never inside Git worktree or `.git/`)."""
+    canonical = os.path.normcase(os.path.abspath(str(Path(root).resolve())))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"rwiki-vault-{digest}.lock"
+
+
+def _acquire_os_lock(fh, deadline: float) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        while True:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise WikiError("获取知识库跨进程写入锁超时，请稍后重试")
+                time.sleep(0.015)
+    else:
+        import fcntl
+
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise WikiError("获取知识库跨进程写入锁超时，请稍后重试")
+                time.sleep(0.015)
+
+
+def _release_os_lock(fh) -> None:
+    try:
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+class _VaultWriteLock:
+    """Re-entrant cross-thread AND cross-process exclusive lock for one canonical vault root."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = Path(root)
+        self._rlock = RLock()
+        self._owner_depth = 0
+        self._fh = None
+
+    def acquire(self, timeout_sec: float = _LOCK_WAIT_TIMEOUT_SEC, *, create_if_missing: bool = True) -> bool:
+        """Acquire in-process RLock and OS file lock under one monotonic deadline.
+
+        When `create_if_missing=False`, never creates a new lock file in a read-only vault:
+        returns True if the OS lock was acquired (or already held by this thread), False if no lock file existed.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        remaining = max(0.0, deadline - time.monotonic())
+        if not self._rlock.acquire(timeout=remaining):
+            raise WikiError("获取知识库写入锁超时，请稍后重试")
+        os_locked = False
+        try:
+            if self._owner_depth == 0:
+                lock_path = _vault_lock_file(self._root)
+                if not create_if_missing:
+                    try:
+                        fd = os.open(str(lock_path), os.O_RDWR)
+                    except OSError:
+                        self._owner_depth += 1
+                        return False
+                    fh = os.fdopen(fd, "r+b")
+                    try:
+                        fh.seek(0, os.SEEK_END)
+                        if fh.tell() == 0:
+                            fh.close()
+                            self._owner_depth += 1
+                            return False
+                        _acquire_os_lock(fh, deadline)
+                        self._fh = fh
+                        os_locked = True
+                    except BaseException:
+                        fh.close()
+                        raise
+                else:
+                    lock_path.parent.mkdir(parents=True, exist_ok=True)
+                    fh = lock_path.open("a+b")
+                    try:
+                        fh.seek(0, os.SEEK_END)
+                        if fh.tell() == 0:
+                            fh.write(b"\0")
+                            fh.flush()
+                        _acquire_os_lock(fh, deadline)
+                        self._fh = fh
+                        os_locked = True
+                    except BaseException:
+                        fh.close()
+                        raise
+            else:
+                os_locked = self._fh is not None
+        except BaseException:
+            self._rlock.release()
+            raise
+        self._owner_depth += 1
+        return os_locked
+
+    def release(self) -> None:
+        self._owner_depth -= 1
+        if self._owner_depth == 0:
+            fh = self._fh
+            self._fh = None
+            if fh is not None:
+                try:
+                    _release_os_lock(fh)
+                finally:
+                    fh.close()
+        self._rlock.release()
+
+    def __enter__(self) -> "_VaultWriteLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
 
 
 @contextmanager
@@ -28,18 +183,36 @@ def incremental_save_scope(only_refresh_paths: set[Path], deleted_pages: set[str
         _INCREMENTAL_SAVE.reset(token)
 
 
-def vault_write_lock(root: Path) -> RLock:
-    """Process-wide re-entrant write lock for one canonical vault root.
+def vault_write_lock(root: Path) -> _VaultWriteLock:
+    """Process- and cross-process-wide re-entrant write lock for one canonical vault root.
 
-    Every mutation path (server ``finish``, deletion, ``save``) shares it, so a
-    plan computed under the lock cannot be overtaken by another in-process writer.
+    Every mutation path (server ``finish``, deletion, ``save``, ``log-rotate``, ``paper publish``)
+    shares this lock, serializing reads, plans, file writes, and Git commits across threads and processes.
     """
     key = os.path.normcase(os.path.abspath(str(Path(root).resolve())))
     with _WRITE_LOCKS_GUARD:
         lock = _WRITE_LOCKS.get(key)
         if lock is None:
-            lock = _WRITE_LOCKS[key] = RLock()
+            lock = _WRITE_LOCKS[key] = _VaultWriteLock(Path(root))
         return lock
+
+
+def _git_scope_info(wiki_root: Path) -> tuple[str, str] | None:
+    """Return `(repo_top, repo_prefix)` for `wiki_root`, or None outside Git."""
+    try:
+        top_p = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(wiki_root), "-c", "core.quotePath=false", "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        pref_p = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(wiki_root), "-c", "core.quotePath=false", "rev-parse", "--show-prefix"],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        if top_p.returncode == 0 and pref_p.returncode == 0 and top_p.stdout.strip():
+            return top_p.stdout.rstrip("\r\n"), pref_p.stdout.rstrip("\r\n")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def staged_paths(wiki_root: Path) -> set[str] | None:
@@ -96,29 +269,31 @@ def current_branch(wiki_root: Path) -> str:
 
 
 @contextmanager
-def guarded(config: Config, *paths: Path):
-    """Restore the listed files (plus index and log) if the block, including save, fails.
+def guarded(config: Config, *paths: Path, restore_index: bool = True, is_committed=None):
+    """Restore the listed files (plus index.md, index-archive.md, catalog.jsonl, and log.md) if the block fails.
 
-    A write request either commits or leaves its own files as they were; derived
-    facts on other pages are recomputed by the next save.
+    Unstages only paths newly staged during this block so earlier independent staging stays untouched.
     """
     root = config.wiki_root
     watched = {Path(p) for p in paths} | {root / "index.md", root / ARCHIVE_INDEX, root / "log.md", root / "catalog.jsonl"}
     with vault_write_lock(root):
         saved = {p: p.read_bytes() if p.is_file() else None for p in watched}
-        staged_before = staged_paths(root) if (root / ".git").exists() or _in_git(root) else None
-        head_before = head_revision(root) if staged_before is not None else None
+        in_git = (root / ".git").exists() or _in_git(root)
+        staged_before = staged_paths(root) if (in_git and restore_index) else None
+        head_before = head_revision(root) if in_git else None
         try:
             yield
         except BaseException:
-            committed = staged_before is not None and head_revision(root) != head_before
+            committed = bool(is_committed()) if is_committed is not None else (in_git and head_revision(root) != head_before)
             if not committed:
                 for path, data in saved.items():
                     if data is None:
                         path.unlink(missing_ok=True)
                     else:
+                        path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_bytes(data)
-                unstage_new(root, staged_before)
+                if restore_index:
+                    unstage_new(root, staged_before)
             invalidate_cache(root)
             raise
 
@@ -220,16 +395,31 @@ def _normalize_incremental_scope(
     return normalized_paths, (normalized_deleted or None)
 
 
+def _read_text_if_valid_utf8(path: Path) -> str | None:
+    """Read UTF-8 text of a derived index file, returning None on absence or decode failure so `save` can rebuild it."""
+    if not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def _save(config: Config, message: str, *, only_refresh_paths: set[Path] | None = None,
           deleted_pages: set[str] | None = None) -> None:
     from .asset_checkout import assert_writable
+    from .log_archive import _assert_no_git_operation_in_progress, reconcile_interrupted_rotation_for_writer
+
     assert_writable(config)
+    root = config.wiki_root
+    _assert_no_git_operation_in_progress(root)
+    reconcile_interrupted_rotation_for_writer(config)
+
     from . import push_guard
     from .facts import refresh_facts
     from .finder import write_catalog
     from .read_cache import read_session
 
-    root = config.wiki_root
     agent = os.environ.get("RWIKI_AGENT")
     eff_refresh, eff_deleted = _normalize_incremental_scope(root, only_refresh_paths, deleted_pages)
     with read_session():
@@ -238,12 +428,12 @@ def _save(config: Config, message: str, *, only_refresh_paths: set[Path] | None 
         else:
             refresh_facts(config, only_paths=eff_refresh)
         index_text = build_index(root)
-        if not (root / "index.md").is_file() or (root / "index.md").read_text(encoding="utf-8") != index_text:
+        if _read_text_if_valid_utf8(root / "index.md") != index_text:
             (root / "index.md").write_text(index_text, encoding="utf-8", newline="\n")
         archive_text = build_archive_index(root)
         archive_path = root / ARCHIVE_INDEX
         if archive_text:
-            if not archive_path.is_file() or archive_path.read_text(encoding="utf-8") != archive_text:
+            if _read_text_if_valid_utf8(archive_path) != archive_text:
                 archive_path.write_text(archive_text, encoding="utf-8", newline="\n")
         elif archive_path.is_file():
             archive_path.unlink()
@@ -251,12 +441,10 @@ def _save(config: Config, message: str, *, only_refresh_paths: set[Path] | None 
             write_catalog(config)
         else:
             write_catalog(config, changed_paths=eff_refresh, deleted_pages=eff_deleted)
-    # Every git mutation is pathspec-scoped to ``.`` — the working dir is
-    # wiki_root, so ``.`` means the wiki subtree only. When the wiki lives
-    # inside a larger repository, unrelated staged/index changes and untracked
-    # sibling planning/maintenance work stay untouched and uncommitted; no
-    # reset/clean/stash is ever used to hide them. A standalone wiki repo
-    # behaves exactly as before (``.`` == the whole repo).
+
+    # Every git mutation is pathspec-scoped to ``.`` — the working dir is wiki_root,
+    # so ``.`` means the wiki subtree only. Unrelated staged/unstaged sibling work
+    # in a larger repository stays untouched and uncommitted.
     scope = "."
     # 作者 2026-11-02：清理旧许可排除块，使知识源码与公开资源默认提交。
     push_guard.sync_ignore(root)

@@ -47,6 +47,10 @@ def render_archive_index(wiki_root: Path, pages: list[tuple[Path, dict]]) -> str
     for status in STATUSES:
         lines.extend([f"### {status}", ""])
         _append_pages(lines, wiki_root, [(p, m) for p, m in recipes if m.get("status") == status])
+    other_status = [(p, m) for p, m in recipes if m.get("status") not in STATUSES]
+    if other_status:
+        lines.extend(["### 状态待核对", ""])
+        _append_pages(lines, wiki_root, other_status)
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -88,27 +92,38 @@ def render_index(wiki_root: Path, pages: list[tuple[Path, dict]]) -> str:
     recipes = [(path, meta) for path, meta in pages if meta.get("type") == "recipe"]
     if recipes:
         counts = {st: sum(1 for _, m in recipes if m.get("status") == st) for st in STATUSES}
+        other_count = len(recipes) - sum(counts.values())
+        count_summary = f"ready: {counts['ready']} / draft: {counts['draft']} / archived: {counts['archived']}"
+        if other_count:
+            count_summary += f" / 待核对: {other_count}"
         lines.extend([
             "## 历史归档索引",
             "",
             f"- [[index-archive|历史归档配方目录]] — 共 {len(recipes)} 条只读历史配方"
-            f"（ready: {counts['ready']} / draft: {counts['draft']} / archived: {counts['archived']}），已拆离以保持主索引精简。",
+            f"（{count_summary}），已拆离以保持主索引精简。",
             "",
         ])
     return "\n".join(lines).rstrip() + "\n"
 
 
-def readable_pages(wiki_root: Path) -> list[tuple[Path, dict]]:
-    """Pages whose frontmatter parses and names a title; lint reports the rest."""
-    result = []
+def readable_pages_with_errors(wiki_root: Path) -> tuple[list[tuple[Path, dict]], list[tuple[Path, str]]]:
+    """Return `(readable_pages, skipped_errors)` so callers like `dream` can report unreadable/corrupt pages (R9-L2)."""
+    result: list[tuple[Path, dict]] = []
+    skipped: list[tuple[Path, str]] = []
     for path in page_paths(wiki_root):
         try:
             meta = read_page(path)[0]
-        except (WikiError, OSError, UnicodeDecodeError):
+        except (WikiError, OSError, UnicodeDecodeError) as exc:
+            skipped.append((path, type(exc).__name__))
             continue
         if isinstance(meta.get("title"), str):
             result.append((path, meta))
-    return result
+    return result, skipped
+
+
+def readable_pages(wiki_root: Path) -> list[tuple[Path, dict]]:
+    """Pages whose frontmatter parses and names a title; lint reports the rest."""
+    return readable_pages_with_errors(wiki_root)[0]
 
 
 def build_index(wiki_root: Path) -> str:

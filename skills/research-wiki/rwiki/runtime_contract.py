@@ -368,7 +368,7 @@ def read_manifest(asset: Path, entry_id: str, kind: str) -> tuple[dict | None, l
         return None, []
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeError, ValueError, RecursionError) as error:
         return None, [f'runtime.json 无法读取: {error}']
     issues = []
     if not isinstance(data, dict):
@@ -441,7 +441,7 @@ def _raw_single_branch_manifest(asset: Path, implementation: dict) -> tuple[dict
     manifest = asset / MANIFEST_NAME
     try:
         raw_data = json.loads(manifest.read_text(encoding='utf-8'))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return None, 0
     if not isinstance(raw_data, dict) or raw_data.get('kind') != 'method':
         return None, 0
@@ -513,7 +513,7 @@ def _evidence(asset: Path, implementation: dict, expected_hash: str) -> dict:
                 'closure_hash': expected_hash, 'issues': [str(error)]}
     try:
         receipt = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeError, ValueError, RecursionError) as error:
         return {'state': 'invalid', 'scope': '', 'evidence': pointer,
                 'closure_hash': expected_hash, 'issues': [f'独立性收据无法读取: {error}']}
     issues = []

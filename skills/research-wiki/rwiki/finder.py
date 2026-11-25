@@ -28,8 +28,9 @@ def _section(body: str, title: str) -> str:
         return ""
 
 
-def _line(text: str, limit: int = 160) -> str:
-    text = " ".join(line.strip("-* ").strip() for line in text.splitlines()
+def _line(text: object, limit: int = 160) -> str:
+    raw = "" if text is None else str(text)
+    text = " ".join(line.strip("-* ").strip() for line in raw.splitlines()
                     if line.strip() and not line.lstrip().startswith(("|", "<!--", "![[")))
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 

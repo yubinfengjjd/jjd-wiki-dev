@@ -380,7 +380,7 @@ def parser() -> argparse.ArgumentParser:
     clean_cmd.add_argument("--json", action="store_true")
 
     dream_cmd = commands.add_parser("dream", help="只读离线记忆巩固提案：扫描近期日志、课题排坑、验证陈旧度与历史配方覆盖")
-    dream_cmd.add_argument("--since-days", type=int, default=30, help="回读近期日志窗口天数（默认 30）")
+    dream_cmd.add_argument("--since-days", type=int, default=30, help="回读近期日志窗口天数（1-3650，默认 30）")
     dream_cmd.add_argument("--project-root", dest="project_roots", action="append", type=Path, default=[],
                            help="可选本机课题目录（只读扫描 wiki-use/_project/project.json 的 lessons，可重复）")
     dream_cmd.add_argument("--out", type=Path, help="可选导出报告路径（严禁指向正式 Wiki 目录内）")
@@ -399,7 +399,7 @@ def parser() -> argparse.ArgumentParser:
     pack_cmd.add_argument("--json", action="store_true")
 
     rot_cmd = commands.add_parser("log-rotate", help="按月归档历史 log.md 至 logs/YYYY-MM.md（默认 dry-run，加 --apply 生效）")
-    rot_cmd.add_argument("--keep-days", type=int, default=30, help="在活跃 log.md 中至少保留近 N 天日志（默认 30）")
+    rot_cmd.add_argument("--keep-days", type=int, default=30, help="在活跃 log.md 中至少保留近 N 天日志（0-36500，默认 30）")
     rot_cmd.add_argument("--keep-entries", type=int, default=100, help="在活跃 log.md 中至少保留末尾 N 条日志（默认 100）")
     rot_cmd.add_argument("--apply", action="store_true", help="实际执行归档并 save 提交（默认只读预览）")
     rot_cmd.add_argument("--json", action="store_true")

@@ -246,11 +246,16 @@ def _promote_one(config, source_id, source, adapter, snapshot, name, curated, en
 
 def receipts(target: Path) -> list[dict]:
     result = []
-    for path in sorted((target / "runs").glob("*.json")):
+    runs_dir = target / "runs"
+    if not runs_dir.is_dir():
+        return result
+    for path in sorted(runs_dir.glob("*.json")):
         try:
-            result.append(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
             continue
+        if isinstance(payload, dict):
+            result.append(payload)
     return result
 
 
