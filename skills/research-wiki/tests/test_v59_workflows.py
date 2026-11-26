@@ -990,3 +990,219 @@ def test_v59_mcp_paper_next_pack_dream_and_flow_auto_header(tmp_path: Path):
         c["id"] == "L-MCP"
         for c in dream_resp["result"]["structuredContent"]["lesson_promotions"]["local_project_lessons"]["accepted_candidates"]
     )
+
+
+def test_v59_headerless_mixed_na_numeric_never_leaks_row1(tmp_path: Path, capsys):
+    """BLOCKER 1: A headerless clinical CSV like `Alice Smith,NA\nBob Jones,62` MUST NOT let
+    typed column contrast expose row-1 strings; only the trusted-schema allowlist decides
+    auto header detection, per column."""
+    config, cfg_path, _ = _setup_v59_workspace(tmp_path)
+
+    mixed_csv = tmp_path / "mixed_clinical.csv"
+    mixed_csv.write_text("Alice Smith,NA\nBob Jones,62\n", encoding="utf-8")
+
+    info = sniff_table_safe(mixed_csv)
+    assert info["has_header"] is False
+    assert [c["name"] for c in info["columns"]] == ["col_1", "col_2"]
+    blob = json.dumps(info, ensure_ascii=False)
+    assert "Alice" not in blob and "Bob" not in blob
+
+    res = route_flow(config, mode="plot", intent="火山图", data_path=mixed_csv)
+    out = json.dumps(res, ensure_ascii=False)
+    assert res["table_schema"]["has_header"] is False
+    assert "Alice" not in out and "Bob" not in out
+
+    # CLI path: exit 0 and zero row-1 text in stdout JSON
+    assert cli_main(["--config", str(cfg_path), "flow", "route", "--mode", "plot",
+                     "--data", str(mixed_csv), "--json"]) == 0
+    cli_out = capsys.readouterr().out
+    assert "Alice" not in cli_out and "Bob" not in cli_out
+
+    # MCP path: same zero-leak guarantee
+    mcp = dispatch_mcp_request(config, {
+        "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+        "params": {"name": "rwiki_flow", "arguments": {"mode": "plot", "intent": "火山图", "data_path": str(mixed_csv)}},
+    })
+    mout = json.dumps(mcp, ensure_ascii=False)
+    assert mcp["result"]["isError"] is False
+    assert "Alice" not in mout and "Bob" not in mout
+    assert mcp["result"]["structuredContent"]["table_schema"]["has_header"] is False
+
+    # All-string headerless CSV also stays synthetic
+    text_csv = tmp_path / "all_text.csv"
+    text_csv.write_text("Carol White,Smith Street\nDan Black,Rose Avenue\n", encoding="utf-8")
+    tinfo = sniff_table_safe(text_csv)
+    assert tinfo["has_header"] is False
+    assert "Carol" not in json.dumps(tinfo, ensure_ascii=False)
+
+    # Standard DEG table still auto-detects and populates bindings_draft
+    deg_csv = tmp_path / "deg.csv"
+    deg_csv.write_text("gene,log2FC,padj\nTP53,2.35,0.0001\n", encoding="utf-8")
+    dres = route_flow(config, mode="plot", intent="火山图", data_path=deg_csv)
+    assert dres["table_schema"]["has_header"] is True
+    assert dres["slots"][0]["bindings_draft"]["matched_columns_count"] == 3
+    assert "TP53" not in json.dumps(dres, ensure_ascii=False)
+
+    # Per-column allowlist: unrecognized header cell degrades to col_N, never auto-binds
+    part_csv = tmp_path / "partial.csv"
+    part_csv.write_text("gene,log2FC,mystery_field\nTP53,2.35,xx\n", encoding="utf-8")
+    pinfo = sniff_table_safe(part_csv)
+    assert pinfo["has_header"] is True
+    assert [c["name"] for c in pinfo["columns"]] == ["gene", "log2FC", "col_3"]
+    assert pinfo["columns"][2]["bindable"] is False
+    assert "mystery_field" not in json.dumps(pinfo, ensure_ascii=False)
+
+    # Explicit flags unchanged: --has-header keeps sanitized user-confirmed names, --no-header forces col_N
+    assert sniff_table_safe(mixed_csv, has_header=True)["has_header"] is True
+    nohdr = sniff_table_safe(mixed_csv, has_header=False)
+    assert [c["name"] for c in nohdr["columns"]] == ["col_1", "col_2"]
+
+    # NTFS junction / symlink-mounted data volumes still work
+    real_dir = tmp_path / "real_volume"
+    real_dir.mkdir()
+    (real_dir / "mixed.csv").write_text("Alice Smith,NA\nBob Jones,62\n", encoding="utf-8")
+    mount = tmp_path / "mounted_volume"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(mount), str(real_dir)], check=True, capture_output=True)
+    else:
+        mount.symlink_to(real_dir)
+    jinfo = sniff_table_safe(mount / "mixed.csv")
+    assert jinfo["has_header"] is False
+    assert "Alice" not in json.dumps(jinfo, ensure_ascii=False)
+
+
+def test_v59_gate3_rejects_repaired_and_midtruncated_pdf(tmp_path: Path, monkeypatch):
+    """BLOCKER 2: Gate 3 rejects is_repaired / mid-truncated PDFs both via PyMuPDF and via the
+    byte-level xref walk when pymupdf is missing; valid PDF+PNG passes without rasterization."""
+    config, _, _ = _setup_v59_workspace(tmp_path)
+    trace_paper(config, paper_id="2026-pdf", query="PDF Gate Paper", offline=True)
+    src_pdf = _make_pdf(tmp_path / "src.pdf", with_figures=True)
+    fetch_paper(config, "2026-pdf", pdf_path=src_pdf, clone_repo=False)
+    parse_paper_pdf(config, "2026-pdf", render_pages=False)
+    build_plan(config, "2026-pdf", include_supp=False)
+    approve_gate(config, "2026-pdf", gate="plan", by="author")
+
+    pdir = config.sources_root / "papers" / "2026-pdf"
+    (pdir / "src" / "figures" / "fig01.R").write_text("# fig01\n", encoding="utf-8")
+    (pdir / "review" / "fig01_sbs.png").write_bytes(PNG_REAL_A)
+    (pdir / "runs" / "fig01.png").write_bytes(PNG_REAL_A)
+    good_pdf = _make_pdf(tmp_path / "fig01.pdf")
+    (pdir / "runs" / "fig01.pdf").write_bytes(good_pdf.read_bytes())
+
+    # Mid-truncated PDF: delete a mid-file slice so every xref object offset shifts
+    raw = good_pdf.read_bytes()
+    (pdir / "runs" / "fig01_trunc.pdf").write_bytes(raw[: len(raw) // 2] + raw[len(raw) // 2 + 200 :])
+    dims = {d: "pass" for d in pw.RUBRIC_DIMS}
+
+    # (a) PyMuPDF available: is_repaired / corrupt -> reject
+    with pytest.raises(WikiError, match="PDF"):
+        review_figure(
+            config, "2026-pdf", fig_id="fig01", dims=dims, by="coord",
+            side_by_side="review/fig01_sbs.png",
+            outputs=["runs/fig01.png", "runs/fig01_trunc.pdf"],
+            scripts=["src/figures/fig01.R"],
+        )
+
+    # (b) PyMuPDF unavailable + valid PNG present: byte-level xref walk still rejects
+    real_import = builtins.__import__
+
+    def block_pymupdf(name, *args, **kwargs):
+        if name in ("pymupdf", "fitz"):
+            raise ImportError("simulated missing pymupdf")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_pymupdf)
+    with pytest.raises(WikiError, match="PDF"):
+        review_figure(
+            config, "2026-pdf", fig_id="fig01", dims=dims, by="coord",
+            side_by_side="review/fig01_sbs.png",
+            outputs=["runs/fig01.png", "runs/fig01_trunc.pdf"],
+            scripts=["src/figures/fig01.R"],
+        )
+    # ...and the valid PDF still passes the byte-level walk without pymupdf
+    review_figure(
+        config, "2026-pdf", fig_id="fig01", dims=dims, by="coord",
+        side_by_side="review/fig01_sbs.png",
+        outputs=["runs/fig01.png", "runs/fig01.pdf"],
+        scripts=["src/figures/fig01.R"],
+        round_num=2,
+    )
+    monkeypatch.setattr(builtins, "__import__", real_import)
+
+    # (c) valid PDF + valid PNG passes WITHOUT rasterizing (get_pixmap never called)
+    monkeypatch.setattr(
+        pymupdf.Page, "get_pixmap",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("get_pixmap must be skipped")),
+    )
+    review_figure(
+        config, "2026-pdf", fig_id="fig01", dims=dims, by="coord",
+        side_by_side="review/fig01_sbs.png",
+        outputs=["runs/fig01.png", "runs/fig01.pdf"],
+        scripts=["src/figures/fig01.R"],
+        round_num=3,
+    )
+    assert paper_next(config, "2026-pdf")["gates"]["visual"]["passed"] is True
+
+
+def test_v59_paper_next_and_approve_share_preparsed_projection(tmp_path: Path):
+    """MAJOR 3: paper_next's emitted --expect-digest derives from the same pre-parsed plan.md
+    projection as approve --gate plan, so the exact suggested command succeeds after manual
+    scale edits; stale digests and invalid edits still fail honestly."""
+    config, cfg_path, _ = _setup_v59_workspace(tmp_path)
+    trace_paper(config, paper_id="2026-dg", query="Digest Paper", offline=True)
+    src_pdf = _make_pdf(tmp_path / "dg.pdf", with_figures=True)
+    fetch_paper(config, "2026-dg", pdf_path=src_pdf, clone_repo=False)
+    parse_paper_pdf(config, "2026-dg", render_pages=False)
+    build_plan(config, "2026-dg", include_supp=False)
+
+    pdir = config.sources_root / "papers" / "2026-dg"
+    plan = (pdir / "plan.md").read_text(encoding="utf-8")
+    edited = plan.replace("`2500`", "`1500`")
+    assert edited != plan
+    (pdir / "plan.md").write_text(edited, encoding="utf-8")
+
+    nxt = paper_next(config, "2026-dg")
+    assert nxt["stage"] == "gate1_plan_approval"
+    argv = list(nxt["next_action"]["argv"])
+    assert argv[:4] == ["rwiki", "paper", "approve", "2026-dg"]
+    cli_argv = ["--config", str(cfg_path), *argv[1:]]
+    cli_argv[cli_argv.index("<作者署名>")] = "author"
+    cli_argv.append("--json")
+    assert cli_main(cli_argv) == 0
+
+    meta = _load_paper(config, "2026-dg")[1]
+    assert meta["scale_down_strategy"]["max_cells"] == 1500
+    assert meta["plan_projection"]["scale_down_strategy"]["max_cells"] == 1500
+    live_digest, _ = pw.compute_plan_digest(pdir, meta)
+    assert live_digest == meta["workflow"]["approvals"][-1]["plan_digest"]
+    assert paper_next(config, "2026-dg")["gates"]["plan"]["passed"] is True
+
+    # Truly stale --expect-digest is still rejected
+    with pytest.raises(WikiError, match="TOCTOU"):
+        approve_gate(config, "2026-dg", gate="plan", by="author", expect_digest="deadbeef")
+
+    # Invalid manual scale edit still raises on approve but must not crash read-only paper_next
+    marker = edited.find("\n## 5.")
+    bad = edited[:marker] + "\nmax_cells: abc\n" + edited[marker:]
+    (pdir / "plan.md").write_text(bad, encoding="utf-8")
+    assert isinstance(paper_next(config, "2026-dg"), dict)
+    with pytest.raises(WikiError, match="max_cells"):
+        approve_gate(config, "2026-dg", gate="plan", by="author")
+    (pdir / "plan.md").write_text(edited, encoding="utf-8")
+    approve_gate(config, "2026-dg", gate="plan", by="author")
+
+    # Published workflow page default summary reflects the approved 1500 scale
+    (pdir / "src" / "figures" / "fig01.R").write_text("# fig01\n", encoding="utf-8")
+    (pdir / "review" / "fig01_sbs.png").write_bytes(PNG_REAL_A)
+    (pdir / "runs" / "fig01.png").write_bytes(PNG_REAL_A)
+    review_figure(
+        config, "2026-dg", fig_id="fig01",
+        dims={d: "pass" for d in pw.RUBRIC_DIMS}, by="coord",
+        side_by_side="review/fig01_sbs.png", outputs=["runs/fig01.png"], scripts=["src/figures/fig01.R"],
+    )
+    wid = publish_paper_workflow(
+        config, "2026-dg", workflow_id="paper-dg-wf", title="摘要统一测试流程",
+        derived_methods=["differential-expression"], derived_templates=["deg-volcano"],
+    )
+    body = (config.wiki_root / "methods" / f"{wid}.md").read_text(encoding="utf-8")
+    assert "1500" in body

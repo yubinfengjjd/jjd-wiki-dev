@@ -329,44 +329,13 @@ _SCHEMA_HEADER_TOKENS = frozenset({
 })
 
 
-def _row_has_typed_contrast(first_row: list[str], data_rows: list[list[str]]) -> bool:
-    """True when some column's scanned data cells are majority numeric/boolean while row 1 stayed identifier-like."""
-    for i in range(len(first_row)):
-        present = 0
-        typed = 0
-        for row in data_rows:
-            if i >= len(row):
-                continue
-            v = (row[i] or "").strip()
-            if v.lower() in _NULL_VALS:
-                continue
-            present += 1
-            if v.lower() in _BOOL_VALS:
-                typed += 1
-            elif len(v) <= _MAX_NUM_CELL_LEN and (_INT_RE.match(v) or _FLOAT_RE.match(v)):
-                typed += 1
-        if present and typed >= max(1, (present + 1) // 2):
-            return True
-    return False
-
-
-def _auto_detect_has_header(first_row: list[str], data_rows: list[list[str]]) -> bool:
-    """Auto-detect real headers: trusted schema tokens OR clear header-vs-data type contrast.
-
-    NEVER treats an arbitrary all-text row 1 (e.g. a headerless 2-row patient list) as headers:
-    without recognized schema tokens and without typed data below, falls back to synthetic col_N names.
-    """
-    if not first_row or _looks_headerless(first_row, explicit_header=False):
-        return False
-    non_empty = [c.strip() for c in first_row if c and c.strip()]
-    if not non_empty:
-        return False
-    if not all(len(s) <= 80 and any(ch.isalpha() for ch in s) for s in non_empty):
-        return False
-    token_hits = sum(1 for s in non_empty if _NON_ALNUM_RE.sub("", s.lower()) in _SCHEMA_HEADER_TOKENS)
-    if token_hits == len(non_empty) or (token_hits >= 2 and token_hits >= len(non_empty) - 1):
-        return True
-    return _row_has_typed_contrast(first_row, data_rows)
+def _schema_token_columns(row: list[str]) -> set[int]:
+    """Column indices whose normalized cell text is a trusted schema header token."""
+    return {
+        i
+        for i, c in enumerate(row)
+        if _NON_ALNUM_RE.sub("", (c or "").strip().lower()) in _SCHEMA_HEADER_TOKENS
+    }
 
 
 def sniff_table_safe(
@@ -432,6 +401,8 @@ def sniff_table_safe(
 
     header_warnings: list[str] = []
     first_row = records[0]
+    auto_cols: set[int] = set()
+    auto_degraded: set[int] = set()
     if has_header is False:
         treated_headerless = True
         header_warnings.append("已按 --no-header 无表头模式处理：使用合成列名 col_1..col_N，绝不透出首行文本")
@@ -440,7 +411,10 @@ def sniff_table_safe(
         if treated_headerless:
             header_warnings.append("首行疑似数据记录或含路径/样本标识，已降级使用合成列名 col_1..col_N（禁止自动绑定）")
     else:
-        treated_headerless = not _auto_detect_has_header(first_row, records[1 : max_rows + 1])
+        # Auto mode: only the per-column trusted-schema allowlist decides — typed data below
+        # (e.g. `62` under `NA`) can NEVER promote an unrecognized row-1 string into a header.
+        auto_cols = _schema_token_columns(first_row)
+        treated_headerless = _looks_headerless(first_row, explicit_header=False) or not auto_cols
         if treated_headerless:
             header_warnings.append("首行疑似无表头数据或样本标识，已自动使用合成列名 col_1..col_N（绝不透出首行样本）")
 
@@ -450,7 +424,12 @@ def sniff_table_safe(
         if len(records) > max_rows:
             rows_truncated = True
     else:
-        raw_header = first_row
+        raw_header = list(first_row)
+        if has_header is None:
+            for i in range(len(raw_header)):
+                if i not in auto_cols:
+                    raw_header[i] = f"col_{i + 1}"
+                    auto_degraded.add(i)
         data_rows = records[1 : max_rows + 1]
         if len(records) > max_rows + 1:
             rows_truncated = True
@@ -488,8 +467,12 @@ def sniff_table_safe(
         if cleaned not in used_names:
             used_names.add(cleaned)
             col_names.append(cleaned)
-            if treated_headerless:
+            if treated_headerless or idx in auto_degraded:
                 ambiguous_columns.add(cleaned)
+                if idx in auto_degraded:
+                    header_warnings.append(
+                        f"第 {idx + 1} 列表头不在受信 schema 词表中，已脱敏为 {cleaned}（禁止自动绑定）"
+                    )
         else:
             # Mark both the original and renamed columns ambiguous so auto-binding never guesses!
             ambiguous_columns.add(cleaned)

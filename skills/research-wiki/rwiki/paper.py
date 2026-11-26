@@ -124,6 +124,50 @@ def _resolve_main_pdf(pdir: Path, meta: dict) -> Path:
     return pdir / "intake" / "paper.pdf"
 
 
+def validate_pdf_file(path: Path, label: str, *, skip_raster_check: bool = False) -> None:
+    """Verify PDF output is non-empty and structurally valid; repaired or mid-truncated PDFs are rejected."""
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise WikiError(f"{label} 无法读取内容: {type(exc).__name__}") from exc
+    if not raw:
+        raise WikiError(f"{label} 为空 PDF 文件（0 字节）")
+    if not raw.startswith(b"%PDF-"):
+        raise WikiError(f"{label} 不是有效的 PDF 文件（缺少 %PDF- 文件头）")
+    if b"%%EOF" not in raw[-4096:]:
+        raise WikiError(f"{label} PDF 缺少 %%EOF 结尾标记，文件可能截断")
+    try:
+        import pymupdf
+    except ImportError:
+        pymupdf = None  # type: ignore[assignment]
+    if pymupdf is None:
+        if not skip_raster_check:
+            raise WikiError(
+                f"{label} 需使用 PyMuPDF 真实解析验证 PDF 结构，当前 Python 环境缺少 pymupdf，拒绝落账纯 PDF 产物"
+            )
+        from .paper_workflow import _walk_pdf_xref  # lazy: paper_workflow already imports paper
+
+        _walk_pdf_xref(raw, label)
+        return
+    try:
+        with pymupdf.open(str(path)) as doc:
+            if getattr(doc, "is_repaired", False):
+                raise WikiError(f"{label} PDF 结构损坏或经修复重构，拒绝残缺/截断 PDF")
+            if doc.page_count < 1:
+                raise WikiError(f"{label} PDF 不包含任何页面（page_count=0）")
+            rect = doc[0].rect
+            if rect.width <= 0 or rect.height <= 0:
+                raise WikiError(f"{label} PDF 首页尺寸非法: {rect.width}x{rect.height}")
+            if not skip_raster_check:
+                pix = doc[0].get_pixmap(dpi=12)
+                if pix.width < 1 or pix.height < 1:
+                    raise WikiError(f"{label} PDF 首页无法正常栅格化")
+    except WikiError:
+        raise
+    except Exception as exc:
+        raise WikiError(f"{label} PDF 解析失败或已损坏（拒绝伪造/残缺 PDF）: {type(exc).__name__}") from exc
+
+
 _PAPER_LOCKS_GUARD = RLock()
 _PAPER_THREAD_LOCKS: dict[str, RLock] = {}
 _PAPER_LOCK_DEPTH: dict[str, int] = {}

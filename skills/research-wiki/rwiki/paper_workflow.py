@@ -45,6 +45,7 @@ from .paper import (
     _save_paper,
     figure_script_binding_error,
     parse_plan_scale_strategy,
+    validate_pdf_file,
 )
 
 WORKFLOW_SCHEMA_VERSION = 1
@@ -262,62 +263,44 @@ def _validate_image_file(path: Path, label: str) -> list[str]:
     return warnings
 
 
-def _validate_pdf_file(path: Path, label: str, *, skip_raster_check: bool = False) -> None:
-    """Verify PDF output is non-empty and valid; skip PyMuPDF rasterization when a valid PNG/JPEG output is already present."""
-    try:
-        size = path.stat().st_size
-    except OSError as exc:
-        raise WikiError(f"{label} 无法读取文件状态: {type(exc).__name__}") from exc
-    if size <= 0:
-        raise WikiError(f"{label} 为空 PDF 文件（0 字节）")
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise WikiError(f"{label} 无法读取内容: {type(exc).__name__}") from exc
-    if not raw.startswith(b"%PDF-"):
-        raise WikiError(f"{label} 不是有效的 PDF 文件（缺少 %PDF- 文件头）")
-    if b"%%EOF" not in raw[-4096:]:
-        raise WikiError(f"{label} PDF 缺少 %%EOF 结尾标记，文件可能截断")
-    try:
-        import pymupdf
-    except ImportError:
-        pymupdf = None  # type: ignore[assignment]
-    if pymupdf is None:
-        if not skip_raster_check:
-            raise WikiError(
-                f"{label} 需使用 PyMuPDF 真实解析验证 PDF 结构，当前 Python 环境缺少 pymupdf，拒绝落账纯 PDF 产物"
-            )
-        # PyMuPDF unavailable but a valid PNG/JPEG output already exists: still enforce strict
-        # byte-level structure (xref table/stream + at least one real /Type /Page object) so
-        # 0-page or corrupt fake PDFs are always rejected.
-        if b"xref" not in raw and not re.search(rb"/Type\s*/XRef\b", raw):
-            raise WikiError(f"{label} PDF 缺少 xref 交叉引用表/流（结构不完整，拒绝伪造 PDF）")
-        if not re.search(rb"/Type\s*/Page(?![A-Za-z])", raw):
-            raise WikiError(f"{label} PDF 不包含任何页面对象（/Type /Page 缺失，拒绝 0 页 PDF）")
+def _walk_pdf_xref(raw: bytes, label: str) -> None:
+    """Byte-level startxref -> xref -> object-head walk used when PyMuPDF is unavailable but a valid raster exists."""
+    offset = int(h[-1]) if (h := re.findall(rb"startxref\s+(\d+)\s+%%EOF", raw)) else -1
+    if not 0 <= offset < len(raw):
+        raise WikiError(f"{label} PDF startxref 交叉引用指针缺失或越界（疑似截断/伪造 PDF）")
+    tail = raw[offset:]
+    if not re.match(rb"xref\s", tail):
+        if not (
+            re.match(rb"\d+\s+\d+\s+obj\b", tail)
+            and re.search(rb"/Type\s*/XRef\b", tail)
+            and b"endobj" in tail
+            and re.search(rb"/Type\s*/Page(?![A-Za-z])", raw)
+        ):
+            raise WikiError(f"{label} PDF startxref 偏移处无 xref 表/XRef 流或页面对象缺失（拒绝截断/伪造 PDF）")
         return
-    doc = None
-    try:
-        doc = pymupdf.open(str(path))
-        if doc.page_count < 1:
-            raise WikiError(f"{label} PDF 不包含任何页面（page_count=0）")
-        page0 = doc[0]
-        rect = page0.rect
-        if rect.width <= 0 or rect.height <= 0:
-            raise WikiError(f"{label} PDF 首页尺寸非法: {rect.width}x{rect.height}")
-        if not skip_raster_check:
-            pix = page0.get_pixmap(dpi=12)
-            if pix.width < 1 or pix.height < 1:
-                raise WikiError(f"{label} PDF 首页无法正常栅格化")
-    except WikiError:
-        raise
-    except Exception as exc:
-        raise WikiError(f"{label} PDF 解析失败或已损坏（拒绝伪造/残缺 PDF）: {type(exc).__name__}") from exc
-    finally:
-        if doc is not None:
-            try:
-                doc.close()
-            except Exception:
-                pass
+    rows = [ln.strip() for ln in tail.splitlines()[1:] if ln.strip()]
+    i, found_page = 0, False
+    while i < len(rows) and not rows[i].startswith(b"trailer"):
+        sec = re.fullmatch(rb"(\d+)\s+(\d+)", rows[i])
+        i += 1
+        if not sec:
+            raise WikiError(f"{label} PDF xref 子表头格式非法（疑似截断/伪造）")
+        for j in range(int(sec.group(2))):
+            ent = re.match(rb"(\d{10})\s+(\d{5})\s+([nf])\b", rows[i]) if i < len(rows) else None
+            i += 1
+            if not ent:
+                raise WikiError(f"{label} PDF xref 条目不完整或格式非法（疑似截断/伪造）")
+            if ent.group(3) != b"n":
+                continue
+            off = int(ent.group(1))
+            seg = raw[off:] if 0 <= off < len(raw) else b""
+            head = f"{int(sec.group(1)) + j} {int(ent.group(2))} obj".encode()
+            end = seg.find(b"endobj")
+            if not re.match(re.escape(head) + rb"(?![0-9A-Za-z])", seg) or end < 0:
+                raise WikiError(f"{label} PDF xref 条目未指向完整对象（疑似截断/伪造）")
+            found_page = found_page or bool(re.search(rb"/Type\s*/Page(?![A-Za-z])", seg[:end]))
+    if not found_page:
+        raise WikiError(f"{label} PDF 不包含任何页面对象（/Type /Page 缺失，拒绝 0 页 PDF）")
 
 
 _SVG_DRAWING_TAGS = frozenset({
@@ -419,19 +402,26 @@ def extract_plan_decision_sha256(plan_text: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def build_plan_projection(pdir: Path, meta: dict) -> dict[str, Any]:
-    """Structured decision projection for Gate 1 bound to live intake + live parse + steps + figures + scale."""
+def build_plan_projection(pdir: Path, meta: dict, *, plan_text: str | None = None) -> dict[str, Any]:
+    """Structured decision projection for Gate 1 bound to live intake + live parse + steps + figures + scale.
+    Applies the SAME plan.md pre-parse on read-only `paper next` and `approve --gate plan` (identical digest)."""
     wf = meta.get("workflow") if isinstance(meta.get("workflow"), dict) else {}
     raw_steps = meta.get("steps") if isinstance(meta.get("steps"), list) else []
     raw_figs = meta.get("figures") if isinstance(meta.get("figures"), list) else []
-    scale = meta.get("scale_down_strategy") if isinstance(meta.get("scale_down_strategy"), dict) else {}
-    exclusions = wf.get("exclusions") if isinstance(wf.get("exclusions"), list) else []
     plan_path = pdir / "plan.md"
-    decision_sha = (
-        extract_plan_decision_sha256(plan_path.read_text(encoding="utf-8"))
-        if plan_path.is_file()
-        else ""
-    )
+    if plan_text is None:
+        try:
+            plan_text = plan_path.read_text(encoding="utf-8") if plan_path.is_file() else ""
+        except (OSError, UnicodeDecodeError):
+            plan_text = ""
+    base_scale = meta.get("scale_down_strategy")
+    scale = dict(base_scale) if isinstance(base_scale, dict) else {}
+    try:
+        scale = {**scale, **parse_plan_scale_strategy(plan_text)}
+    except WikiError:
+        pass
+    exclusions = wf.get("exclusions") if isinstance(wf.get("exclusions"), list) else []
+    decision_sha = extract_plan_decision_sha256(plan_text) if plan_text else ""
     return {
         "intake_digest": compute_intake_digest(pdir, meta) or "",
         "parse_digest": compute_parse_digest(pdir) or "",
@@ -528,7 +518,7 @@ def compute_plan_digest(pdir: Path, meta: dict) -> tuple[str | None, bool]:
         return None, False
     has_structured = bool(meta.get("plan_projection")) or bool(meta.get("scale_down_strategy")) or bool(meta.get("steps")) or bool(meta.get("figures"))
     if has_structured:
-        proj = build_plan_projection(pdir, meta)
+        proj = build_plan_projection(pdir, meta, plan_text=plan_text)
         return canonical_digest(proj), False
     return sha256_bytes_strict(plan_path), True
 
@@ -1152,7 +1142,7 @@ def approve_gate(
                     scale.update(parsed_scale)
                 has_structured = bool(meta.get("plan_projection")) or bool(meta.get("scale_down_strategy")) or bool(meta.get("steps")) or bool(meta.get("figures"))
                 if has_structured:
-                    meta["plan_projection"] = build_plan_projection(pdir, meta)
+                    meta["plan_projection"] = build_plan_projection(pdir, meta, plan_text=plan_text)
                 plan_digest, is_legacy = compute_plan_digest(pdir, meta)
                 if not plan_digest:
                     raise WikiError(f"尚未生成有效的 plan.md，请先运行 rwiki paper plan {paper_id}")
@@ -1391,7 +1381,7 @@ def _validate_one_figure_review(
     outputs_map: dict[str, str] = {}
     for rel, fp, ext in resolved_outputs:
         if ext == ".pdf":
-            _validate_pdf_file(fp, f"output ({rel})", skip_raster_check=has_valid_raster)
+            validate_pdf_file(fp, f"output ({rel})", skip_raster_check=has_valid_raster)
         outputs_map[rel] = sha256_bytes_strict(fp)
 
     scripts_map: dict[str, str] = {}
