@@ -328,6 +328,28 @@ def test_step1_bug1_manual_plan_edits_and_optional_expect_flags(tmp_path: Path, 
     assert _load_paper(config, "2026-g1")[1]["plan_decision_block_sha256"] == res["record"]["plan_decision_block_sha256"]
     assert paper_next(config, "2026-g1")["gates"]["plan"]["passed"] is True
 
+    # Manually edited structured scale params (2000 -> 1500) sync into meta + plan_projection + publish text
+    meta_after = _load_paper(config, "2026-g1")[1]
+    assert meta_after["scale_down_strategy"]["max_cells"] == 1500
+    assert meta_after["plan_projection"]["scale_down_strategy"]["max_cells"] == 1500
+    proj_now = pw.build_plan_projection(pdir, meta_after)
+    assert proj_now["scale_down_strategy"]["max_cells"] == 1500
+    live_digest = pw.compute_plan_digest(pdir, meta_after)[0]
+    assert live_digest == res["record"]["plan_digest"]
+
+    # Invalid structured edits (non-integer / non-positive) are rejected with a clear error
+    marker_idx = refined_plan.find("\n## 5.")
+    bad_abc = refined_plan[:marker_idx] + "\nmax_cells: abc\n" + refined_plan[marker_idx:]
+    (pdir / "plan.md").write_text(bad_abc, encoding="utf-8")
+    with pytest.raises(WikiError, match="max_cells"):
+        approve_gate(config, "2026-g1", gate="plan", by="author")
+    bad_zero = refined_plan[:marker_idx] + "\nmax_cells: 0\n" + refined_plan[marker_idx:]
+    (pdir / "plan.md").write_text(bad_zero, encoding="utf-8")
+    with pytest.raises(WikiError, match="max_cells"):
+        approve_gate(config, "2026-g1", gate="plan", by="author")
+    (pdir / "plan.md").write_text(refined_plan, encoding="utf-8")
+    assert paper_next(config, "2026-g1")["gates"]["plan"]["passed"] is True
+
     # Checking Section 5 checkbox keeps Gate 1 passed
     (pdir / "plan.md").write_text(refined_plan.replace("- [ ]", "- [x]", 1), encoding="utf-8")
     assert paper_next(config, "2026-g1")["gates"]["plan"]["passed"] is True
@@ -339,15 +361,19 @@ def test_step1_bug1_manual_plan_edits_and_optional_expect_flags(tmp_path: Path, 
     with pytest.raises(WikiError, match="前置链路已失效"):
         approve_gate(config, "2026-g1", gate="plan", by="author")
 
-    # Gate 2: --expect-digest is optional when omitted, enforced when supplied
+    # Gate 2: with missing packages --expect-digest is REQUIRED; with zero missing it stays optional
     parse_paper_pdf(config, "2026-g1", render_pages=False)
     build_plan(config, "2026-g1")
     approve_gate(config, "2026-g1", gate="plan", by="author")
     (pdir / "src" / "01_step.R").write_text("library(ggplot2)\nCellChat::createCellChat()\n", encoding="utf-8")
     (pdir / "src" / "runtime.json").write_text(json.dumps({"required_packages": {"R": ["ggplot2", "CellChat"]}}), encoding="utf-8")
+    dep_rep = deps_check(config, "2026-g1", record=False)
+    assert dep_rep["missing"], dep_rep
+    with pytest.raises(WikiError, match="expect-digest|expect_digest|必填"):
+        approve_gate(config, "2026-g1", gate="deps", by="author")
     with pytest.raises(WikiError, match="TOCTOU"):
         approve_gate(config, "2026-g1", gate="deps", by="author", expect_digest="wrong_digest")
-    dep_ok = approve_gate(config, "2026-g1", gate="deps", by="author")
+    dep_ok = approve_gate(config, "2026-g1", gate="deps", by="author", expect_digest=dep_rep["approval_digest"])
     assert dep_ok["record"]["approved_missing"] == ["r:CellChat"]
     assert paper_next(config, "2026-g1")["gates"]["deps"]["status"] == "approved_pending_install"
 
@@ -368,9 +394,12 @@ def test_step1_bug2_gate3_allows_qc_and_shared_helpers_and_skips_pymupdf_when_pn
     (pdir / "src" / "01_qc.R").write_text("pdf('runs/qc.pdf')\nVlnPlot(obj)\ndev.off()\n", encoding="utf-8")
     (pdir / "src" / "figures" / "theme_nature.R").write_text("theme_nature <- function() ggplot2::theme_classic()\n", encoding="utf-8")
     (pdir / "src" / "figures" / "fig01.R").write_text("source('src/figures/theme_nature.R')\n", encoding="utf-8")
+    (pdir / "src" / "figures" / "fig02.R").write_text("# fig02 plotting\n", encoding="utf-8")
     (pdir / "review" / "fig01_sbs.png").write_bytes(PNG_REAL_A)
     (pdir / "runs" / "fig01.png").write_bytes(PNG_REAL_A)
-    (pdir / "runs" / "fig01.pdf").write_bytes(b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n")
+    # A REAL 1-page PDF is required even when a valid PNG skips rasterization
+    real_out_pdf = _make_pdf(tmp_path / "fig01_out.pdf")
+    (pdir / "runs" / "fig01.pdf").write_bytes(real_out_pdf.read_bytes())
 
     # Block pymupdf import to verify PNG+PDF outputs do not fail when fitz/pymupdf isn't loaded
     real_import = builtins.__import__
@@ -381,12 +410,42 @@ def test_step1_bug2_gate3_allows_qc_and_shared_helpers_and_skips_pymupdf_when_pn
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", block_pymupdf)
+
+    # Negative: 0-page/corrupt fake PDF is rejected even with a valid PNG + pymupdf unavailable
+    (pdir / "runs" / "fig01_fake.pdf").write_bytes(b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n")
+    with pytest.raises(WikiError, match="xref|页面|PDF"):
+        review_figure(
+            config, "2026-g3", fig_id="fig01",
+            dims={d: "pass" for d in pw.RUBRIC_DIMS}, by="coord",
+            side_by_side="review/fig01_sbs.png",
+            outputs=["runs/fig01.png", "runs/fig01_fake.pdf"],
+            scripts=["src/figures/fig01.R"],
+        )
+    # Negative: binding ONLY a shared theme helper must not impersonate the fig01 entrypoint
+    with pytest.raises(WikiError, match="绘图入口|专属绘图脚本|辅助"):
+        review_figure(
+            config, "2026-g3", fig_id="fig01",
+            dims={d: "pass" for d in pw.RUBRIC_DIMS}, by="coord",
+            side_by_side="review/fig01_sbs.png",
+            outputs=["runs/fig01.png"],
+            scripts=["src/figures/theme_nature.R"],
+        )
+    # Negative: another figure's dedicated script alone cannot stand in for fig01
+    with pytest.raises(WikiError, match="其他目标图|绘图入口|专属绘图脚本"):
+        review_figure(
+            config, "2026-g3", fig_id="fig01",
+            dims={d: "pass" for d in pw.RUBRIC_DIMS}, by="coord",
+            side_by_side="review/fig01_sbs.png",
+            outputs=["runs/fig01.png"],
+            scripts=["src/figures/fig02.R"],
+        )
+
     review_figure(
         config, "2026-g3", fig_id="fig01",
         dims={d: "pass" for d in pw.RUBRIC_DIMS}, by="coord",
         side_by_side="review/fig01_sbs.png",
         outputs=["runs/fig01.png", "runs/fig01.pdf"],
-        scripts=["src/figures/fig01.R"],
+        scripts=["src/figures/fig01.R", "src/figures/theme_nature.R"],
     )
     monkeypatch.setattr(builtins, "__import__", real_import)
 
@@ -481,6 +540,33 @@ def test_step1_bug3_mark_ready_decoupled_from_unrelated_global_lint(tmp_path: Pa
     assert pw.workflow_pre_ready_errors(config, wid, include_global_lint=True)["ok"] is False
     pre = pw.workflow_pre_ready_errors(config, wid)
     assert pre["ok"] is True, pre
+
+    # A broken wikilink injected into the TARGET workflow page blocks scoped mark-ready
+    wf_md = config.wiki_root / "methods" / f"{wid}.md"
+    orig_body = wf_md.read_text(encoding="utf-8")
+    wf_md.write_text(
+        orig_body.replace("<!-- user:end -->", "详见 [[methods/nonexistent-target]]\n<!-- user:end -->"),
+        encoding="utf-8",
+    )
+    blocked = pw.workflow_pre_ready_errors(config, wid)
+    assert blocked["ok"] is False
+    assert any("nonexistent-target" in e for e in blocked["errors"]), blocked["errors"]
+    wf_md.write_text(orig_body, encoding="utf-8")
+    assert pw.workflow_pre_ready_errors(config, wid)["ok"] is True
+
+    # A broken wikilink injected into a DERIVED page also blocks scoped mark-ready
+    derived_md = config.wiki_root / "methods" / "differential-expression.md"
+    derived_orig = derived_md.read_text(encoding="utf-8")
+    derived_md.write_text(
+        derived_orig.replace("<!-- user:end -->", "另见 [[methods/definitely-missing-page]]\n<!-- user:end -->"),
+        encoding="utf-8",
+    )
+    blocked2 = pw.workflow_pre_ready_errors(config, wid)
+    assert blocked2["ok"] is False
+    assert any("definitely-missing-page" in e for e in blocked2["errors"]), blocked2["errors"]
+    derived_md.write_text(derived_orig, encoding="utf-8")
+
+    assert pw.workflow_pre_ready_errors(config, wid)["ok"] is True
     mark_ready(config, wid)
     assert paper_next(config, "2026-mr")["stage"] == "ready"
 
@@ -539,6 +625,20 @@ def test_step1_bug4_flow_route_auto_header_no_header_csv_reader_and_junction_mou
     assert big_info["has_header"] is True
     assert "GENE_SECRET_X" not in json.dumps(big_info, ensure_ascii=False)
 
+    # A 2-row all-text HEADERLESS patient/sample list MUST NOT leak row-1 values as headers
+    patients_csv = real_drive_dir / "patients.csv"
+    patients_csv.write_text("Alice Smith,BRCA_stage_II\nBob Jones,LUAD_stage_I\n", encoding="utf-8")
+    pinfo = sniff_table_safe(patients_csv)
+    assert pinfo["has_header"] is False
+    assert [c["name"] for c in pinfo["columns"]] == ["col_1", "col_2"]
+    ptext = json.dumps(pinfo, ensure_ascii=False)
+    assert "Alice" not in ptext and "Bob" not in ptext and "BRCA" not in ptext and "LUAD" not in ptext
+    pres = route_flow(config, mode="plot", intent="火山图", data_path=patients_csv)
+    pout = json.dumps(pres, ensure_ascii=False)
+    assert "Alice" not in pout and "Bob" not in pout
+    assert pres["table_schema"]["has_header"] is False
+    assert [c["name"] for c in pres["table_schema"]["columns"]] == ["col_1", "col_2"]
+
 
 def test_step1_bug5_record_method_use_and_lessons_jsonl_bridge(tmp_path: Path):
     """Step 1 Bug 5: `record-method-use` works with `01_analysis/runs`, legacy `wiki-use/_project/runs`,
@@ -577,15 +677,67 @@ def test_step1_bug5_record_method_use_and_lessons_jsonl_bridge(tmp_path: Path):
     _, pbody_a = read_page(config.wiki_root / "projects" / "lung-sc-study.md")
     assert "run-001" in pbody_a and "01_analysis/runs" in pbody_a
 
-    # 2) Verified existing project directory + run_id WITHOUT requiring nonexistent `rwiki project record-run`
+    # 2) Legacy `wiki-use/_project/runs/<run_id>/receipt.json` provenance stays supported
     proj_b = tmp_path / "cohort-direct-study"
-    proj_b.mkdir()
+    legacy_run = proj_b / "wiki-use" / "_project" / "runs" / "step02-wilcox"
+    legacy_run.mkdir(parents=True)
+    (legacy_run / "receipt.json").write_text(
+        json.dumps({
+            "state": "succeeded", "family_id": "differential-expression",
+            "implementation_id": "wilcox-py",
+        }),
+        encoding="utf-8",
+    )
     record_method_use(
-        config, "differential-expression", "cohort-direct-study", "直接目录核验课题",
+        config, "differential-expression", "cohort-direct-study", "历史路径收据课题",
         project_root=proj_b, run_id="step02-wilcox",
     )
     _, pbody_b = read_page(config.wiki_root / "projects" / "cohort-direct-study.md")
-    assert "step02-wilcox" in pbody_b and "目录核验" in pbody_b
+    assert "step02-wilcox" in pbody_b and "wiki-use/_project/runs" in pbody_b
+
+    # Typo'd / missing run_id (no receipt file) MUST be rejected — no silent dir fallback
+    with pytest.raises(WikiError, match="找不到 run|收据"):
+        record_method_use(
+            config, "differential-expression", "cohort-direct-study", "历史路径收据课题",
+            project_root=proj_b, run_id="step02-typo",
+        )
+    proj_empty = tmp_path / "empty-dir-study"
+    proj_empty.mkdir()
+    with pytest.raises(WikiError, match="找不到 run|收据"):
+        record_method_use(
+            config, "differential-expression", "empty-dir-study", "空目录课题",
+            project_root=proj_empty, run_id="run-001",
+        )
+
+    # Empty `{}` receipt and unbound method receipt MUST be rejected
+    empty_run = proj_a / "01_analysis" / "runs" / "run-empty"
+    empty_run.mkdir(parents=True)
+    (empty_run / "receipt.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(WikiError, match="成功状态|status|exit_code"):
+        record_method_use(
+            config, "differential-expression", "lung-sc-study", "肺癌单细胞差异分析课题",
+            project_root=proj_a, run_id="run-empty",
+        )
+    unbound_run = proj_a / "01_analysis" / "runs" / "run-unbound"
+    unbound_run.mkdir(parents=True)
+    (unbound_run / "receipt.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    with pytest.raises(WikiError, match="未绑定方法|family_id|method_id"):
+        record_method_use(
+            config, "differential-expression", "lung-sc-study", "肺癌单细胞差异分析课题",
+            project_root=proj_a, run_id="run-unbound",
+        )
+
+    # exit_code=0 alone counts as explicit success (method still bound)
+    exit_run = proj_a / "01_analysis" / "runs" / "run-exit0"
+    exit_run.mkdir(parents=True)
+    (exit_run / "receipt.json").write_text(
+        json.dumps({"exit_code": 0, "method_id": "differential-expression", "implementation_id": "wilcox-py"}),
+        encoding="utf-8",
+    )
+    record_method_use(
+        config, "differential-expression", "lung-exit-study", "退出码收据课题",
+        project_root=proj_a, run_id="run-exit0",
+    )
 
     # Nonexistent project dir or failed receipt MUST still fail honestly
     with pytest.raises(WikiError, match="课题目录不存在"):

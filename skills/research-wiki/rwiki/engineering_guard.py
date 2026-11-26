@@ -2,7 +2,7 @@
 
 Enforces three repository-level structural invariants:
 1. Zero Dead Modules: Every `rwiki/*.py` (excluding `__init__.py`) is imported by at least one live module reachable from `wiki.py` or `mcp_server.py`.
-2. Zero Ghost CLI Commands in Docs: Every `rwiki <subcommand>` / `wiki.py <subcommand>` documented in `SKILL.md`, `assets/AGENTS.md`, `references/*.md`, and `paper-replication/SKILL.md` exists in `rwiki.cli.build_parser()`.
+2. Zero Ghost CLI Commands in Docs: Every `rwiki <subcommand>` / `wiki.py <subcommand>` documented in repo-root `AGENTS.md`, `SKILL.md`, `assets/AGENTS.md`, `references/*.md`, `paper-replication/SKILL.md`, and `paper-replication/references/*.md` exists in `rwiki.cli.build_parser()`.
 3. Module Complexity Ceiling: Every `rwiki/*.py` stays `<= 2,500` lines.
 """
 from __future__ import annotations
@@ -74,8 +74,42 @@ def introspect_cli_commands(parser_obj: argparse.ArgumentParser | None = None) -
     return top_commands, subcommands
 
 
+def _call_func_name(func: ast.expr) -> str:
+    parts: list[str] = []
+    cur = func
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    return ".".join(reversed(parts))
+
+
+_SPAWN_CALL_NAMES = frozenset({
+    "run", "Popen", "call", "check_call", "check_output", "system", "popen",
+    "spawnl", "spawnlp", "spawnv", "spawnvp", "execl", "execv", "execvp", "execvpe",
+})
+_PATH_BUILD_CALL_NAMES = frozenset({"with_name", "with_suffix", "joinpath"})
+
+
+def _match_py_literal(node: ast.AST, rwiki_modules: set[str], imported: set[str]) -> None:
+    """Add stems of bare `xxx.py` string literals inside a genuine script-execution/path-construction site."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        val = node.value.strip()
+        if val.endswith(".py") and "/" not in val and "\\" not in val:
+            stem = val[:-3]
+            if stem in rwiki_modules:
+                imported.add(stem)
+
+
 def _extract_rwiki_imports_from_file(py_path: Path, is_inside_rwiki: bool, rwiki_modules: set[str]) -> set[str]:
-    """Extract referenced `rwiki.<mod>` module stems from Python AST imports (plus subprocess runner scripts in `rwiki/`)."""
+    """Extract referenced `rwiki.<mod>` module stems from Python AST imports.
+
+    `.py` string literals count only inside genuine script-execution/path-construction
+    sites (`Path(__file__).with_name(...)`, `pdir / "x.py"`, `os.path.join(...)`, or an
+    explicit argv passed to a subprocess-style call) — an arbitrary `TEXT = "x.py"`
+    constant never rescues a dead module.
+    """
     source = py_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(py_path))
     imported: set[str] = set()
@@ -105,12 +139,15 @@ def _extract_rwiki_imports_from_file(py_path: Path, is_inside_rwiki: bool, rwiki
                     for alias in node.names:
                         if alias.name in rwiki_modules:
                             imported.add(alias.name)
-        elif is_inside_rwiki and isinstance(node, ast.Constant) and isinstance(node.value, str):
-            val = node.value.strip()
-            if val.endswith(".py") and "/" not in val and "\\" not in val:
-                stem = val[:-3]
-                if stem in rwiki_modules:
-                    imported.add(stem)
+        elif is_inside_rwiki and isinstance(node, ast.Call):
+            fname = _call_func_name(node.func)
+            short = fname.rsplit(".", 1)[-1]
+            if short in _PATH_BUILD_CALL_NAMES or fname == "os.path.join" or short in _SPAWN_CALL_NAMES:
+                for arg in (*node.args, *(kw.value for kw in node.keywords)):
+                    for sub in ast.walk(arg):
+                        _match_py_literal(sub, rwiki_modules, imported)
+        elif is_inside_rwiki and isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.MatMult)):
+            _match_py_literal(node.right, rwiki_modules, imported)
     return imported
 
 
@@ -180,6 +217,9 @@ def _expand_token_group(token: str) -> list[str]:
 def default_doc_paths(skill_root: Path | None = None) -> list[Path]:
     sroot = (skill_root or default_skill_root()).resolve()
     docs: list[Path] = []
+    repo_agents = sroot.parents[1] / "AGENTS.md" if len(sroot.parents) > 1 else None
+    if repo_agents is not None and repo_agents.is_file():
+        docs.append(repo_agents)
     for rel in ("SKILL.md", "assets/AGENTS.md"):
         cand = sroot / rel
         if cand.is_file():
@@ -190,6 +230,9 @@ def default_doc_paths(skill_root: Path | None = None) -> list[Path]:
     sibling_paper = sroot.parent / "paper-replication" / "SKILL.md"
     if sibling_paper.is_file():
         docs.append(sibling_paper)
+    sibling_ref_dir = sroot.parent / "paper-replication" / "references"
+    if sibling_ref_dir.is_dir():
+        docs.extend(sorted(sibling_ref_dir.glob("*.md")))
     return docs
 
 

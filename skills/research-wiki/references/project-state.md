@@ -55,4 +55,4 @@ Research Wiki 采用轻量化双轨机制衔接课题执行现场与正式知识
 
 - **配图复用回写**：`rwiki record-use <template_id> --project <slug> --title "<课题名>" --output <课题内成图相对路径> [--method <method_id>] [--note "<说明>"]`
 - **纯分析方法回写**：`rwiki record-method-use --method <method_id> --project <slug> --title "<课题名>" --project-root <课题目录> --run <run_id> [--note "<说明>"]`
-  - 按序核验 `<课题>/01_analysis/runs/<run_id>/receipt.json`、历史 `<课题>/wiki-use/_project/runs/<run_id>/receipt.json`，或已核实存在的 `<课题目录>` + `--run <run_id>`（如实标注收据来源或目录核验来源；失败收据或不存在的目录一律拒登）。
+  - 按序核验 `<课题>/01_analysis/runs/<run_id>/receipt.json`、历史 `<课题>/wiki-use/_project/runs/<run_id>/receipt.json`；两条路径都必须存在真实收据文件且含明确成功状态（`status`/`state` 为 completed/success/succeeded/pass/passed/ok 或 `exit_code=0`）与方法/实现绑定（`family_id`/`method_id` 命中方法 ID，方法页声明实现时 `implementation_id` 必须命中其一）。收据缺失、拼错 run id、空 `{}` 收据、失败/未绑定收据或不存在的目录一律拒登。

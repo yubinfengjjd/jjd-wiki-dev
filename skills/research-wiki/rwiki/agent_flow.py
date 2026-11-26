@@ -281,14 +281,92 @@ def _infer_col_type(type_flags: set[str], non_null: int) -> str:
     return "string"
 
 
-def _auto_detect_has_header(first_row: list[str]) -> bool:
-    """Treat row 1 as headers when cells are non-numeric identifier strings without paths or sample IDs."""
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+# Well-known bioinformatics / clinical / tabular schema header tokens (normalized: lowercase, alnum only).
+# Auto header detection trusts row 1 only when it matches this schema vocabulary OR shows a clear
+# header-vs-data type contrast; arbitrary all-text data rows (e.g. a headerless patient list) never qualify.
+_SCHEMA_HEADER_TOKENS = frozenset({
+    # generic table keys
+    "id", "name", "index", "key", "label", "symbol", "alias", "description", "term", "category", "type",
+    "notes", "comment", "date", "year",
+    # genes / features
+    "gene", "geneid", "genename", "genesymbol", "genes", "transcript", "transcriptid",
+    "ensembl", "ensemblid", "entrez", "entrezid", "uniprot", "refseq", "feature", "featureid",
+    "probe", "probeid", "peak", "peakid", "snp", "rsid", "variant", "variantid", "mutation",
+    # differential expression / statistics
+    "log2fc", "logfc", "log2foldchange", "logfoldchange", "foldchange", "fc",
+    "pvalue", "pval", "padj", "padjp", "adjp", "adjpval", "adjustedpvalue", "padjust", "padjusted",
+    "qvalue", "qval", "fdr", "p", "q", "stat", "t", "b", "z", "zscore",
+    "aveexpr", "basemean", "effectsize", "estimate", "stderr", "stderror", "se",
+    "cilower", "ciupper", "oddsratio", "hr", "hazardratio",
+    "auc", "sensitivity", "specificity", "precision", "recall", "accuracy",
+    "correlation", "cor", "rho", "r", "rsquared",
+    # counts / expression
+    "count", "counts", "n", "expression", "expr", "tpm", "fpkm", "rpkm", "cpm",
+    "reads", "coverage", "abundance", "frequency", "percent", "percentage", "proportion",
+    "ratio", "rate", "score", "value", "x", "y", "weight",
+    # samples / clinical
+    "sample", "sampleid", "samplename", "subject", "subjectid", "patient", "patientid",
+    "patientname", "donor", "donorid", "case", "caseid", "individual", "barcode",
+    "cell", "cellid", "cellbarcode", "group", "condition", "treatment", "cohort",
+    "batch", "replicate", "arm", "class", "cluster", "celltype", "celltypemajor",
+    "ident", "seuratclusters", "leiden", "louvain",
+    # clinical outcome / survival
+    "time", "status", "event", "survival", "survivaltime", "survivalstatus",
+    "os", "ostime", "osstatus", "pfs", "pfstime", "pfsstatus", "dfs", "vitalstatus",
+    "death", "recurrence", "age", "sex", "gender", "stage", "grade", "tnm",
+    "diagnosis", "response", "outcome", "tumorstage", "tstage", "nstage", "mstage", "ajccstage",
+    # enrichment / pathways
+    "pathway", "pathwayid", "geneset", "gs", "nes", "es", "leadingedge", "size",
+    "goid", "goterm", "keggid", "reactome", "msigdb", "ont", "namespace",
+    "overlap", "hits", "genescount", "setsize", "combinedscore", "enrichment", "enrichmentscore",
+    # genomic intervals / variants
+    "chr", "chrom", "chromosome", "start", "end", "pos", "position", "strand",
+    "ref", "alt", "region", "locus", "width", "length", "state",
+    # misc analysis
+    "pseudotime", "method", "source",
+})
+
+
+def _row_has_typed_contrast(first_row: list[str], data_rows: list[list[str]]) -> bool:
+    """True when some column's scanned data cells are majority numeric/boolean while row 1 stayed identifier-like."""
+    for i in range(len(first_row)):
+        present = 0
+        typed = 0
+        for row in data_rows:
+            if i >= len(row):
+                continue
+            v = (row[i] or "").strip()
+            if v.lower() in _NULL_VALS:
+                continue
+            present += 1
+            if v.lower() in _BOOL_VALS:
+                typed += 1
+            elif len(v) <= _MAX_NUM_CELL_LEN and (_INT_RE.match(v) or _FLOAT_RE.match(v)):
+                typed += 1
+        if present and typed >= max(1, (present + 1) // 2):
+            return True
+    return False
+
+
+def _auto_detect_has_header(first_row: list[str], data_rows: list[list[str]]) -> bool:
+    """Auto-detect real headers: trusted schema tokens OR clear header-vs-data type contrast.
+
+    NEVER treats an arbitrary all-text row 1 (e.g. a headerless 2-row patient list) as headers:
+    without recognized schema tokens and without typed data below, falls back to synthetic col_N names.
+    """
     if not first_row or _looks_headerless(first_row, explicit_header=False):
         return False
     non_empty = [c.strip() for c in first_row if c and c.strip()]
     if not non_empty:
         return False
-    return all(len(s) <= 80 and any(ch.isalpha() for ch in s) for s in non_empty)
+    if not all(len(s) <= 80 and any(ch.isalpha() for ch in s) for s in non_empty):
+        return False
+    token_hits = sum(1 for s in non_empty if _NON_ALNUM_RE.sub("", s.lower()) in _SCHEMA_HEADER_TOKENS)
+    if token_hits == len(non_empty) or (token_hits >= 2 and token_hits >= len(non_empty) - 1):
+        return True
+    return _row_has_typed_contrast(first_row, data_rows)
 
 
 def sniff_table_safe(
@@ -362,7 +440,7 @@ def sniff_table_safe(
         if treated_headerless:
             header_warnings.append("首行疑似数据记录或含路径/样本标识，已降级使用合成列名 col_1..col_N（禁止自动绑定）")
     else:
-        treated_headerless = not _auto_detect_has_header(first_row)
+        treated_headerless = not _auto_detect_has_header(first_row, records[1 : max_rows + 1])
         if treated_headerless:
             header_warnings.append("首行疑似无表头数据或样本标识，已自动使用合成列名 col_1..col_N（绝不透出首行样本）")
 

@@ -1156,6 +1156,129 @@ def build_plan(
         return _save_paper(pdir, meta, expected_revision=expected_rev)
 
 
+_SCALE_ANCHOR_RES = {
+    # prefer backticked value (may contain `old -> new`), fall back to a bare token
+    "max_cells": re.compile(r"单细胞抽样上限\s*(?:`([^`]*)`|([^\s`，、；（）()]+))"),
+    "max_samples": re.compile(r"队列抽样上限\s*(?:`([^`]*)`|([^\s`，、；（）()]+))"),
+    "seed": re.compile(r"固定随机种子\s*(?:`([^`]*)`|([^\s`，、；（）()]+))"),
+}
+_SCALE_KEY_RES = {
+    "max_cells": re.compile(r"(?im)^\s*[-*]?\s*`?max_cells`?\s*[:=：]\s*([^`，、；\n]+)"),
+    "max_samples": re.compile(r"(?im)^\s*[-*]?\s*`?max_samples`?\s*[:=：]\s*([^`，、；\n]+)"),
+    "seed": re.compile(r"(?im)^\s*[-*]?\s*`?seed`?\s*[:=：]\s*([^`，、；\n]+)"),
+    "include_supp_figures": re.compile(r"(?im)^\s*[-*]?\s*`?include_supp(?:_figures)?`?\s*[:=：]\s*([^\s`，、；]+)"),
+}
+_SCALE_BOOL_TRUE = {"true", "yes", "1", "y", "on", "是", "含", "include", "included"}
+_SCALE_BOOL_FALSE = {"false", "no", "0", "n", "off", "否", "不含", "exclude", "excluded"}
+
+
+def _scale_int_value(key: str, raw: str) -> int:
+    """Parse an int scale value, honoring manual `old -> new` arrow edits; invalid values raise."""
+    tail = raw.split("->")[-1] if "->" in raw else raw
+    tail = tail.strip().strip("`").strip()
+    if not re.fullmatch(r"-?\d+", tail):
+        raise WikiError(
+            f"plan.md 中 {key} 的值非法: {raw.strip()!r}（请就地修正为整数，例如 `{key}: 1500`）"
+        )
+    val = int(tail)
+    if val < (0 if key == "seed" else 1):
+        bound = "非负整数" if key == "seed" else "正整数"
+        raise WikiError(f"plan.md 中 {key} 必须为{bound}: {val}（请就地修正，例如 `{key}: 1500`）")
+    return val
+
+
+def _scale_bool_value(key: str, raw: str) -> bool:
+    tail = raw.split("->")[-1] if "->" in raw else raw
+    t = tail.strip().strip("`").strip().lower()
+    if t in _SCALE_BOOL_TRUE:
+        return True
+    if t in _SCALE_BOOL_FALSE:
+        return False
+    raise WikiError(
+        f"plan.md 中 {key} 的值非法: {raw.strip()!r}（请就地修正为 true/false）"
+    )
+
+
+def parse_plan_scale_strategy(plan_text: str) -> dict:
+    """Extract structured scale_down_strategy fields manually edited into plan.md Sections 1-4.
+
+    Supports the rendered `单细胞抽样上限 `N` cells` anchors, Section-4 `仅 Main`/`Supplementary`
+    header wording, and explicit line-level `key: value` / `key = value` / `old -> new` forms.
+    Declared-but-invalid values (e.g. `max_cells: abc`, `0`) raise WikiError.
+    """
+    marker = "\n## 5."
+    idx = plan_text.find(marker)
+    decision_part = plan_text[:idx] if idx != -1 else plan_text
+    parsed: dict = {}
+    for key in ("max_cells", "max_samples", "seed"):
+        m = _SCALE_KEY_RES[key].search(decision_part)
+        if m is not None:
+            parsed[key] = _scale_int_value(key, m.group(1))
+        else:
+            m = _SCALE_ANCHOR_RES[key].search(decision_part)
+            if m is not None:
+                parsed[key] = _scale_int_value(key, m.group(1) or m.group(2) or "")
+    km = _SCALE_KEY_RES["include_supp_figures"].search(decision_part)
+    if km is not None:
+        parsed["include_supp_figures"] = _scale_bool_value("include_supp_figures", km.group(1))
+    else:
+        hm = re.search(r"(?m)^##\s*4\.[^\n]*", decision_part)
+        if hm is not None:
+            hline = hm.group(0)
+            if "supplementary" in hline.lower():
+                parsed["include_supp_figures"] = True
+            elif "仅" in hline and "main" in hline.lower():
+                parsed["include_supp_figures"] = False
+    return parsed
+
+
+_FIG_SLUG_REF_RE = re.compile(r"(?:^|[^a-z0-9])(s?fig\d+|supp-[a-z0-9-]+)")
+_SHARED_HELPER_STEM_TOKENS = (
+    "theme", "util", "utils", "helper", "common", "palette", "style", "shared",
+    "base", "lib", "setup", "config", "constants", "defaults", "colors", "colours",
+    "fonts", "aesthetic", "aes",
+)
+_FIG_SCRIPT_EXTS = frozenset({".r", ".rmd", ".qmd", ".py", ".ipynb", ".sh", ".m", ".pl"})
+
+
+def figure_script_binding_error(pdir: Path, fig_slug: str, script_rels: list) -> str | None:
+    """Verify bound --scripts include a real plotting entrypoint for the target figure.
+
+    Rejects another figure's dedicated script, an unbound fig_slug script that already
+    exists under src/figures/, or ONLY shared theme/helper utility scripts. Returns an
+    error message or None when binding is acceptable.
+    """
+    stems = [PurePosixPath(rel).stem.lower() for rel in script_rels]
+    if any(fig_slug in stem for stem in stems):
+        return None
+    other_refs = sorted(
+        {m.group(1).lower() for stem in stems for m in _FIG_SLUG_REF_RE.finditer(stem)} - {fig_slug}
+    )
+    if other_refs:
+        return (
+            f"--scripts 绑定的脚本指向其他目标图（{', '.join(other_refs)}），"
+            f"缺少图 {fig_slug} 的实际绘图入口脚本"
+        )
+    fig_dir = pdir / "src" / "figures"
+    dedicated = []
+    if fig_dir.is_dir():
+        for fp in sorted(fig_dir.iterdir()):
+            if (fp.is_file() and confined(fp, fig_dir, pdir)
+                    and fp.suffix.lower() in _FIG_SCRIPT_EXTS and fig_slug in fp.stem.lower()):
+                dedicated.append(fp.relative_to(pdir).as_posix())
+    if dedicated:
+        return (
+            f"检测到目标图专属绘图脚本 {dedicated[0]}，--scripts 必须绑定匹配 {fig_slug} 的绘图入口脚本"
+            "（不能只绑定共享主题/辅助脚本或其他脚本）"
+        )
+    if all(any(tok in stem for tok in _SHARED_HELPER_STEM_TOKENS) for stem in stems):
+        return (
+            f"--scripts 仅绑定共享主题/辅助工具脚本（{', '.join(script_rels)}），"
+            f"缺少图 {fig_slug} 的实际绘图入口脚本"
+        )
+    return None
+
+
 def _collect_archival_plan(pdir: Path, meta: dict, *, max_file_mb: float = 4.5) -> dict:
     """Validate and snapshot all upstream_repo/ and src/ files under strict path & reparse confinement."""
     limit_bytes = int(max_file_mb * 1024 * 1024)

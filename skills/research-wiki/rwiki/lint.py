@@ -498,6 +498,27 @@ def visual_diagnostics(config: Config, path, meta: dict, body: str,
     return diagnostics
 
 
+def page_lint_errors(config: Config, path: Path, meta: dict, body: str) -> list[tuple[str, Path | None]]:
+    """Page-scoped lint findings shared by `lint()` and `workflow_pre_ready_errors` (zero drift).
+
+    Checks user/facts block structure and broken wikilinks/embeds; returns
+    (message, missing_target_or_None) pairs so callers can keep LOCAL-ONLY classification.
+    """
+    root = config.wiki_root
+    findings: list[tuple[str, Path | None]] = []
+    for name in ("user", "facts"):
+        if meta.get("type") in ("layout", "template", "method", "interface", "recipe", "source", "scenario") \
+                or f"<!-- {name}:" in body:
+            error = block_error(body, name)
+            if error:
+                findings.append((error, None))
+    for target in extract_links(body):
+        resolved = resolve(root, target)
+        if not resolved.exists():
+            findings.append((f"断链或嵌入目标不存在: {target}", resolved))
+    return findings
+
+
 def lint(config: Config, ci: bool = False) -> list[str]:
     """ci=True：因被 git 忽略（GPL 托管块、画廊、维护记录）而缺失的引用报告为 LOCAL-ONLY。"""
     from .tags import load_vocabulary
@@ -687,15 +708,8 @@ def lint(config: Config, ci: bool = False) -> list[str]:
                 if meta['status'] == 'ready' and acceptance_stale(path):
                     report('ERROR', path, '入库验收记录已过期，请核对后 check-entry --record',
                            method_missing(path))
-        for name in ("user", "facts"):
-            if meta.get("type") in ("layout", "template", "method", "interface", "recipe", "source", "scenario") \
-                    or f"<!-- {name}:" in body:
-                error = block_error(body, name)
-                if error:
-                    report("ERROR", path, error)
-        for target in extract_links(body):
-            if not resolve(root, target).exists():
-                report("ERROR", path, f"断链或嵌入目标不存在: {target}", resolve(root, target))
+        for message, missing in page_lint_errors(config, path, meta, body):
+            report("ERROR", path, message, missing)
     # A canonical relation graph requires valid pages, assets, references and blocks.
     # LOCAL-ONLY 表示本地资产缺失，facts 无法在此检出中重算。
     if not any(line.startswith(("ERROR ", "LOCAL-ONLY ")) for line in diagnostics):

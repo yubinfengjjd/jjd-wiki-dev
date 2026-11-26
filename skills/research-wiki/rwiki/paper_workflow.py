@@ -43,6 +43,8 @@ from .paper import (
     _paper_lock,
     _resolve_main_pdf,
     _save_paper,
+    figure_script_binding_error,
+    parse_plan_scale_strategy,
 )
 
 WORKFLOW_SCHEMA_VERSION = 1
@@ -274,16 +276,25 @@ def _validate_pdf_file(path: Path, label: str, *, skip_raster_check: bool = Fals
         raise WikiError(f"{label} 无法读取内容: {type(exc).__name__}") from exc
     if not raw.startswith(b"%PDF-"):
         raise WikiError(f"{label} 不是有效的 PDF 文件（缺少 %PDF- 文件头）")
-    if skip_raster_check:
-        if b"%%EOF" not in raw[-4096:]:
-            raise WikiError(f"{label} PDF 缺少 %%EOF 结尾标记，文件可能截断")
-        return
+    if b"%%EOF" not in raw[-4096:]:
+        raise WikiError(f"{label} PDF 缺少 %%EOF 结尾标记，文件可能截断")
     try:
         import pymupdf
-    except ImportError as exc:
-        raise WikiError(
-            f"{label} 需使用 PyMuPDF 真实解析验证 PDF 结构，当前 Python 环境缺少 pymupdf，拒绝落账纯 PDF 产物"
-        ) from exc
+    except ImportError:
+        pymupdf = None  # type: ignore[assignment]
+    if pymupdf is None:
+        if not skip_raster_check:
+            raise WikiError(
+                f"{label} 需使用 PyMuPDF 真实解析验证 PDF 结构，当前 Python 环境缺少 pymupdf，拒绝落账纯 PDF 产物"
+            )
+        # PyMuPDF unavailable but a valid PNG/JPEG output already exists: still enforce strict
+        # byte-level structure (xref table/stream + at least one real /Type /Page object) so
+        # 0-page or corrupt fake PDFs are always rejected.
+        if b"xref" not in raw and not re.search(rb"/Type\s*/XRef\b", raw):
+            raise WikiError(f"{label} PDF 缺少 xref 交叉引用表/流（结构不完整，拒绝伪造 PDF）")
+        if not re.search(rb"/Type\s*/Page(?![A-Za-z])", raw):
+            raise WikiError(f"{label} PDF 不包含任何页面对象（/Type /Page 缺失，拒绝 0 页 PDF）")
+        return
     doc = None
     try:
         doc = pymupdf.open(str(path))
@@ -293,9 +304,10 @@ def _validate_pdf_file(path: Path, label: str, *, skip_raster_check: bool = Fals
         rect = page0.rect
         if rect.width <= 0 or rect.height <= 0:
             raise WikiError(f"{label} PDF 首页尺寸非法: {rect.width}x{rect.height}")
-        pix = page0.get_pixmap(dpi=12)
-        if pix.width < 1 or pix.height < 1:
-            raise WikiError(f"{label} PDF 首页无法正常栅格化")
+        if not skip_raster_check:
+            pix = page0.get_pixmap(dpi=12)
+            if pix.width < 1 or pix.height < 1:
+                raise WikiError(f"{label} PDF 首页无法正常栅格化")
     except WikiError:
         raise
     except Exception as exc:
@@ -1131,6 +1143,13 @@ def approve_gate(
                 _validate_plan_markdown(plan_text)
                 live_dec_sha = extract_plan_decision_sha256(plan_text)
                 meta["plan_decision_block_sha256"] = live_dec_sha
+                parsed_scale = parse_plan_scale_strategy(plan_text)
+                if parsed_scale:
+                    scale = meta.get("scale_down_strategy")
+                    if not isinstance(scale, dict):
+                        scale = {}
+                        meta["scale_down_strategy"] = scale
+                    scale.update(parsed_scale)
                 has_structured = bool(meta.get("plan_projection")) or bool(meta.get("scale_down_strategy")) or bool(meta.get("steps")) or bool(meta.get("figures"))
                 if has_structured:
                     meta["plan_projection"] = build_plan_projection(pdir, meta)
@@ -1152,9 +1171,20 @@ def approve_gate(
                     raise WikiError(
                         "存在未能完成探测的运行环境依赖（unknown），请先修复 Python/R 环境后再审批装包"
                     )
-                if expect_digest and expect_digest.strip() and expect_digest.strip() != dep_rep["approval_digest"]:
+                supplied_digest = (expect_digest or "").strip()
+                if dep_rep["missing"]:
+                    if not supplied_digest:
+                        raise WikiError(
+                            "存在缺失依赖包，--expect-digest 必填：请先运行 `rwiki paper deps-check <id> --json` "
+                            "获取 approval_digest 并按当前缺包批次签名审批"
+                        )
+                    if supplied_digest != dep_rep["approval_digest"]:
+                        raise WikiError(
+                            f"待审批缺包批次或源码依赖摘要已变化（TOCTOU 防护拦截：期望 {supplied_digest}，当前 {dep_rep['approval_digest']}）"
+                        )
+                elif supplied_digest and supplied_digest != dep_rep["approval_digest"]:
                     raise WikiError(
-                        f"待审批缺包批次或源码依赖摘要已变化（TOCTOU 防护拦截：期望 {expect_digest.strip()}，当前 {dep_rep['approval_digest']}）"
+                        f"待审批缺包批次或源码依赖摘要已变化（TOCTOU 防护拦截：期望 {supplied_digest}，当前 {dep_rep['approval_digest']}）"
                     )
                 entry["deps_inputs_digest"] = dep_rep["deps_inputs_digest"]
                 entry["approval_digest"] = dep_rep["approval_digest"]
@@ -1389,6 +1419,10 @@ def _validate_one_figure_review(
                         raise WikiError(
                             f"检测到目标图专属绘图脚本 {rel_script}，禁止使用 --no-scripts-reason 跳过绑定"
                         )
+        if scripts_map:
+            bind_err = figure_script_binding_error(pdir, fig_slug, sorted(scripts_map))
+            if bind_err:
+                raise WikiError(bind_err)
 
     target_by_id = {e["fig_id"]: e for e in _target_figure_entries(meta)}
     target_ent = target_by_id.get(fig_slug)
@@ -2141,22 +2175,25 @@ def workflow_pre_ready_errors(config: Config, workflow_id: str, *, include_globa
     else:
         from .acceptance import entry_errors
         from .aliases import resolve_page_ref
+        from .lint import page_lint_errors
 
+        scoped_pages: list[tuple[Path, str]] = []
+        wmeta_local: dict = {}
         if wf_page.is_file():
+            scoped_pages.append((wf_page, f"methods/{workflow_id}.md"))
             for err in entry_errors(config, wf_page, replay=False):
                 lint_errors.append(f"ERROR methods/{workflow_id}.md: {err}")
-        derived_refs: list[tuple[str, str]] = []
-        if wf_page.is_file():
             try:
                 wmeta_local, _ = read_page(wf_page)
-                for mid in wmeta_local.get("derived_methods") or []:
-                    if isinstance(mid, str) and mid.strip():
-                        derived_refs.append(("method", mid.strip()))
-                for tid in wmeta_local.get("derived_templates") or []:
-                    if isinstance(tid, str) and tid.strip():
-                        derived_refs.append(("template", tid.strip()))
             except WikiError:
-                pass
+                wmeta_local = {}
+        derived_refs: list[tuple[str, str]] = []
+        for mid in wmeta_local.get("derived_methods") or []:
+            if isinstance(mid, str) and mid.strip():
+                derived_refs.append(("method", mid.strip()))
+        for tid in wmeta_local.get("derived_templates") or []:
+            if isinstance(tid, str) and tid.strip():
+                derived_refs.append(("template", tid.strip()))
         seen_derived: set[Path] = set()
         for kind_name, ref_id in derived_refs:
             dpage = resolve_page_ref(config.wiki_root, ref_id, expected_type=kind_name)
@@ -2166,8 +2203,17 @@ def workflow_pre_ready_errors(config: Config, workflow_id: str, *, include_globa
             if dpage in seen_derived:
                 continue
             seen_derived.add(dpage)
+            drel = dpage.relative_to(config.wiki_root).as_posix()
+            scoped_pages.append((dpage, drel))
             for err in entry_errors(config, dpage, replay=(kind_name == "template")):
-                lint_errors.append(f"ERROR {dpage.relative_to(config.wiki_root).as_posix()}: {err}")
+                lint_errors.append(f"ERROR {drel}: {err}")
+        for spage, srel in scoped_pages:
+            try:
+                smeta, sbody = read_page(spage)
+            except WikiError:
+                continue
+            for msg, _missing in page_lint_errors(config, spage, smeta, sbody):
+                lint_errors.append(f"ERROR {srel}: {msg}")
 
     clean_preview = clean_workspace(config, apply=False)
     clean_count = int(clean_preview.get("total") or len(clean_preview.get("candidates") or []))

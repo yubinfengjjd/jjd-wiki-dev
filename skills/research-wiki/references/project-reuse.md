@@ -70,7 +70,7 @@ wiki.py suggest-pipeline --q "分析目的"
 - 运行和使用记录：实际命令、结果路径及检查——检查项与检查者如实记录；无图像读取能力时目视检查标待办并写明由谁核查，不在收据记未做过的目视确认。
 - 任务登记家族/实现按实际执行的操作、输入输出、单位与算法绑定：消费既有标签/预测/结果文件不等于执行产生它们的算法（评估既有预测≠训练、绘制构象≠对接、汇总既有标签≠聚类）；无匹配规范家族时用未绑定的课题内任务加显式来源，库内缺口如实保留，不为通过核查新建正式家族。
 - 正式回写（仅当任务授权明确包含正式 Wiki 写入时）：出图后 `rwiki record-use` 引用课题产物。
-- 只复用了方法、未出图（同样在正式写入授权内）：`rwiki record-method-use --method <方法 id> --project <课题 slug> --title "<课题名>" --project-root <课题> --run <run_id>`——支持核验 `<课题>/01_analysis/runs/<run_id>/receipt.json`、历史 `<课题>/wiki-use/_project/runs/<run_id>/receipt.json`，或已核实存在的课题目录与 `run_id`，如实登记到项目页"使用的方法"与方法页"使用记录"（失败状态收据一律拒登；不虚构配图）。
+- 只复用了方法、未出图（同样在正式写入授权内）：`rwiki record-method-use --method <方法 id> --project <课题 slug> --title "<课题名>" --project-root <课题> --run <run_id>`——核验 `<课题>/01_analysis/runs/<run_id>/receipt.json` 或历史 `<课题>/wiki-use/_project/runs/<run_id>/receipt.json` 的真实收据（含明确成功状态与方法/实现绑定），如实登记到项目页"使用的方法"与方法页"使用记录"（收据缺失、拼错 run id、空/失败/未绑定收据一律拒登；不虚构配图）。
 - `record-use` / `record-method-use` 是正式 Wiki 写并提交 Git：若任务授权仅限课题本地实验或明确禁止正式写，不要调用，证据留在课题本地 `01_analysis/lessons.jsonl` 与运行收据中。
 
 不复制课题原始数据进 Wiki。本次映射先留项目；有通用价值时提出拟回存内容、适用条件、证据与拟改文件，作者再次确认后才回存。不能自动覆盖原生源码或把一次课题列名变为全库要求。
