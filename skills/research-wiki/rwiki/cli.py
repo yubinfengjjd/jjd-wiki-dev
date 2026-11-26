@@ -360,11 +360,11 @@ def parser() -> argparse.ArgumentParser:
     f_route = flow_sub.add_parser("route", help="按模式与意图路由至 analyze / plot / closeout 剧本")
     f_route.add_argument("--mode", choices=("auto", "analyze", "plot", "closeout"), default="auto")
     f_route.add_argument("--intent", "--q", dest="intent", default="", help="课题需求/分析问题/目标图型描述")
-    f_route.add_argument("--data", type=Path, help="可选本地 CSV/TSV 数据表（流式脱敏嗅探，默认不透出首行文本）")
+    f_route.add_argument("--data", type=Path, help="可选本地 CSV/TSV 数据表（<=64KB 流式脱敏嗅探，零样本泄漏）")
     f_route.add_argument("--encoding", default=None, help="数据表编码（默认严格 utf-8-sig；旧版中文表显式传 gb18030）")
     hdr_grp = f_route.add_mutually_exclusive_group()
-    hdr_grp.add_argument("--has-header", dest="has_header", action="store_true", help="显式确认首行为表头行（仅确认后才透出脱敏列名与精确 bindings）")
-    hdr_grp.add_argument("--no-header", dest="no_header", action="store_true", help="显式声明数据表无表头行（默认即安全合成列名）")
+    hdr_grp.add_argument("--has-header", dest="has_header", action="store_true", help="显式指定首行为表头行（未传时默认自动识别非数值标识符表头）")
+    hdr_grp.add_argument("--no-header", dest="no_header", action="store_true", help="显式声明数据表无表头行（强制使用合成列名 col_1..col_N）")
     f_route.add_argument("--project", dest="project_id", help="可选 Wiki 课题卡 slug")
     f_route.add_argument("--project-root", type=Path, help="可选本地课题目录（只读校验路径与 _project）")
     f_route.add_argument("--method", dest="method_id", help="可选聚焦分析方法 id")
@@ -404,6 +404,9 @@ def parser() -> argparse.ArgumentParser:
     rot_cmd.add_argument("--apply", action="store_true", help="实际执行归档并 save 提交（默认只读预览）")
     rot_cmd.add_argument("--json", action="store_true")
     return result
+
+
+build_parser = parser
 
 
 def _project_dispatch(args, config) -> None:
@@ -657,13 +660,17 @@ def main(argv: list[str] | None = None) -> int:
             if args.list_playbooks:
                 res = list_playbooks()
             else:
+                hdr_flag: bool | None = (
+                    True if getattr(args, "has_header", False)
+                    else (False if getattr(args, "no_header", False) else None)
+                )
                 res = route_flow(
                     config,
                     mode=args.mode,
                     intent=args.intent,
                     data_path=args.data,
                     encoding=args.encoding,
-                    has_header=bool(getattr(args, "has_header", False)),
+                    has_header=hdr_flag,
                     project_id=args.project_id,
                     project_root=args.project_root,
                     method_id=args.method_id,

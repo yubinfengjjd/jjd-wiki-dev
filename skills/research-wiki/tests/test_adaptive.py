@@ -11,10 +11,13 @@ from rwiki.ingest import ingest_figure
 from rwiki.templates import scaffold_template, render
 from rwiki.sizing import DEFAULTS
 
-import os
-# The plotting interpreter (matplotlib/pandas); override on another machine.
-PY=Path(os.environ.get('RWIKI_PLOT_PYTHON',Path.home()/'.codex/venvs/sci-figure-replica/Scripts/python.exe'))
-needs_plot_python=pytest.mark.skipif(not PY.is_file(),reason='set RWIKI_PLOT_PYTHON to a Python with matplotlib/pandas')
+import importlib.util, os, sys
+# The plotting interpreter (matplotlib/pandas); prefer current Python when plotting deps are present.
+PY=Path(os.environ['RWIKI_PLOT_PYTHON']) if os.environ.get('RWIKI_PLOT_PYTHON') else Path(sys.executable)
+needs_plot_python=pytest.mark.skipif(
+    not PY.is_file() or (PY == Path(sys.executable) and (importlib.util.find_spec('matplotlib') is None or importlib.util.find_spec('pandas') is None)),
+    reason='set RWIKI_PLOT_PYTHON to a Python with matplotlib/pandas',
+)
 
 
 @pytest.mark.parametrize('defaults',[[],{'unknown':2},{'sizing':{'item_width_in':-1}}])

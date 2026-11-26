@@ -846,4 +846,7 @@ def lint(config: Config, ci: bool = False) -> list[str]:
     catalog = root / CATALOG
     if (catalog.read_text(encoding="utf-8") if catalog.is_file() else "") != render_catalog(config):
         report("WARN", catalog, "catalog.jsonl 与页面不一致，请运行 save")
+    if ci:
+        from .engineering_guard import engineering_guard_errors
+        diagnostics.extend(engineering_guard_errors())
     return diagnostics

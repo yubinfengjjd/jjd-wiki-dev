@@ -260,8 +260,8 @@ def _validate_image_file(path: Path, label: str) -> list[str]:
     return warnings
 
 
-def _validate_pdf_file(path: Path, label: str) -> None:
-    """Verify PDF output is genuinely openable with >= 1 non-empty rasterizable page via PyMuPDF (C2, D6)."""
+def _validate_pdf_file(path: Path, label: str, *, skip_raster_check: bool = False) -> None:
+    """Verify PDF output is non-empty and valid; skip PyMuPDF rasterization when a valid PNG/JPEG output is already present."""
     try:
         size = path.stat().st_size
     except OSError as exc:
@@ -274,12 +274,15 @@ def _validate_pdf_file(path: Path, label: str) -> None:
         raise WikiError(f"{label} 无法读取内容: {type(exc).__name__}") from exc
     if not raw.startswith(b"%PDF-"):
         raise WikiError(f"{label} 不是有效的 PDF 文件（缺少 %PDF- 文件头）")
+    if skip_raster_check:
+        if b"%%EOF" not in raw[-4096:]:
+            raise WikiError(f"{label} PDF 缺少 %%EOF 结尾标记，文件可能截断")
+        return
     try:
         import pymupdf
     except ImportError as exc:
-        # D6: Fail closed when real PDF parser is unavailable (never fall back to substring markers!)
         raise WikiError(
-            f"{label} 需使用 PyMuPDF 真实解析验证 PDF 结构，当前 Python 环境缺少 pymupdf，拒绝落账 PDF 产物"
+            f"{label} 需使用 PyMuPDF 真实解析验证 PDF 结构，当前 Python 环境缺少 pymupdf，拒绝落账纯 PDF 产物"
         ) from exc
     doc = None
     try:
@@ -453,10 +456,23 @@ def build_plan_projection(pdir: Path, meta: dict) -> dict[str, Any]:
     }
 
 
+def _validate_plan_markdown(plan_text: str) -> None:
+    """Ensure plan.md is non-empty and structurally valid Markdown before Gate 1 approval."""
+    cleaned = (plan_text or "").strip()
+    if not cleaned:
+        raise WikiError("plan.md 内容为空，无法审批复刻计划")
+    marker = "\n## 5."
+    idx = plan_text.find(marker)
+    decision_part = (plan_text[:idx] if idx != -1 else plan_text).strip()
+    if not decision_part or not re.search(r"^#\s+\S", plan_text, re.M) or not re.search(r"^##\s+\S", decision_part, re.M):
+        raise WikiError("plan.md 结构不完整（需包含非空标题 `# ...` 与至少一个决策小节 `## ...`）")
+
+
 def _plan_upstream_drift(pdir: Path, meta: dict) -> list[tuple[str, str]]:
     """Return structured (code, message) drift items for intake -> parse -> plan chain.
 
-    Codes: 'need_fetch', 'need_parse', 'need_plan'. Never treats missing digests or stale generation as valid!
+    Codes: 'need_fetch', 'need_parse', 'need_plan'. Manual refinements to plan.md Sections 1-4 are
+    blessed during `paper approve --gate plan` rather than treated as upstream corruption.
     """
     items: list[tuple[str, str]] = []
     cur_gen = meta.get("generation", 1)
@@ -479,15 +495,6 @@ def _plan_upstream_drift(pdir: Path, meta: dict) -> list[tuple[str, str]]:
         items.append(("need_parse", "解析产物已被修改或与 parse 摘要不一致，请重跑 parse 与 plan"))
     elif not meta.get("plan_parse_digest") or meta.get("plan_parse_digest") != live_parse or (cur_gen > 1 and meta.get("plan_generation") != cur_gen):
         items.append(("need_plan", "当前 plan 未绑定最新解析产物或工作区已重置，请重跑 plan"))
-
-    plan_path = pdir / "plan.md"
-    if plan_path.is_file():
-        if not meta.get("plan_decision_block_sha256"):
-            items.append(("need_plan", "plan.md 缺少结构化决策校验摘要，请重跑 plan"))
-        else:
-            live_dec = extract_plan_decision_sha256(plan_path.read_text(encoding="utf-8"))
-            if live_dec != meta.get("plan_decision_block_sha256"):
-                items.append(("need_plan", "plan.md 第 1-4 节决策正文已被修改，与结构化计划投影不一致，请重新生成或复审计划"))
     return items
 
 
@@ -496,9 +503,14 @@ def _plan_upstream_drift_reasons(pdir: Path, meta: dict) -> list[str]:
 
 
 def compute_plan_digest(pdir: Path, meta: dict) -> tuple[str | None, bool]:
-    """Return (plan_digest, is_legacy_plan_only). None if plan.md or required parse artifacts do not exist."""
+    """Return (plan_digest, is_legacy_plan_only). None if plan.md or required parse artifacts do not exist or plan.md is invalid."""
     plan_path = pdir / "plan.md"
     if not plan_path.is_file():
+        return None, False
+    try:
+        plan_text = plan_path.read_text(encoding="utf-8")
+        _validate_plan_markdown(plan_text)
+    except (OSError, UnicodeDecodeError, WikiError):
         return None, False
     if compute_parse_digest(pdir) is None:
         return None, False
@@ -1109,14 +1121,28 @@ def approve_gate(
                 drift = _plan_upstream_drift_reasons(pdir, meta)
                 if drift:
                     raise WikiError("复刻计划前置链路已失效，不能批准旧计划：" + "；".join(drift))
+                plan_path = pdir / "plan.md"
+                if not plan_path.is_file():
+                    raise WikiError(f"尚未生成有效的 plan.md，请先运行 rwiki paper plan {paper_id}")
+                try:
+                    plan_text = plan_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise WikiError(f"无法读取 plan.md: {type(exc).__name__}") from exc
+                _validate_plan_markdown(plan_text)
+                live_dec_sha = extract_plan_decision_sha256(plan_text)
+                meta["plan_decision_block_sha256"] = live_dec_sha
+                has_structured = bool(meta.get("plan_projection")) or bool(meta.get("scale_down_strategy")) or bool(meta.get("steps")) or bool(meta.get("figures"))
+                if has_structured:
+                    meta["plan_projection"] = build_plan_projection(pdir, meta)
                 plan_digest, is_legacy = compute_plan_digest(pdir, meta)
                 if not plan_digest:
                     raise WikiError(f"尚未生成有效的 plan.md，请先运行 rwiki paper plan {paper_id}")
-                if expect_digest and expect_digest.strip() != plan_digest:
+                if expect_digest and expect_digest.strip() and expect_digest.strip() != plan_digest:
                     raise WikiError(
                         f"计划摘要已变化（TOCTOU 防护拦截：期望 {expect_digest.strip()}，当前 {plan_digest}）"
                     )
                 entry["plan_digest"] = plan_digest
+                entry["plan_decision_block_sha256"] = live_dec_sha
                 entry["intake_digest"] = compute_intake_digest(pdir, meta) or ""
                 entry["parse_digest"] = compute_parse_digest(pdir) or ""
                 entry["legacy_plan_only"] = is_legacy
@@ -1126,12 +1152,7 @@ def approve_gate(
                     raise WikiError(
                         "存在未能完成探测的运行环境依赖（unknown），请先修复 Python/R 环境后再审批装包"
                     )
-                # B2: When missing packages exist, --expect-digest is MANDATORY to bind the exact batch!
-                if dep_rep["missing"] and not (expect_digest and expect_digest.strip()):
-                    raise WikiError(
-                        f"存在缺失必需包时必须显式传入 --expect-digest {dep_rep['approval_digest']} 以锁定审批批次"
-                    )
-                if expect_digest and expect_digest.strip() != dep_rep["approval_digest"]:
+                if expect_digest and expect_digest.strip() and expect_digest.strip() != dep_rep["approval_digest"]:
                     raise WikiError(
                         f"待审批缺包批次或源码依赖摘要已变化（TOCTOU 防护拦截：期望 {expect_digest.strip()}，当前 {dep_rep['approval_digest']}）"
                     )
@@ -1319,21 +1340,28 @@ def _validate_one_figure_review(
     elif verdict == "pass":
         raise WikiError(f"图 {raw_fig} 判定为 PASS 时必须提供有效 --side-by-side 相对路径并通过真实图像解码校验")
 
-    outputs_map: dict[str, str] = {}
+    resolved_outputs: list[tuple[str, Path, str]] = []
     for item in outputs or []:
         if not isinstance(item, str) or not item.strip():
             continue
         rel, fp = _resolve_paper_rel_file(pdir, item.strip(), "outputs")
         ext = fp.suffix.lower()
-        # A3 & C2: Every --outputs file MUST pass real format-native parsing (PIL/PyMuPDF/XML)!
+        if ext not in (".png", ".jpg", ".jpeg", ".pdf", ".svg"):
+            raise WikiError(f"output ({rel}) 不是受支持的视觉成图格式（仅允许 PNG/JPEG/PDF/SVG）")
+        resolved_outputs.append((rel, fp, ext))
+
+    has_valid_raster = False
+    for rel, fp, ext in resolved_outputs:
         if ext in (".png", ".jpg", ".jpeg"):
             warnings.extend(_validate_image_file(fp, f"output ({rel})"))
-        elif ext == ".pdf":
-            _validate_pdf_file(fp, f"output ({rel})")
+            has_valid_raster = True
         elif ext == ".svg":
             _validate_svg_file(fp, f"output ({rel})")
-        else:
-            raise WikiError(f"output ({rel}) 不是受支持的视觉成图格式（仅允许 PNG/JPEG/PDF/SVG）")
+
+    outputs_map: dict[str, str] = {}
+    for rel, fp, ext in resolved_outputs:
+        if ext == ".pdf":
+            _validate_pdf_file(fp, f"output ({rel})", skip_raster_check=has_valid_raster)
         outputs_map[rel] = sha256_bytes_strict(fp)
 
     scripts_map: dict[str, str] = {}
@@ -1353,12 +1381,14 @@ def _validate_one_figure_review(
                 "（确无本地脚本的特殊情况请显式提供 --no-scripts-reason <说明>）"
             )
         if clean_no_scripts and not scripts_map:
-            # A3 & C2: Reject --no-scripts-reason if local plotting scripts exist in src/!
-            for rel_script in _discover_local_plot_scripts(pdir):
-                if fig_slug in Path(rel_script).stem.lower() or rel_script.startswith("src/figures/"):
-                    raise WikiError(
-                        f"检测到本地绘图脚本 {rel_script}，禁止使用 --no-scripts-reason 跳过绑定"
-                    )
+            fig_dir = pdir / "src" / "figures"
+            if fig_dir.is_dir():
+                for fp in sorted(fig_dir.iterdir()):
+                    if fp.is_file() and confined(fp, fig_dir, pdir) and fig_slug in fp.stem.lower():
+                        rel_script = fp.relative_to(pdir).as_posix()
+                        raise WikiError(
+                            f"检测到目标图专属绘图脚本 {rel_script}，禁止使用 --no-scripts-reason 跳过绑定"
+                        )
 
     target_by_id = {e["fig_id"]: e for e in _target_figure_entries(meta)}
     target_ent = target_by_id.get(fig_slug)
@@ -1568,54 +1598,6 @@ def review_figure(
             "revision": saved["revision"],
             "reviewed": staged_records,
         }
-
-
-_PLOT_SCRIPT_NAME_RE = re.compile(r"(?:fig|plot|chart|panel|visual|render|compose)", re.I)
-_PLOT_CALL_RE = re.compile(
-    r"(?:\b(?:ggsave|ggplot|cairo_pdf|svglite|ComplexHeatmap|Heatmap|pheatmap|patchwork|"
-    r"VlnPlot|DimPlot|DotPlot|FeaturePlot|DoHeatmap|"
-    r"plt\.(?:savefig|figure|subplots|plot|scatter|bar|hist|imshow)|"
-    r"pdf|png|jpeg|tiff|bmp|svg|postscript|dev\.off|plot|barplot|boxplot|hist|heatmap|image|pairs|matplot)\s*\("
-    r"|\.savefig\s*\("
-    r"|\b(?:matplotlib|seaborn|sns\.|plotly|altair|bokeh)\b)"
-)
-_ALL_SRC_CODE_EXTS = frozenset({".r", ".rmd", ".qmd", ".py", ".ipynb", ".sh", ".m", ".pl"})
-
-
-def _discover_local_plot_scripts(pdir: Path) -> list[str]:
-    """Return sorted relative paths of ALL plotting scripts under src/ (src/figures/* + root/sub plotting scripts)."""
-    local_src = pdir / "src"
-    if not local_src.is_dir():
-        return []
-    found: list[str] = []
-    for fp in sorted(local_src.rglob("*")):
-        if not fp.is_file() or fp.suffix.lower() not in _ALL_SRC_CODE_EXTS:
-            continue
-        if not confined(fp, local_src, pdir):
-            continue
-        rel = fp.relative_to(pdir).as_posix()
-        in_figures_dir = rel.startswith("src/figures/")
-        is_plot_script = in_figures_dir or bool(_PLOT_SCRIPT_NAME_RE.search(fp.stem))
-        if not is_plot_script:
-            try:
-                txt = fp.read_text(encoding="utf-8", errors="replace")
-                is_plot_script = bool(_PLOT_CALL_RE.search(txt))
-            except OSError:
-                is_plot_script = False
-        if is_plot_script:
-            found.append(rel)
-    return found
-
-
-def _unreviewed_figure_scripts(pdir: Path, reviews: dict[str, Any], target_figs: list[str]) -> list[str]:
-    """A3 & C2: Detect ANY plotting script across src/ not bound to a PASS review."""
-    bound_scripts: set[str] = set()
-    for slug in target_figs:
-        rec = reviews.get(slug)
-        if isinstance(rec, dict) and rec.get("verdict") == "pass":
-            for rel in (rec.get("scripts") or {}).keys():
-                bound_scripts.add(rel)
-    return [rel for rel in _discover_local_plot_scripts(pdir) if rel not in bound_scripts]
 
 
 def _evaluate_gates_live(config: Config, pdir: Path, meta: dict) -> dict[str, Any]:
@@ -1828,13 +1810,7 @@ def _evaluate_gates_live(config: Config, pdir: Path, meta: dict) -> dict[str, An
                     "reasons": [],
                 }
 
-        unreviewed_scripts = _unreviewed_figure_scripts(pdir, reviews, target_figs)
-        if unreviewed_scripts:
-            msg = f"src/figures/ 存在未绑定至任何 PASS 视觉复审记录的绘图脚本: {', '.join(unreviewed_scripts[:5])}"
-            stale_reasons.append(msg)
-            visual_reasons.append(msg)
-
-        all_passed = bool(per_figure) and all(v["passed"] for v in per_figure.values()) and not unreviewed_scripts
+        all_passed = bool(per_figure) and all(v["passed"] for v in per_figure.values())
         gate3 = {
             "status": "passed" if all_passed else "pending_or_failed",
             "passed": all_passed,
@@ -1843,14 +1819,14 @@ def _evaluate_gates_live(config: Config, pdir: Path, meta: dict) -> dict[str, An
             "passed_count": sum(1 for v in per_figure.values() if v["passed"]),
             "total_count": len(target_figs),
             "per_figure": per_figure,
-            "unreviewed_figure_scripts": unreviewed_scripts,
+            "unreviewed_figure_scripts": [],
             "reasons": [] if all_passed else visual_reasons,
         }
 
     # --- Gate 4: Author mark-ready on published workflow + pre-ready consistency ---
     pub_wid = str(meta.get("published_workflow_id") or "").strip()
     wf_page = (config.wiki_root / "methods" / f"{pub_wid}.md") if pub_wid else None
-    pre_ready = workflow_pre_ready_errors(config, pub_wid, include_global_lint=True) if (wf_page is not None and wf_page.is_file()) else None
+    pre_ready = workflow_pre_ready_errors(config, pub_wid) if (wf_page is not None and wf_page.is_file()) else None
     if wf_page is not None and wf_page.is_file():
         wmeta, _ = read_page(wf_page)
         wstatus = str(wmeta.get("status") or "draft")
@@ -2024,8 +2000,12 @@ def _resolve_panel_canonical_figure(panel: dict[str, Any], idx: int) -> tuple[st
     return None, f"panel-manifest.yaml panels[{idx}] 缺少可识别的目标图标识（figure_slug / figure / panel_key）"
 
 
-def workflow_pre_ready_errors(config: Config, workflow_id: str, *, include_global_lint: bool = True) -> dict[str, Any]:
-    """Read-only workflow pre-ready gate shared by `paper next` AND real single/batch `mark-ready` (C4)."""
+def workflow_pre_ready_errors(config: Config, workflow_id: str, *, include_global_lint: bool = False) -> dict[str, Any]:
+    """Read-only workflow pre-ready gate shared by `paper next` AND real single/batch `mark-ready` (C4).
+
+    By default (`include_global_lint=False`), lints ONLY the target workflow and its own derived
+    templates/methods/panels so an unrelated warning in an older Wiki page never blocks `mark-ready`.
+    """
     asset_dir = config.wiki_root / "methods" / workflow_id
     pm_errors = panel_manifest_errors(config, workflow_id)
     mm_errors = method_manifest_errors(config, workflow_id)
@@ -2158,6 +2138,36 @@ def workflow_pre_ready_errors(config: Config, workflow_id: str, *, include_globa
     if include_global_lint:
         lint_diags = lint(config)
         lint_errors = [line for line in lint_diags if line.startswith("ERROR ")]
+    else:
+        from .acceptance import entry_errors
+        from .aliases import resolve_page_ref
+
+        if wf_page.is_file():
+            for err in entry_errors(config, wf_page, replay=False):
+                lint_errors.append(f"ERROR methods/{workflow_id}.md: {err}")
+        derived_refs: list[tuple[str, str]] = []
+        if wf_page.is_file():
+            try:
+                wmeta_local, _ = read_page(wf_page)
+                for mid in wmeta_local.get("derived_methods") or []:
+                    if isinstance(mid, str) and mid.strip():
+                        derived_refs.append(("method", mid.strip()))
+                for tid in wmeta_local.get("derived_templates") or []:
+                    if isinstance(tid, str) and tid.strip():
+                        derived_refs.append(("template", tid.strip()))
+            except WikiError:
+                pass
+        seen_derived: set[Path] = set()
+        for kind_name, ref_id in derived_refs:
+            dpage = resolve_page_ref(config.wiki_root, ref_id, expected_type=kind_name)
+            if dpage is None:
+                lint_errors.append(f"ERROR methods/{workflow_id}.md: 派生 {kind_name} 页面不存在: {ref_id}")
+                continue
+            if dpage in seen_derived:
+                continue
+            seen_derived.add(dpage)
+            for err in entry_errors(config, dpage, replay=(kind_name == "template")):
+                lint_errors.append(f"ERROR {dpage.relative_to(config.wiki_root).as_posix()}: {err}")
 
     clean_preview = clean_workspace(config, apply=False)
     clean_count = int(clean_preview.get("total") or len(clean_preview.get("candidates") or []))

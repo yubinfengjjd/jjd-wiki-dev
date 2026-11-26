@@ -6,7 +6,7 @@
 ## 记忆分层与目录
 
 - **原始层（只读）**：上游快照（`config.sources_root`）、画廊（`config.gallery_root`）、`*/source/` 原字节。
-- **现场层（课题本地）**：`<课题>/wiki-use/_project/`（状态、收据与 `lessons` 草稿，不进 Wiki `save` 链）。
+- **现场层（课题本地）**：`<课题>/01_analysis/lessons.jsonl`、`<课题>/01_analysis/runs/`（及历史兼容 `<课题>/wiki-use/_project/`，不进 Wiki `save` 链）。
 - **知识层（本目录）**：编译后的互链 Markdown 与受控代码资产。
 - **常驻索引与日志**：`index.md`（活跃主干）、`index-archive.md`（只读历史 `recipes/` 冷索引）、`catalog.jsonl` 均由 `save` 重建；`log.md` 只追加，可经 `rwiki log-rotate` 按月归档至 `logs/YYYY-MM.md`；均不手改。
 
@@ -72,7 +72,7 @@
 - **清理收口**：禁留散落探针脚本、临时调试截图（如 `tests/e2e/shots/`）、`Rplots.pdf`、`t06-ui-*` 与过期一次性计划（归档至 `docs/archive/`）；交付前跑 `rwiki clean --apply`。
 - **结构体检 vs 离线记忆巩固（Dreaming）**：
   - `rwiki lint` 只查结构与收据一致性；待办用 `pending --json`，确认前用 `check-entry <id>`。
-  - `rwiki dream [--since-days 30] [--project-root <课题>]` 为**只读离线巩固提案**（绝不自动改正式 Wiki）：回读近期日志、课题走线卡排坑、本地 `_project/lessons`、验证陈旧度与历史配方覆盖，产出优先提案交作者拍板回流。
+  - `rwiki dream [--since-days 30] [--project-root <课题>]` 为**只读离线巩固提案**（绝不自动改正式 Wiki）：回读近期日志、课题走线卡排坑、本地 `01_analysis/lessons.jsonl`（兼容 `_project/project.json`）、验证陈旧度与历史配方覆盖，产出优先提案交作者拍板回流。
   - `rwiki log-rotate [--apply]` 按月归档历史 `log.md` 至 `logs/YYYY-MM.md`，保持活跃日志精简。
 
 ## 细则路由（research-wiki 技能目录 `references/`）

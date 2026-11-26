@@ -1784,7 +1784,16 @@ def test_v58_hardening_redaction_markers_mcp_deep_json_and_log_safety(tmp_path):
         == "See https://example.invalid/a-/data/results.csv and <ABS_PATH> for details."
     )
 
-    # 2. Project tracker rejects raw author-block markers AND embedded newlines in single-line step fields
+    # 2. Project tracker rejects raw author-block markers AND embedded newlines in single-line step fields,
+    #    while strip_author_block_safe strips minor whitespace (`<!-- user: start -->`) without truncating trailing body!
+    from rwiki.project_tracker import strip_author_block_safe
+
+    stripped_body, soft_warn = strip_author_block_safe(
+        "# Demo\n\n### Step 1：前置步骤\n\n<!-- user: start -->\n私有笔记\n<!-- user: end -->\n\n### Step 2：后续公开步骤\n"
+    )
+    assert "私有笔记" not in stripped_body
+    assert "### Step 2：后续公开步骤" in stripped_body
+    assert soft_warn is not None
     with pytest.raises(WikiError, match="作者保护区标记"):
         add_project_step(cfg, "proj-marker", title="S1", observation="Use `<!-- user:start -->`", commit=False)
     with pytest.raises(WikiError, match="换行符"):

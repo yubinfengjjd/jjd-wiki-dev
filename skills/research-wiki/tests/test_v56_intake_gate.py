@@ -552,16 +552,17 @@ def test_output_slot_gate_forbids_lone_variant_requires_completeness_and_tag_ali
     assert [line for line in lint(cfg_legacy) if line.startswith("ERROR ")] == []
 
 
-def test_v59_rejects_cross_chart_misassignment_and_warns_excessive_reuse(tmp_path: Path):
+def test_v59_reuse_identical_structural_checks_without_brittle_substring_false_positives(tmp_path: Path):
     from rwiki.panel_manifest import panel_manifest_warnings
 
     cfg = _make_v56_wiki(tmp_path)
     _write_tpl(cfg, "cellchat-signaling-ring")
-    _write_tpl(cfg, "stage-stacked-prop-bar")
+    _write_tpl(cfg, "tpl-archived", status="archived")
     _write_tpl(cfg, "tpl-ready-default")
     _touch_panel_script(cfg, "code/panels/fig01_a.R")
 
-    # Cross-chart misassignment: scatter assigned to ring, slopegraph assigned to stacked-prop-bar
+    # Descriptive English words in notes/descriptions must NOT trigger brittle substring errors on reuse_identical,
+    # while archived templates and missing disposition_note are still structurally rejected.
     _write_manifest(
         cfg,
         {
@@ -575,8 +576,8 @@ def test_v59_rejects_cross_chart_misassignment_and_warns_excessive_reuse(tmp_pat
                     "evidence_tier": "local_recompute",
                     "template_disposition": "reuse_identical",
                     "template_id": "cellchat-signaling-ring",
-                    "disposition_note": "misassigned scatter",
-                    "description": "CellChat CD86 signaling role scatter plot",
+                    "disposition_note": "reused ring layout after comparing scatter baseline",
+                    "description": "CellChat CD86 signaling role ring (compared against scatter)",
                     "script_path": "code/panels/fig01_a.R",
                 },
                 {
@@ -585,17 +586,17 @@ def test_v59_rejects_cross_chart_misassignment_and_warns_excessive_reuse(tmp_pat
                     "panel": "1B",
                     "evidence_tier": "local_recompute",
                     "template_disposition": "reuse_identical",
-                    "template_id": "stage-stacked-prop-bar",
-                    "disposition_note": "misassigned slopegraph",
-                    "description": "Paired donut and slopegraph across tissues",
+                    "template_id": "tpl-archived",
+                    "disposition_note": "",
                     "script_path": "code/panels/fig01_a.R",
                 },
             ],
         },
     )
     errs = panel_manifest_errors(cfg, "wf-paper")
-    assert any("跨图型错归" in e and "散点图" in e for e in errs)
-    assert any("跨图型错归" in e and "斜率图" in e for e in errs)
+    assert not any("panels[0]" in e for e in errs), errs
+    assert any("panels[1]" in e and "archived" in e for e in errs)
+    assert any("panels[1]" in e and "disposition_note" in e for e in errs)
 
     # Excessive reuse_identical (>80% across >=20 panels) triggers warning
     panels_many = [

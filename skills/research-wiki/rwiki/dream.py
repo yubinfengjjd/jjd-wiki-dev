@@ -145,6 +145,12 @@ def _safe_err_reason(exc: Exception) -> str:
     return type(exc).__name__
 
 
+def _normalize_applies_to(raw_applies: Any) -> str:
+    if isinstance(raw_applies, list):
+        return _sanitize_text(", ".join(str(x).strip() for x in raw_applies if str(x).strip()))
+    return _sanitize_text(str(raw_applies or ""))
+
+
 def _scan_local_project_lessons(project_roots: list[Path]) -> dict[str, Any]:
     accepted: list[dict[str, Any]] = []
     pending: list[dict[str, Any]] = []
@@ -163,45 +169,92 @@ def _scan_local_project_lessons(project_roots: list[Path]) -> dict[str, Any]:
         seen_roots.add(canon_key)
 
         label = proot.name or "project"
+        jsonl_file = proot / "01_analysis" / "lessons.jsonl"
         pfile = proot / "wiki-use" / "_project" / "project.json"
-        if not pfile.exists():
-            warnings.append(f"未找到课题状态文件: project.json ({label})")
+        has_jsonl = jsonl_file.exists()
+        has_pfile = pfile.exists()
+
+        if not has_jsonl and not has_pfile:
+            warnings.append(f"未找到课题经验或状态文件: 01_analysis/lessons.jsonl 或 project.json ({label})")
             continue
-        if not _is_within_root(pfile, proot) or not pfile.is_file():
-            warnings.append(f"课题状态文件越界或非法链接，已拒绝读取 ({label})")
-            continue
-        try:
-            state = json.loads(pfile.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
-            warnings.append(f"读取课题状态失败 ({label}): {_safe_err_reason(exc)}")
-            continue
-        if not isinstance(state, dict):
-            warnings.append(f"课题状态格式异常 ({label})")
-            continue
-        scanned += 1
-        proj_id = _sanitize_text(str(state.get("id") or label))
-        lessons = state.get("lessons") or {}
-        items = list(lessons.values()) if isinstance(lessons, dict) else (lessons if isinstance(lessons, list) else [])
-        for lesson in items:
-            if not isinstance(lesson, dict):
-                continue
-            lstate = str(lesson.get("state") or lesson.get("status") or "pending")
-            raw_ev = lesson.get("evidence")
+
+        root_scanned = False
+        seen_lesson_keys: set[tuple[str, str]] = set()
+        proj_id = _sanitize_text(label)
+
+        def _ingest_lesson_item(lesson: dict[str, Any], cur_proj_id: str) -> None:
+            raw_st = str(lesson.get("status") or lesson.get("state") or "pending").strip().lower()
+            raw_ev = lesson.get("evidence_paths") if isinstance(lesson.get("evidence_paths"), list) else lesson.get("evidence")
             ev_count = len(raw_ev) if isinstance(raw_ev, list) else 0
+            lid = _sanitize_text(str(lesson.get("id") or ""))
+            claim = _sanitize_text(str(lesson.get("claim") or ""))
+            dedup_key = (lid, claim)
+            if dedup_key in seen_lesson_keys:
+                return
+            seen_lesson_keys.add(dedup_key)
+            norm_state = "accepted" if raw_st in ("accepted", "active", "verified") else ("pending" if raw_st in ("pending", "draft", "") else raw_st)
             record = {
-                "project": proj_id,
-                "id": _sanitize_text(str(lesson.get("id") or "")),
-                "claim": _sanitize_text(str(lesson.get("claim") or "")),
-                "applies_to": _sanitize_text(str(lesson.get("applies_to") or "")),
+                "project": cur_proj_id,
+                "id": lid,
+                "claim": claim,
+                "applies_to": _normalize_applies_to(lesson.get("applies_to")),
                 "link": _sanitize_text(str(lesson.get("link") or "")),
                 "evidence_count": ev_count,
                 "decision": _sanitize_text(str(lesson.get("decision") or "")),
-                "state": lstate,
+                "state": norm_state,
             }
-            if lstate == "accepted":
+            if norm_state == "accepted":
                 accepted.append(record)
-            elif lstate == "pending":
+            elif norm_state == "pending":
                 pending.append(record)
+
+        if has_pfile:
+            if not _is_within_root(pfile, proot) or not pfile.is_file():
+                warnings.append(f"课题状态文件越界或非法链接，已拒绝读取 ({label})")
+            else:
+                try:
+                    state = json.loads(pfile.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+                    warnings.append(f"读取课题状态失败 ({label}): {_safe_err_reason(exc)}")
+                else:
+                    if not isinstance(state, dict):
+                        warnings.append(f"课题状态格式异常 ({label})")
+                    else:
+                        root_scanned = True
+                        proj_id = _sanitize_text(str(state.get("id") or label))
+                        lessons = state.get("lessons") or {}
+                        items = list(lessons.values()) if isinstance(lessons, dict) else (lessons if isinstance(lessons, list) else [])
+                        for lesson in items:
+                            if isinstance(lesson, dict):
+                                _ingest_lesson_item(lesson, proj_id)
+
+        if has_jsonl:
+            if not _is_within_root(jsonl_file, proot) or not jsonl_file.is_file():
+                warnings.append(f"lessons.jsonl 越界或非法链接，已拒绝读取 ({label})")
+            else:
+                try:
+                    lines = jsonl_file.read_text(encoding="utf-8").splitlines()
+                except (OSError, UnicodeDecodeError) as exc:
+                    warnings.append(f"读取 lessons.jsonl 失败 ({label}): {_safe_err_reason(exc)}")
+                else:
+                    root_scanned = True
+                    for line_no, raw_ln in enumerate(lines, 1):
+                        ln = raw_ln.strip()
+                        if not ln:
+                            continue
+                        try:
+                            obj = json.loads(ln)
+                        except (ValueError, RecursionError) as exc:
+                            warnings.append(f"lessons.jsonl:{line_no} 解析失败 ({label}): {_safe_err_reason(exc)}")
+                            continue
+                        if isinstance(obj, dict):
+                            _ingest_lesson_item(obj, proj_id)
+                        else:
+                            warnings.append(f"lessons.jsonl:{line_no} 不是 JSON 对象 ({label})")
+
+        if root_scanned:
+            scanned += 1
+
     return {
         "scanned_roots": scanned,
         "accepted_candidates": accepted,

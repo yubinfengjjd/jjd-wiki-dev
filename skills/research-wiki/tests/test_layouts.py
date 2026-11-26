@@ -7,12 +7,12 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from conftest import ENTRY_ID, SKILL_ROOT, commit_count, run_cli, update_gallery
+from conftest import ENTRY_ID, SKILL_ROOT, commit_count, plot_python, run_cli, update_gallery
 from rwiki.errors import WikiError
 from rwiki.ingest import ingest_figure
 from rwiki.pages import read_page, write_page
 
-DRAW_PYTHON = Path.home() / ".codex/venvs/sci-figure-replica/Scripts/python.exe"
+DRAW_PYTHON = plot_python()
 
 
 @pytest.mark.parametrize("field,value,message", [

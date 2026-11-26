@@ -409,6 +409,10 @@ def test_mcp_server_jsonrpc_and_stdio(studio_env):
         "rwiki_render_code",
         "rwiki_dispatch",
         "rwiki_add_project_step",
+        "rwiki_dream",
+        "rwiki_pack",
+        "rwiki_paper_next",
+        "rwiki_flow",
     }
 
     next_resp = mcp_server.dispatch_mcp_request(cfg, {
@@ -439,7 +443,7 @@ def test_mcp_server_jsonrpc_and_stdio(studio_env):
         capture_output=True, text=True, encoding="utf-8", check=True,
     )
     out_line = json.loads(proc.stdout.strip().splitlines()[0])
-    assert out_line["id"] == 9 and len(out_line["result"]["tools"]) == 6
+    assert out_line["id"] == 9 and len(out_line["result"]["tools"]) == 10
 
 
 def test_studio_upload_and_load_example_api(studio_env):

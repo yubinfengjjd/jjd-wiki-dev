@@ -29,17 +29,17 @@ def _validate_id(project_id: str) -> str:
 USER_START_MARKER = "<!-- user:start -->"
 USER_END_MARKER = "<!-- user:end -->"
 _PLAUSIBLE_USER_MARKER_RE = re.compile(r"<!--\s*user\s*:\s*(?:start|end)\b(?:[^>]*-->)?", re.I)
+_FLEX_USER_START_RE = re.compile(r"<!--\s*user\s*:\s*start\s*-->", re.I)
+_FLEX_USER_END_RE = re.compile(r"<!--\s*user\s*:\s*end\s*-->", re.I)
 
 
 def strip_author_block_safe(body: str) -> tuple[str, str | None]:
-    """Fail-closed removal of `<!-- user:start --> ... <!-- user:end -->` author-only content (M7, M8, R9-M2).
+    """Strip `<!-- user:start --> ... <!-- user:end -->` author-only content.
 
-    On canonical unique markers, removes the complete canonical delimiter pair and its inner
-    content while preserving public content on both sides. On malformed, non-canonical
-    (e.g. extra whitespace or case drift), unclosed, or duplicated user markers, truncates
-    strictly before the earliest plausible marker and returns a diagnostic warning so
-    author-only notes can NEVER leak into structured extraction. Genuinely markerless
-    legacy cards are preserved untouched.
+    Canonical markers strip silently. Minor whitespace or case variations (e.g.
+    `<!-- user: start --> ... <!-- user: end -->`) strip the matched pair and return a
+    soft warning WITHOUT truncating subsequent Markdown content. Genuinely unclosed or
+    duplicated markers fail closed before the earliest marker so private notes never leak.
     """
     plausible = list(_PLAUSIBLE_USER_MARKER_RE.finditer(body))
     err = block_error(body, "user")
@@ -47,7 +47,6 @@ def strip_author_block_safe(body: str) -> tuple[str, str | None]:
         start, end = block_bounds(body, "user")
         outer_start = start - len(USER_START_MARKER)
         outer_end = end + len(USER_END_MARKER)
-        # R9-M2: Exclude the two exact canonical delimiter spans; flag any extra plausible marker outside them!
         outside_plausible = [
             m for m in plausible
             if not (m.start() == outer_start and m.end() == start)
@@ -60,6 +59,14 @@ def strip_author_block_safe(body: str) -> tuple[str, str | None]:
         return body[:cut_at], "作者保护区存在额外非标准 user 标记，已按保守策略截断最早标记之后内容以防私有笔记外泄"
     if not plausible:
         return body, None
+    starts = list(_FLEX_USER_START_RE.finditer(body))
+    ends = list(_FLEX_USER_END_RE.finditer(body))
+    if len(starts) == 1 and len(ends) == 1 and starts[0].end() <= ends[0].start() and len(plausible) == 2:
+        s_m, e_m = starts[0], ends[0]
+        return (
+            body[: s_m.start()] + body[e_m.end() :],
+            "作者保护区 user 标记含轻微空白或大小写差异，已剥离该配对区块并保留后续公开正文",
+        )
     cut_at = plausible[0].start()
     return body[:cut_at], f"作者保护区 user 标记异常（{err}），已截断最早疑似标记之后内容以防私有笔记外泄"
 

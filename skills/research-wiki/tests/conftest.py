@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import json
 import os
@@ -10,7 +11,10 @@ from pathlib import Path
 import pytest
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
-DEV_ROOT = SKILL_ROOT.parents[2]
+DEV_ROOT = next(
+    (p for p in SKILL_ROOT.parents if (p / "ci/ci_scope.py").is_file()),
+    next((p for p in SKILL_ROOT.parents if (p / ".git").exists()), SKILL_ROOT.parents[1]),
+)
 TAXONOMY_SOURCE = next((path for path in (DEV_ROOT / 'docs/scenario_taxonomy.yaml',
                                        DEV_ROOT / 'spec/scenario_taxonomy.yaml',
                                        SKILL_ROOT / 'assets/scenario_taxonomy.json') if path.is_file()),
@@ -29,6 +33,7 @@ def is_vault_root(root: Path) -> bool:
     return any((root / marker).is_file() for marker in VAULT_MARKERS)
 
 
+@functools.lru_cache(maxsize=1)
 def vault_config_candidates() -> list[Path]:
     """本检出的 config.json，再加主检出的（worktree 中 config.json 被忽略而不存在）。"""
     candidates = [SKILL_ROOT / "config.json"]
@@ -93,9 +98,14 @@ def git_init(path, branch="main"):
         # git < 2.28 lacks `init -b`: init with default branch, then rename it.
         git_run(path, "init", "-q")
         git_run(path, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
-    for key, value in (("user.name", "tester"), ("user.email", "tester@localhost"),
-                       ("core.autocrlf", "true")):
-        git_run(path, "config", key, value)
+    cfg_file = Path(path) / ".git" / "config"
+    if cfg_file.is_file():
+        with cfg_file.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write("[user]\n\tname = tester\n\temail = tester@localhost\n[core]\n\tautocrlf = true\n")
+    else:
+        for key, value in (("user.name", "tester"), ("user.email", "tester@localhost"),
+                           ("core.autocrlf", "true")):
+            git_run(path, "config", key, value)
     return path
 
 
@@ -175,6 +185,33 @@ def git_pair(tmp_path):
     commit_file(work, "README.md", "# 测试仓库\n", "init")
     git_run(work, "push", "-q", "-u", "origin", "main")
     return GitPair(work, remote)
+
+
+PLOT_PYTHON_CANDIDATES = (
+    Path(r"C:\Users\86186\.codex\venvs\sci-figure-replica\Scripts\python.exe"),
+    Path(r"E:\research-wiki-env\bio-python\Scripts\python.exe"),
+)
+
+
+def _has_plot_libs(exe: Path) -> bool:
+    """该解释器能实际 import matplotlib+pandas（venv 损坏或缺包则跳过）。"""
+    try:
+        return subprocess.run(
+            [str(exe), "-c", "import matplotlib, pandas"],
+            capture_output=True, timeout=30,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def plot_python() -> Path:
+    """绘图解释器（matplotlib/pandas）：RWIKI_PLOT_PYTHON → 本机绘图 venv → bio-python → 当前解释器。"""
+    override = os.environ.get("RWIKI_PLOT_PYTHON")
+    candidates = [Path(override)] if override else [*PLOT_PYTHON_CANDIDATES, Path(sys.executable)]
+    for candidate in candidates:
+        if candidate.is_file() and _has_plot_libs(candidate):
+            return candidate
+    return Path(sys.executable)
 
 
 def write_config(path, wiki_root, **extra):
@@ -373,14 +410,13 @@ def write_interface(root, slug, columns, title="数值接口"):
         "<!-- user:start -->\n<!-- user:end -->\n")
 
 
-@pytest.fixture
-def workspace(tmp_path):
+@pytest.fixture(scope="session")
+def _workspace_seed(tmp_path_factory):
     from rwiki.config import load_config
     from rwiki.store import init
 
-    gallery = tmp_path / "gallery"
-    # Every test copies the gallery; skip the article page, comparison sheet and vector exports
-    # (~17 MB of the 20 MB) that no test reads.
+    seed_dir = tmp_path_factory.mktemp("ws_seed")
+    gallery = seed_dir / "gallery"
     fixture_root = DEV_ROOT / "test-gallery"
     if fixture_root.is_dir():
         shutil.copytree(fixture_root, gallery, ignore=shutil.ignore_patterns(
@@ -389,36 +425,43 @@ def workspace(tmp_path):
         entry = gallery / "2026-08-17-shap-feature-mechanism/figures/fig01-shap-a-f"
         entry.mkdir(parents=True)
         (entry / "output").mkdir()
+        (entry / "data").mkdir()
+        (entry / "source").mkdir()
         tiny_png = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
                     b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00"
                     b"\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82")
         (entry / "thumb.png").write_bytes(tiny_png)
-        (entry / "source.png").write_bytes(tiny_png)
+        (entry / "output/replica.png").write_bytes(tiny_png)
+        (entry / "source/fig01.png").write_bytes(tiny_png)
         (entry / "meta.json").write_text(json.dumps({
             "id": ENTRY_ID,
             "status": "pending",
             "version": 1,
+            "updated_at": "2026-08-17T00:00:00Z",
             "language": "python",
             "figure": {"label": "SHAP feature mechanism", "panel_map": {
                 "A": "bar", "B": "beeswarm", "C": "radial_bar",
                 "D": "bar", "E": "beeswarm", "F": "radial_bar",
             }},
-            "files": {"source_image": "source.png"},
-            "post": {"title": "Fixture", "account": "fixture", "publish_date": "2026-08-17", "url": "https://example.invalid"},
-            "data_provenance": "isolated fixture",
-            "code_provenance": "isolated fixture",
-            "scenarios": {"primary": [], "secondary": [], "free": []},
+            "files": {"source_image": "source/fig01.png"},
+            "post": {"title": "Fixture", "account": "Python机器学习AI", "publish_date": "2026-08-17",
+                     "url": "https://mp.weixin.qq.com/s/Shi2jsgSzbf4nYQEHhjhog"},
+            "data_provenance": "mixed",
+            "code_provenance": "reconstructed",
+            "scenarios": {"primary": ["model-explanation-shap", "chem-informatics-qsar"],
+                          "secondary": [],
+                          "free": ["SHAP", "LightGBM", "CatBoost", "pLC50", "AR-DBP"]},
         }, ensure_ascii=False), encoding="utf-8", newline="\n")
     path = gallery / "2026-08-17-shap-feature-mechanism/figures/fig01-shap-a-f/meta.json"
     meta = json.loads(path.read_text(encoding="utf-8"))
     meta["figure"]["panel_map"] = {"A": "bar", "B": "beeswarm", "C": "radial_bar",
                                    "D": "bar", "E": "beeswarm", "F": "radial_bar"}
     path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8", newline="\n")
-    taxonomy = tmp_path / "taxonomy.yaml"
+    taxonomy = seed_dir / "taxonomy.yaml"
     shutil.copyfile(TAXONOMY_SOURCE, taxonomy)
-    config_path = tmp_path / "config.json"
+    config_path = seed_dir / "config.json"
     config_path.write_text(json.dumps({
-        "wiki_root": str(tmp_path / "wiki"),
+        "wiki_root": str(seed_dir / "wiki"),
         "gallery_root": str(gallery),
         "taxonomy": str(taxonomy),
         "python_exe": sys.executable,
@@ -427,6 +470,29 @@ def workspace(tmp_path):
     }), encoding="utf-8", newline="\n")
     config = load_config(config_path)
     init(config)
+    return seed_dir
+
+
+@pytest.fixture
+def workspace(tmp_path, _workspace_seed):
+    from rwiki.config import load_config
+
+    gallery = tmp_path / "gallery"
+    wiki = tmp_path / "wiki"
+    taxonomy = tmp_path / "taxonomy.yaml"
+    shutil.copytree(_workspace_seed / "gallery", gallery)
+    shutil.copytree(_workspace_seed / "wiki", wiki)
+    shutil.copyfile(_workspace_seed / "taxonomy.yaml", taxonomy)
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({
+        "wiki_root": str(wiki),
+        "gallery_root": str(gallery),
+        "taxonomy": str(taxonomy),
+        "python_exe": sys.executable,
+        "rscript_exe": "D:/R-4.5.0/bin/Rscript.exe",
+        "port": 8765,
+    }), encoding="utf-8", newline="\n")
+    config = load_config(config_path)
     return config, config_path
 
 

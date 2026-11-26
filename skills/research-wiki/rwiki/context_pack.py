@@ -98,19 +98,42 @@ def _safe_err_reason(exc: Exception) -> str:
 def _load_local_state(project_root: Path) -> dict[str, Any]:
     proot = Path(project_root)
     state_dir = proot / "wiki-use" / "_project"
+    analysis_dir = proot / "01_analysis"
     out: dict[str, Any] = {"summary": "", "accepted_lessons": [], "warnings": []}
+    seen_keys: set[tuple[str, str]] = set()
+
+    def _add_accepted(item: dict[str, Any]) -> None:
+        raw_st = str(item.get("status") or item.get("state") or "").strip().lower()
+        if raw_st not in ("accepted", "active", "verified"):
+            return
+        lid = _sanitize_text(str(item.get("id") or ""))
+        claim = _sanitize_text(str(item.get("claim") or ""))
+        if (lid, claim) in seen_keys:
+            return
+        seen_keys.add((lid, claim))
+        raw_app = item.get("applies_to")
+        app_str = ", ".join(str(x).strip() for x in raw_app if str(x).strip()) if isinstance(raw_app, list) else str(raw_app or "")
+        out["accepted_lessons"].append({
+            "id": lid,
+            "claim": claim,
+            "applies_to": _sanitize_text(app_str),
+            "link": _sanitize_text(str(item.get("link") or "")),
+        })
 
     summary_path = state_dir / "summary.md"
-    if summary_path.exists():
-        if not _is_within_root(summary_path, proot) or not summary_path.is_file():
+    alt_summary = analysis_dir / "summary.md"
+    chosen_summary = summary_path if summary_path.exists() else (alt_summary if alt_summary.exists() else None)
+    if chosen_summary is not None:
+        if not _is_within_root(chosen_summary, proot) or not chosen_summary.is_file():
             out["warnings"].append("summary.md 指向课题目录外或非法链接，已跳过读取")
         else:
             try:
-                out["summary"] = _sanitize_text(summary_path.read_text(encoding="utf-8").strip())
+                out["summary"] = _sanitize_text(chosen_summary.read_text(encoding="utf-8").strip())
             except (OSError, UnicodeDecodeError) as exc:
                 out["warnings"].append(f"读取 summary.md 失败: {_safe_err_reason(exc)}")
 
     pjson = state_dir / "project.json"
+    jsonl_path = analysis_dir / "lessons.jsonl"
     if pjson.exists():
         if not _is_within_root(pjson, proot) or not pjson.is_file():
             out["warnings"].append("project.json 指向课题目录外或非法链接，已跳过读取")
@@ -123,17 +146,32 @@ def _load_local_state(project_root: Path) -> dict[str, Any]:
                     lessons = payload.get("lessons") or {}
                     items = list(lessons.values()) if isinstance(lessons, dict) else (lessons if isinstance(lessons, list) else [])
                     for item in items:
-                        if isinstance(item, dict) and str(item.get("state") or item.get("status") or "") == "accepted":
-                            out["accepted_lessons"].append({
-                                "id": _sanitize_text(str(item.get("id") or "")),
-                                "claim": _sanitize_text(str(item.get("claim") or "")),
-                                "applies_to": _sanitize_text(str(item.get("applies_to") or "")),
-                                "link": _sanitize_text(str(item.get("link") or "")),
-                            })
+                        if isinstance(item, dict):
+                            _add_accepted(item)
             except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
                 out["warnings"].append(f"读取 project.json 失败: {_safe_err_reason(exc)}")
-    elif not summary_path.exists():
-        out["warnings"].append("未找到 wiki-use/_project/ 状态目录")
+
+    if jsonl_path.exists():
+        if not _is_within_root(jsonl_path, proot) or not jsonl_path.is_file():
+            out["warnings"].append("lessons.jsonl 指向课题目录外或非法链接，已跳过读取")
+        else:
+            try:
+                for line_no, raw_ln in enumerate(jsonl_path.read_text(encoding="utf-8").splitlines(), 1):
+                    ln = raw_ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        obj = json.loads(ln)
+                    except (ValueError, RecursionError) as exc:
+                        out["warnings"].append(f"读取 lessons.jsonl:{line_no} 失败: {_safe_err_reason(exc)}")
+                        continue
+                    if isinstance(obj, dict):
+                        _add_accepted(obj)
+            except (OSError, UnicodeDecodeError) as exc:
+                out["warnings"].append(f"读取 lessons.jsonl 失败: {_safe_err_reason(exc)}")
+
+    if not pjson.exists() and not jsonl_path.exists() and chosen_summary is None:
+        out["warnings"].append("未找到 01_analysis/lessons.jsonl 或 wiki-use/_project/ 状态目录")
     return out
 
 

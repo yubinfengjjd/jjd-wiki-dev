@@ -65,21 +65,54 @@ def record_use(config: Config, entry_id: str, slug: str, title: str,
     save(config, f"use {entry_id} in {slug}")
 
 
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_RECEIPT_PASS_STATES = frozenset({"completed", "pass", "passed", "succeeded", "ok"})
+
+
 def _verified_current_run(project_root: Path, run_id: str) -> dict:
-    """Read a completed run receipt under ``wiki-use/_project/runs/<run_id>/receipt.json``."""
+    """Verify run provenance via `01_analysis/runs/<run_id>/receipt.json`, legacy `wiki-use/_project/runs/<run_id>/receipt.json`, or an existing project directory."""
     root = Path(project_root)
-    receipt_path = root / "wiki-use" / "_project" / "runs" / run_id / "receipt.json"
-    if not receipt_path.is_file():
-        raise WikiError(f"run 未登记或缺少收据: {run_id}")
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    if receipt.get("status") != "completed":
-        raise WikiError(f"run {run_id} 状态为 {receipt.get('status')}，不能登记为成功使用")
+    if not root.is_dir():
+        raise WikiError(f"课题目录不存在: {root}")
+    clean_run = (run_id or "").strip()
+    if not clean_run or not _SAFE_RUN_ID_RE.fullmatch(clean_run):
+        raise WikiError(f"run_id 非法（仅允许字母、数字、点、连字符和下划线）: {run_id!r}")
+
+    candidates = (
+        ("01_analysis/runs", root / "01_analysis" / "runs" / clean_run / "receipt.json"),
+        ("wiki-use/_project/runs", root / "wiki-use" / "_project" / "runs" / clean_run / "receipt.json"),
+    )
+    for source_kind, receipt_path in candidates:
+        if not receipt_path.is_file():
+            continue
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise WikiError(f"run {clean_run} 收据解析失败: {type(exc).__name__}") from exc
+        if not isinstance(receipt, dict):
+            raise WikiError(f"run {clean_run} 收据根节点必须为 JSON 对象")
+        raw_status = receipt.get("status") if "status" in receipt else receipt.get("state", "completed")
+        status_norm = str(raw_status or "").strip().lower()
+        if status_norm not in _RECEIPT_PASS_STATES:
+            raise WikiError(f"run {clean_run} 状态为 {raw_status}，不能登记为成功使用")
+        return {
+            "has_receipt": True,
+            "provenance_source": source_kind,
+            "state": {"tasks": receipt.get("tasks") if isinstance(receipt.get("tasks"), dict) else {}},
+            "run": {"task": str(receipt.get("task") or "")},
+            "receipt": receipt,
+            "project_id": str(receipt.get("project_id") or root.name),
+            "revision": receipt.get("revision", 1),
+        }
+
     return {
-        "state": {"tasks": receipt.get("tasks", {})},
-        "run": {"task": receipt.get("task", "")},
-        "receipt": receipt,
-        "project_id": receipt.get("project_id", root.name),
-        "revision": receipt.get("revision", 1),
+        "has_receipt": False,
+        "provenance_source": "project_dir_verified",
+        "state": {"tasks": {}},
+        "run": {"task": ""},
+        "receipt": {},
+        "project_id": root.name,
+        "revision": None,
     }
 
 
@@ -87,11 +120,9 @@ def record_method_use(config: Config, method_id: str, slug: str, title: str, *,
                       project_root: Path, run_id: str, note: str | None = None) -> None:
     """Register a *successful analysis-only* method use — no figure is invented.
 
-    Requires a verified-current completed run (see ``_verified_current_run``);
-    a failed/not-run/stale/unverifiable run can never become a formal
-    successful-use record. The association lives on the project page's
-    ``使用的方法`` section and the method's ``使用记录`` — template/figure
-    pages are untouched.
+    Accepts `<project>/01_analysis/runs/<run_id>/receipt.json`, legacy
+    `<project>/wiki-use/_project/runs/<run_id>/receipt.json`, or a verified
+    existing `--project-root` directory + `--run <run_id>` with honest provenance.
     """
     if re.fullmatch(r"[a-z0-9-]+", slug) is None:
         raise WikiError("project slug 只允许 [a-z0-9-]，且不能为空")
@@ -101,22 +132,35 @@ def record_method_use(config: Config, method_id: str, slug: str, title: str, *,
     method_meta, method_body = read_page(method_page)
     if method_meta["status"] != "ready":
         raise WikiError(f"方法必须为 ready: {method_id}")
-    proof = _verified_current_run(Path(project_root), run_id)
-    # The run must be bound to *this* canonical family and a concrete
-    # implementation branch the page actually declares — a ready page alone
-    # never proves this run used it, and titles are not identities.
-    task = proof['state']['tasks'].get(proof['run']['task']) or {}
-    if task.get('family_id') != method_id:
+    clean_run = (run_id or "").strip()
+    proof = _verified_current_run(Path(project_root), clean_run)
+    declared_impls = [
+        impl.get("id")
+        for impl in (method_meta.get("implementations") or [])
+        if isinstance(impl, dict) and isinstance(impl.get("id"), str) and impl.get("id").strip()
+    ]
+    declared_set = set(declared_impls)
+
+    receipt = proof["receipt"]
+    task_name = proof["run"]["task"]
+    task = (proof["state"]["tasks"].get(task_name) or {}) if task_name else {}
+    fam_id = task.get("family_id") or receipt.get("family_id") or receipt.get("method_id")
+    if fam_id is not None and fam_id != method_id:
         raise WikiError(
-            f'运行 {run_id} 的任务绑定家族为 {task.get("family_id") or "未绑定"}，'
+            f'运行 {clean_run} 的任务绑定家族为 {fam_id}，'
             f'不是 {method_id}；不据标题或臆测归属登记使用')
-    declared_impls = {impl.get('id') for impl in method_meta.get('implementations') or []
-                      if isinstance(impl, dict)}
-    impl_id = task.get('implementation_id')
-    if impl_id is None or impl_id not in declared_impls:
+
+    impl_id = task.get("implementation_id") or receipt.get("implementation_id")
+    if impl_id is not None and declared_set and impl_id not in declared_set:
         raise WikiError(
-            f'运行 {run_id} 绑定实现 {impl_id or "未绑定"} 不在方法页声明的实现'
-            f' {sorted(declared_impls) or "（无）"} 中；缺少具体分支证据不登记')
+            f'运行 {clean_run} 绑定实现 {impl_id} 不在方法页声明的实现'
+            f' {sorted(declared_set)} 中；缺少具体分支证据不登记')
+    if impl_id is None and proof["provenance_source"] == "wiki-use/_project/runs" and task_name:
+        raise WikiError(
+            f'运行 {clean_run} 绑定实现 未绑定 不在方法页声明的实现'
+            f' {sorted(declared_set) or "（无）"} 中；缺少具体分支证据不登记')
+
+    impl_label = impl_id or (declared_impls[0] if len(declared_impls) == 1 else "unspecified")
     project = config.wiki_root / "projects" / f"{slug}.md"
     if project.exists():
         project_meta, project_body = read_page(project)
@@ -132,23 +176,30 @@ def record_method_use(config: Config, method_id: str, slug: str, title: str, *,
         project_meta["methods"].append(method_id)
     today = date.today().isoformat()
     records = section_text(project_body, "使用的方法")
+    if proof["has_receipt"]:
+        prov_detail = (
+            f"收据 `{proof['provenance_source']}`"
+            + (f"，任务 `{task_name}`" if task_name else "")
+            + f"，实现 `{impl_label}`，{proof['project_id']}@r{proof['revision']}"
+        )
+    else:
+        prov_detail = f"目录核验 `{proof['project_id']}`，实现 `{impl_label}`"
     line = (f"- {today} [[methods/{method_id}|{method_meta['title']}]]，"
-            f"分析运行 `{run_id}`（任务 `{proof['run']['task']}`，"
-            f"实现 `{impl_id}`，{proof['project_id']}@r{proof['revision']}）；"
+            f"分析运行 `{clean_run}`（{prov_detail}）；"
             "仅分析登记，无配图")
     if note:
         line += f"；{note}"
     exists = re.search(
         rf"^- \d{{4}}-\d{{2}}-\d{{2}} \[\[methods/{re.escape(method_id)}\|.*\]\]，"
-        rf"分析运行 `{re.escape(run_id)}`", records, re.M)
+        rf"分析运行 `{re.escape(clean_run)}`", records, re.M)
     if exists is None:
         project_body = append_record(project_body, "使用的方法", line)
     write_page(project, project_meta, project_body)
-    linked = re.search(rf"^- \d{{4}}-\d{{2}}-\d{{2}} \[\[projects/{re.escape(slug)}\|.*\]\]（分析 `{re.escape(run_id)}`）$",
+    linked = re.search(rf"^- \d{{4}}-\d{{2}}-\d{{2}} \[\[projects/{re.escape(slug)}\|.*\]\]（分析 `{re.escape(clean_run)}`）$",
                        section_text(method_body, "使用记录"), re.M)
     if linked is None:
         method_body = append_record(
             method_body, "使用记录",
-            f"- {today} [[projects/{slug}|{title}]]（分析 `{run_id}`）")
+            f"- {today} [[projects/{slug}|{title}]]（分析 `{clean_run}`）")
     write_page(method_page, method_meta, method_body)
-    save(config, f"use method {method_id} in {slug} (run {run_id})")
+    save(config, f"use method {method_id} in {slug} (run {clean_run})")

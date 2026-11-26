@@ -90,7 +90,7 @@ def confirm_method(config: Config, id: str) -> None:
     errors = entry_errors(config, page)
     if meta.get("method_kind") == "workflow":
         from .paper_workflow import workflow_pre_ready_errors
-        pre = workflow_pre_ready_errors(config, page.stem, include_global_lint=True)
+        pre = workflow_pre_ready_errors(config, page.stem)
         errors.extend(pre["errors"])
     if errors:
         raise WikiError('入库验收未通过：' + '；'.join(errors))

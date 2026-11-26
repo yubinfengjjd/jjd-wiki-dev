@@ -2,9 +2,9 @@
 
 本流程由当前课题中的 agent（Claude Code、Codex、Kiro、opencode 等）执行。Wiki 提供知识与代码，不扫描课题磁盘、不判断科学适用性，也不在网页运行分析。
 
-## 课题本地状态（2026-10-24 新增）
+## 课题本地经验与步进记录
 
-课题证据、前提、主线、授权、任务与运行收据写在 `<课题>/wiki-use/_project/`（`wiki.py project …`），只写课题目录、不调用 Wiki `save`。登记原生对象（`add-object`，无需转 CSV/统一列；`--inspected --adapter` 标记实际解析过的对象，接受文件名不等于已解析语义）、观察与依据（`add-observation`，verified/author_stated/unknown 分开，verified 观察需可检查证据文件才算高层依据）、主线（`add-route`）、执行约定与预算（`add-authorization`）、候选任务（`add-task`）与实际运行（`record-run`，completed 须有实际命令+存在的输出+检查项；输入缺省沿用任务声明依赖）。`check` 做结构/路径/指纹核查并把 stale/unknown 沿依赖传到下游任务，`impact` 按已登记依赖与 file/object/artifact 路径别名分析变更影响，`evaluate` 按声明式领域配置评估前提（同层冲突报 conflicted，材料过期不满足，`--subject` 限定一致上下文，未知保持 unknown）。复制/移动的课题先 `project relocate`。完整命令与写语义见 [课题状态与证据层](project-state.md)。
+课题运行产物、中间表、适配脚本与经验草稿保留在课题本地目录（如 `<课题>/01_analysis/lessons.jsonl`、`<课题>/01_analysis/runs/<run_id>/receipt.json` 及 `<课题>/wiki-use/`），不复制原始数据进 Wiki。正式课题走线实录通过 `rwiki project {list,show,add-step}` 维护在 `wiki/projects/<slug>.md`；只读记忆回流与聚焦简报通过 `rwiki dream --project-root <课题>` 与 `rwiki pack --project-root <课题>` 生成。完整说明见 [课题状态、步进卡与本地经验回流](project-state.md)。
 
 发现候选分析时分两类：`suggest-methods` 仍只返回当前可执行（ready_for_use）的家族；`discover-methods` 是只读机会清单，额外列出规范 analysis 笔记的未验证分支与缺口，`executable` 仅当页面 ready_for_use 才为真——机会不是推荐，workflow/technical 资料和归档页永不升为候选，库外缺口只留课题候选。执行前仍逐项核查前提、分支收据与课题环境。
 
@@ -69,10 +69,10 @@ wiki.py suggest-pipeline --q "分析目的"
 - `mapping.json` 和必要的适配脚本：源/目标路径及哈希、列映射/表形状、保留键、检查结果、使用的代码版本与调用环境。
 - 运行和使用记录：实际命令、结果路径及检查——检查项与检查者如实记录；无图像读取能力时目视检查标待办并写明由谁核查，不在收据记未做过的目视确认。
 - 任务登记家族/实现按实际执行的操作、输入输出、单位与算法绑定：消费既有标签/预测/结果文件不等于执行产生它们的算法（评估既有预测≠训练、绘制构象≠对接、汇总既有标签≠聚类）；无匹配规范家族时用未绑定的课题内任务加显式来源，库内缺口如实保留，不为通过核查新建正式家族。
-- 正式回写（仅当任务授权明确包含正式 Wiki 写入时）：出图后 `record-use` 引用课题产物。
-- 只复用了方法、未出图（同样在正式写入授权内）：`record-method-use --method <方法 id> --project <课题 slug> --title "<课题名>" --project-root <课题> --run <run_id>`——把一个 `completed` 且收据结构完整、产物指纹现行、输入指纹未变的课题运行登记到项目页"使用的方法"与方法页"使用记录"。失败/未完成/产物 stale 或指纹不符的运行一律拒登；不产生图、不写图页，区别于 `record-use`。
-- `record-use`/`record-method-use` 是正式 Wiki 写并可能提交 Git，与只写课题目录的 `project record-run` 完全不同：授权只含隔离实验或明确禁止正式写时不要调用，证据留在课题状态层与 lesson 草稿；图完成或运行登记本身不构成回写授权，明确任务边界优先于通用步骤。
+- 正式回写（仅当任务授权明确包含正式 Wiki 写入时）：出图后 `rwiki record-use` 引用课题产物。
+- 只复用了方法、未出图（同样在正式写入授权内）：`rwiki record-method-use --method <方法 id> --project <课题 slug> --title "<课题名>" --project-root <课题> --run <run_id>`——支持核验 `<课题>/01_analysis/runs/<run_id>/receipt.json`、历史 `<课题>/wiki-use/_project/runs/<run_id>/receipt.json`，或已核实存在的课题目录与 `run_id`，如实登记到项目页"使用的方法"与方法页"使用记录"（失败状态收据一律拒登；不虚构配图）。
+- `record-use` / `record-method-use` 是正式 Wiki 写并提交 Git：若任务授权仅限课题本地实验或明确禁止正式写，不要调用，证据留在课题本地 `01_analysis/lessons.jsonl` 与运行收据中。
 
 不复制课题原始数据进 Wiki。本次映射先留项目；有通用价值时提出拟回存内容、适用条件、证据与拟改文件，作者再次确认后才回存。不能自动覆盖原生源码或把一次课题列名变为全库要求。
 
-课题中形成的选择规则、失败模式与适配教训，先登记为课题状态层的 lesson 草稿（`project add-lesson`，`--evidence` 证据引用与 `--applies-to` 适用范围均必填；同命题同范围同链接自动合并，无界命题不收）；经 `project lesson-review` 由署名评审处置（accepted 须附已登记的 `decision:` 作者决策）后，仍走正式 Wiki 评审回填到 `projects/<slug>.md` 或相关图型/接口页正文——accepted 草稿只是候选提案，不是已入库知识；deferred/rejected 永不进正式推荐。只回填判断，不复制数据与成图。不要只留在 `wiki-use/` 或对话里。
+课题中形成的选择规则、失败模式与适配教训，先追加到 `<课题>/01_analysis/lessons.jsonl`（含 `id`、`claim`、`evidence_paths`、`applies_to`、`status`），收尾时运行 `rwiki dream --project-root <课题>` 汇总候选回流提案；经作者确认后通过 `rwiki project add-step` 或正式页面修订沉淀到 `projects/<slug>.md` 及相关方法/模板页正文。只回填判断，不复制数据与成图。

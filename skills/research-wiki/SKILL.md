@@ -22,7 +22,7 @@ description: Use when the author wants a template, figure or analysis method fro
 
 ## 日常：找到并调用（flow route → find → show → use）
 
-0. `rwiki flow route [--mode auto|analyze|plot|closeout] --intent "<需求>" [--data <csv/tsv>] [--project <slug>] [--project-root <dir>]`（及 MCP `rwiki_flow`）：只读防跳步路由与流式脱敏表头嗅探（零样本泄漏、兼容 `light` 检出、歧义时主动停机澄清）；`plot` 自动按槽位呈现 `default` + 多顶刊 `variant` 与精确同名 `bindings_draft`（未知留 `null`），`closeout` 复用 `dream` 输出授权回写清单。
+0. `rwiki flow route [--mode auto|analyze|plot|closeout] --intent "<需求>" [--data <csv/tsv>] [--has-header | --no-header] [--project <slug>] [--project-root <dir>]`（及 MCP `rwiki_flow`）：只读防跳步路由与 `<= 64 KB` 流式脱敏表头嗅探（默认自动识别非数值标识符表头并生成精确同名 `bindings_draft`，无表头矩阵支持 `--no-header`，零样本行泄漏、兼容挂载盘与 `light` 检出、歧义时主动停机澄清）；`closeout` 复用 `dream` 输出授权回写清单。
 1. `rwiki find <场景/图型/分析名…> [--kind method|template|recipe|scenario|interface|chart-type|project|layout|source|item] [--scope knowledge|source] [--runnable]`：默认对完整知识正文按章节做离线 BM25 检索，页面合并后显示命中章节、片段和匹配原因；相关性优先。`source` 只搜索本机已下载的代码和来源说明。
 2. `rwiki show <id>`：用途、适用/不适用、输入、许可、最近运行。读完再给作者 1–3 个候选与差异，等作者选；已有选择就复用。
 3. `rwiki use <id> --project <课题目录>`：代码复制到 `<课题>\wiki-use\<名>\`，不改 Wiki。L0 条目要求来源 trusted。
@@ -31,7 +31,7 @@ description: Use when the author wants a template, figure or analysis method fro
 6. 打开图看一眼；没有看图能力就把目视检查写成待办。数据、脚本、成图都留在课题目录。
 7. 任务授权包含正式 Wiki 写入时才回写：`rwiki record-use <模板 id> --project <slug> --title … --output <png>`；只做了分析用 `record-method-use`。只记路径与判断。
 
-medfig-render、medpaper-pipeline 出图前先 `rwiki find`：有可用绘图模板（或历史归档模板）就给作者候选（含同图型不同顶刊风格），没有就照常出图。按列名或研究问题初筛也可用 `suggest` / `suggest-methods` / `suggest-pipeline` / `discover-methods`；课题状态与证据用 `project …`（只写 `<课题>\wiki-use\_project\`）。见 references/project-reuse.md、references/project-state.md。
+medfig-render、medpaper-pipeline 出图前先 `rwiki find`：有可用绘图模板（或历史归档模板）就给作者候选（含同图型不同顶刊风格），没有就照常出图。按列名或研究问题初筛也可用 `suggest` / `suggest-methods` / `suggest-pipeline` / `discover-methods`；课题步进卡用 `rwiki project {list,show,add-step}`，课题本地经验写 `<课题>\01_analysis\lessons.jsonl`。见 references/project-reuse.md、references/project-state.md。
 
 ### 统一检索与轻量检出
 
@@ -63,12 +63,12 @@ medfig-render、medpaper-pipeline 出图前先 `rwiki find`：有可用绘图模
 
 - “处理待办”：`rwiki pending --json` 列出 agent 动作与待作者确认项；继续已有草稿，不重复新建。确认前 `rwiki check-entry <id>` 查缺项。
 - **离线记忆巩固（Dreaming）与聚焦记忆包**：
-  - `rwiki dream [--since-days 30] [--project-root <课题>] [--out <外部路径>]`：只读回放近期日志、课题走线卡排坑、本地 `_project/lessons`、验证陈旧度与历史配方覆盖，生成回流提案交作者拍板（严禁自动改正式 Wiki）。
+  - `rwiki dream [--since-days 30] [--project-root <课题>] [--out <外部路径>]`：只读回放近期日志、课题走线卡排坑、本地 `01_analysis/lessons.jsonl`（兼容 `_project/project.json`）、验证陈旧度与历史配方覆盖，生成回流提案交作者拍板（严禁自动改正式 Wiki）。
   - `rwiki pack --project/--scenario/--method [--stage <关键词>] [--project-root <课题>] [--max-chars 4000]`：按字符预算装配面向单阶段/子代理的只读聚焦简报（同时经 MCP `rwiki_pack` / `rwiki_dream` 暴露）。
   - `rwiki log-rotate [--keep-days 30 --keep-entries 100] [--apply]`：按月将历史 `log.md` 归档到 `logs/YYYY-MM.md`（默认 dry-run）；只读历史 `recipes/` 索引已拆离至 `index-archive.md`。
-- `rwiki lint` 只查结构；`rwiki clean`（默认预览，`--apply` 执行）清理过期临时目录、UI 冒烟目录与已退役探针残留，开发或文献复刻收口前须运行核对。写操作最后 `rwiki save "<说明>"`（多数命令自带）；本地 main 可直接 save。
-- GitHub Issue/PR/评审是可选流程，推送 GitHub 时用：`gh start-task --worktree`（从 `origin/main` 切）→ `gh finish-task`（PR 到 `main`）→ 非编码 agent `gh review` → `gh merge`；批次只是 Milestone。`gh tier --range origin/main...HEAD` 自查风险档：`risk:low` CI 即合，`risk:normal` 再要 pass 评审，`risk:high` 同 normal，`high_requires_owner` 为 true 时再要 `owner-approved`（只由作者在网页添加，agent 禁止添加）。全部子命令、门禁与 `--repo` 见 references/github-workflow.md。
-- `config.json` 的 `env` 段给出代理与 gh 路径（`vars`、`path_prepend`），`wiki.py` 启动时自动设置；`install-hook` 的 hook 调用已部署副本，guard 改动部署后才生效。
+- `rwiki lint` 只查结构（`rwiki lint --ci` 同步运行工程守卫检查）；`rwiki clean`（默认预览，`--apply` 执行）清理过期临时目录、UI 冒烟目录与已退役探针残留，开发或文献复刻收口前须运行核对。写操作最后 `rwiki save "<说明>"`（多数命令自带）；本地 main 可直接 save。
+- 推送 GitHub 前使用 `rwiki gh guard [--range origin/main..HEAD]` 扫描敏感信息与硬编码本机路径，并用 `rwiki gh protect-baseline --check` 核验作者保护区字节基准；隔离 Worktree 与 PR 流程见 references/github-workflow.md。
+- `config.json` 的 `env` 段给出代理与工具路径（`vars`、`path_prepend`），`wiki.py` 启动时自动设置。
 
 ## 常见错误
 

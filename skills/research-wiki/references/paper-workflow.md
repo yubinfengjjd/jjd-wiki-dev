@@ -15,12 +15,12 @@
 
 ### 1.2 无死锁 8 阶段与 4 道人工闸门
 
-| 闸门 | 命令与校验口径 | 防误伤失效规则（决策级字节哈希） |
+| 闸门 | 命令与校验口径 | 防死锁与失效规则 |
 |---|---|---|
-| **Gate 1：复刻计划审批** | `rwiki paper approve <id> --gate plan --by <署名> [--expect-revision N] [--expect-digest <sha>] [--note …] [--revoke]` | 绑定完整上游链路（`intake_digest` + `parse_digest` + `plan.md` 1–4 节决策正文 + `steps`/`figures`/`scale_down_strategy`/`exclusions`）；**仅勾选第 5 节复选框不会触发失效**，替换 PDF/附件、删除解析文件、重跑 `parse` 或改写 1–4 节决策正文立即失效。 |
-| **Gate 2：依赖检查与装包审批** | `rwiki paper deps-check <id> [--record] [--json]` → `rwiki paper approve <id> --gate deps --by <署名> --expect-digest <approval_digest>` | 依赖 SSOT 优先级：`src/runtime.json` 声明优先（严格校验语言键，`upstream_repo` 仅作提示）> `src/` 静态扫描（词法级剥离 R 注释与字符串）> 正文仅入 `mentions`（不触发门禁）。Python 用 `[config.python_exe, "-I", "-c", …]` 校验 `find_spec` + `packages_distributions()`；R 校验 `rscript_exe` 可用并静态验证 `Meta/package.rds` + `DESCRIPTION`（零 R 执行、路径脱敏 `<r_lib0>`）。存在缺包时 `--expect-digest` 强制必填以锁定精确批次。 |
-| **Gate 3：逐图六维视觉复审** | `rwiki paper review-figure <id> --fig <fig_id> --d1 pass\|fail … --d6 pass\|fail --side-by-side <rel> --outputs <rel…> (--scripts <rel…> \| --no-scripts-reason <说明>) [--round N] [--note …] [--batch <json>] [--skip-empty <reason>] --by <署名>` | 禁止 `--pass-all` 与 `approve --gate visual`；主图/附图稳定分号（`fig01` vs `sfig01`）；PIL 真实图像解码校验 + 强绑定成图与绘图脚本（`src/figures/` 存在未绑脚本即拦截）+ 整批原子校验与工作区跨进程锁；单图 `fail` 幂等按 `fig_id` 更新 `review/revision_rules_round<N>.md`，已 `PASS` 图锁定；`rubric_version` 升级失效；0 计算图须显式 `--skip-empty`。 |
-| **Gate 4：发布与作者确认** | `衍生 paper_variant 模板 verify-template 并 mark-ready` → `rwiki paper publish <id> --id <wf> --title … --check-only` → `rwiki paper publish …` → `rwiki paper status <id> --next`（执行 `pre-ready` 检查）→ 作者 `rwiki mark-ready <wf>` | `--check-only` 与正式发布共用严格检查（校验 Gates 1–3、衍生模板 `ready`、衍生分析分支 `verified`、`src/` 无散落探针/符号链接/盘根及绝对路径、查重）；`--force` 仅跳过查重，**永不跳过 Gates 1–3**；工作区锁 + 仓库锁内暂存并支持提交后元数据异常安全对账恢复；单条与批量 `mark-ready` 均强制执行 workflow `pre-ready`（v2 `panel-manifest.yaml` + `method-manifest.yaml` + 逐面板 `panel-receipts.json`）。 |
+| **Gate 1：复刻计划审批** | `rwiki paper approve <id> --gate plan --by <署名> [--expect-revision N] [--expect-digest <sha>] [--note …] [--revoke]` | 校验上游 `intake_digest` 与 `parse_digest` 未漂移，且磁盘 `plan.md` 非空、具备合法 Markdown 标题与章节结构；**人工精修 `plan.md` 第 1–4 节后无需重跑 `plan` 覆盖，直接执行 `approve --gate plan` 即计算并签认当前磁盘 `plan.md` 的 `plan_decision_block_sha256`**。`--expect-revision` 与 `--expect-digest` 在交互式 CLI 下可选（传入时严格执行并发/TOCTOU 精确匹配）；仅勾选第 5 节复选框不触发失效，替换 PDF/附件或重跑 `parse` 立即失效。 |
+| **Gate 2：依赖检查与装包审批** | `rwiki paper deps-check <id> [--record] [--json]` → `rwiki paper approve <id> --gate deps --by <署名> [--expect-revision N] [--expect-digest <approval_digest>]` | 依赖 SSOT 优先级：`src/runtime.json` 声明优先 > `src/` 静态扫描（剥离 R 注释与字符串）> 正文仅入 `mentions`。Python 校验 `find_spec` + `packages_distributions()`；R 静态校验 `Meta/package.rds` + `DESCRIPTION`。交互式审批时 `--expect-digest` 可选并自动绑定当前批次摘要，多代理委托传入时强制精确比对。 |
+| **Gate 3：逐图六维视觉复审** | `rwiki paper review-figure <id> --fig <fig_id> --d1 pass\|fail … --d6 pass\|fail --side-by-side <rel> --outputs <rel…> (--scripts <rel…> \| --no-scripts-reason <说明>) [--round N] [--note …] [--batch <json>] [--skip-empty <reason>] [--expect-revision N] --by <署名>` | 禁止 `--pass-all` 与 `approve --gate visual`；主图/附图稳定分号（`fig01` vs `sfig01`）；校验**每一张计划目标图**具备显式 D1–D6 `pass`、可解码 `side_by_side`、非空 `--outputs` 及声明 `--outputs`/`--scripts` 的字节 SHA-256 一致性。**不拦截上游质控脚本（如 `src/01_qc.R`）或共享主题辅助脚本（如 `src/figures/theme_nature.R`）**；已提供有效 PNG/JPEG 成图时自动跳过冗余 `pymupdf` 栅格化检查；0 计算图须显式 `--skip-empty`。 |
+| **Gate 4：发布与作者确认** | `rwiki paper publish <id> --id <wf> --title … [--check-only]` → `rwiki paper status <id> --next` → 作者 `rwiki mark-ready <wf>` | `--check-only` 与正式发布共用门禁（校验 Gates 1–3、衍生模板 `ready`、衍生分析分支 `verified`、`src/` 无散落探针或硬编码本机路径、查重）；`--force` 仅跳过查重，**永不跳过 Gates 1–3**；`workflow_pre_ready_errors` 默认 `include_global_lint=False`，**仅校验目标 workflow 及其自身关联的面板/方法清单、收据与衍生模板/方法**，避免历史旧页面无关告警阻塞新流程 `mark-ready`。 |
 
 ### 1.3 子代理窄任务卡（`rwiki pack --paper`）
 
@@ -33,15 +33,13 @@
 ### 2.1 三大剧本与防跳步边界
 
 - `rwiki flow route --list`：列出 `analyze`、`plot`、`closeout` 三剧本及核心原则。
-- `rwiki flow route --mode auto|analyze|plot|closeout --intent "<需求>" [--data <csv/tsv> [--has-header]] [--encoding utf-8-sig|utf-8|gb18030] [--project <slug>] [--project-root <dir>] [--method <id>] [--limit 3] [--since-days 30] [--json]`
-- **严格只读、零业务状态写入、兼容 `light` 检出**（`light` 下未下载资产标 `not_checked_in_light_checkout`）。
+- `rwiki flow route --mode auto|analyze|plot|closeout --intent "<需求>" [--data <csv/tsv>] [--has-header | --no-header] [--encoding utf-8-sig|utf-8|gb18030] [--project <slug>] [--project-root <dir>] [--method <id>] [--limit 3] [--since-days 30] [--json]`
+- **严格只读、零业务状态写入、兼容挂载数据盘（NTFS Junction / 符号链接挂载卷）与 `light` 检出**。
 - **歧义停机**：`mode=auto` 遇空意图或同时命中的多模态歧义意图时返回 `needs_clarification: true` 与 `actions: []`，绝不猜测剧本。
-- **仅输出真实存在的 CLI `argv`**：严禁输出不存在的 `rwiki project record-run` 等死命令。
-- **流式脱敏表头嗅探**：上限 500 行 / 2 MiB / 60 列（报告 `total_columns`、`columns_truncated`），默认严格 `utf-8-sig`（旧版中文表显式 `--encoding gb18030`，**严禁 `latin-1` 静默兜底**），**默认 `has_header=false` 合成 `col_1..col_N`（仅显式传 `--has-header` 才透出脱敏表头，绝不泄漏无表头首行隐私样本、零预览行、零本机绝对路径）**。
-- **`analyze`**：严格隔离 `verified_candidates` 与 `opportunity_candidates`（`not_run`）。
-- **`plot`**：按 `(primary_method, chart_types[0])` 槽位聚合 `default` + 可选 `variant` 画风，并仅对精确同名列生成 `bindings_draft`（未知列为 `null`，附量纲/单位核对提醒，绝不猜列）。
-- **`closeout`**：只读汇总本地 `_project`、Wiki 课题卡与 `rwiki dream` 提案，输出待作者授权回写清单。
+- **100% 真实 CLI `argv`**：输出的建议动作均对应 `rwiki.cli.build_parser()` 中真实存在的子命令，由 `engineering_guard` 自动核验。
+- **`<= 64 KB` 标准库 `csv.reader` 脱敏表头嗅探**：默认严格 `utf-8-sig`（旧版中文表显式 `--encoding gb18030`，禁用 `latin-1` 静默兜底）；**未显式传参时默认自动识别非数值标识符表头（如 `gene, log2FC, padj`），使 `rwiki flow route --mode plot --data deg.csv` 直接填充精确同名 `bindings_draft`**，同时支持 `--no-header` 处理无表头矩阵、全程**零原始样本行外泄、零本机绝对路径外泄**。
+- **`analyze` / `plot` / `closeout`**：`analyze` 隔离 `verified_candidates` 与 `opportunity_candidates`；`plot` 按 `(primary_method, chart_types[0])` 聚合 `default` + `variant` 画风；`closeout` 汇总本地 `01_analysis/lessons.jsonl`（兼容 `_project`）、课题卡与 `rwiki dream` 提案。
 
 ### 2.2 MCP 工具边界
 
-- 仅暴露只读工具：`rwiki_paper_next`、`rwiki_flow` 与扩展后的 `rwiki_pack`（支持 `paper_id`/`role`/`target`）。MCP 永不代签人工审批，也不写入正式 Wiki。
+- 暴露全部 10 个工具（`rwiki_next`、`rwiki_search`、`rwiki_show`、`rwiki_render_code`、`rwiki_dispatch`、`rwiki_add_project_step`、`rwiki_dream`、`rwiki_pack`、`rwiki_paper_next`、`rwiki_flow`）；文献状态机与课题路由经 MCP 保持只读，永不代签人工门禁。

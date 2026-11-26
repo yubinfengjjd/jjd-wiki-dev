@@ -79,8 +79,11 @@ def _without_usage_links(body: str) -> str:
     except WikiError:
         return body
     content = body[start:end]
-    content = re.sub(r'(?m)^- \d{4}-\d{2}-\d{2} \[\[projects/[^\]]+\]\][ \t]*\r?\n(?:[ \t]*\r?\n)?',
-                     '', content)
+    content = re.sub(
+        r'(?m)^- \d{4}-\d{2}-\d{2} \[\[projects/[^\]]+\]\](?:（分析 `[^`\r\n]+`）)?[ \t]*\r?\n(?:[ \t]*\r?\n)?',
+        '',
+        content,
+    )
     return body[:start] + content + body[end:]
 
 

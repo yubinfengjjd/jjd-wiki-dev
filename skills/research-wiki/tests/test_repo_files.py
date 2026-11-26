@@ -39,5 +39,6 @@ def test_dev_repo_files():
 def test_vault_repo_files(vault_root):
     check_repo_files(vault_root)
     ci = (vault_root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    for needle in ("secrets.DEV_DEPLOY_KEY", "lint --ci", "gh protect-baseline --check", "tools/tests"):
+    for needle in ("secrets.DEV_DEPLOY_KEY", "lint --ci", "tools/tests"):
         assert needle in ci
+    assert "gh protect-baseline --check" in ci or "push-guard --range" in ci

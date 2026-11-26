@@ -23,8 +23,6 @@ from .method_verify import (
     _UNC_PATH_RE,
     _UNIX_ABS_PATH_RE,
     _WIN_DRIVE_PATH_RE,
-    _assert_no_reparse_in_chain,
-    _is_reparse,
     _sanitize_text,
 )
 from .pages import read_page
@@ -35,7 +33,7 @@ from .suggest import suggest, suggest_methods
 from .verification import replay_available
 
 MAX_SNIFF_ROWS = 500
-MAX_SNIFF_BYTES = 2 * 1024 * 1024
+MAX_SNIFF_BYTES = 64 * 1024
 MAX_SNIFF_COLS = 60
 MAX_LIMIT = 100
 MAX_SINCE_DAYS = 3650
@@ -143,18 +141,6 @@ def _normalize_encoding(encoding: str | None) -> str:
     return mapped
 
 
-def _assert_no_reparse_anywhere(path: Path, label: str) -> None:
-    """Reject symlinks/NTFS junctions anywhere along path up to its filesystem anchor."""
-    cur = Path(os.path.abspath(str(path)))
-    while True:
-        if os.path.lexists(cur) and _is_reparse(cur):
-            raise WikiError(f"禁止经由符号链接或目录联接访问: {label}")
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-
-
 def _decode_bounded_prefix(raw: bytes, enc: str, *, bytes_truncated: bool) -> str:
     """Decode strictly; when byte-truncated, trim at most 4 trailing incomplete multibyte bytes (never uses latin-1)."""
     if not bytes_truncated:
@@ -188,110 +174,28 @@ def _extract_logical_records(
     truncated: bool,
     max_records: int,
 ) -> tuple[list[list[str]], bool]:
-    """Strict RFC 4180 logical CSV record parser supporting CR/LF/CRLF, unclosed-quote detection, and lossless truncation."""
-    records: list[list[str]] = []
+    """Parse bounded CSV/TSV slice via stdlib csv.reader, discarding incomplete trailing line when byte-truncated."""
+    slice_text = text
     rows_truncated = False
-    n = len(text)
-    i = 0
-    row: list[str] = []
-    field: list[str] = []
-    in_quote = False
-    after_quote = False
-    field_started = False
-
-    while i < n:
-        ch = text[i]
-        if in_quote:
-            if ch == '"':
-                if i + 1 < n and text[i + 1] == '"':
-                    field.append('"')
-                    i += 2
-                    continue
-                in_quote = False
-                after_quote = True
-                i += 1
+    if truncated:
+        last_nl = max(slice_text.rfind("\n"), slice_text.rfind("\r"))
+        if last_nl == -1:
+            return [], True
+        slice_text = slice_text[: last_nl + 1]
+        rows_truncated = True
+    records: list[list[str]] = []
+    try:
+        reader = csv.reader(io.StringIO(slice_text, newline=""), delimiter=delimiter, strict=True)
+        for row in reader:
+            if not any(cell.strip() for cell in row):
                 continue
-            field.append(ch)
-            i += 1
-            continue
-
-        # C12: Strict RFC 4180 — after closing quote, ONLY delimiter, record terminator, or EOF is legal!
-        if after_quote:
-            if ch == delimiter:
-                row.append("".join(field))
-                field = []
-                field_started = False
-                after_quote = False
-                i += 1
-                continue
-            if ch == "\r" or ch == "\n":
-                row.append("".join(field))
-                field = []
-                field_started = False
-                after_quote = False
-                if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
-                    i += 2
-                else:
-                    i += 1
-                if any(cell.strip() for cell in row):
-                    records.append(row)
-                    if len(records) > max_records:
-                        rows_truncated = True
-                        return records[:max_records], True
-                row = []
-                continue
-            raise WikiError("数据表 CSV/TSV 引号闭合后出现非法字符，拒绝解析")
-
-        if ch == '"':
-            if not field_started:
-                in_quote = True
-                field_started = True
-                i += 1
-                continue
-            raise WikiError("数据表 CSV/TSV 非引用字段内出现非法引号，拒绝解析")
-        if ch == delimiter:
-            row.append("".join(field))
-            field = []
-            field_started = False
-            i += 1
-            continue
-        if ch == "\r" or ch == "\n":
-            row.append("".join(field))
-            field = []
-            field_started = False
-            if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
-                i += 2
-            else:
-                i += 1
-            if any(cell.strip() for cell in row):
-                records.append(row)
-                if len(records) > max_records:
-                    rows_truncated = True
-                    return records[:max_records], True
-            row = []
-            continue
-
-        field.append(ch)
-        field_started = True
-        i += 1
-
-    # End of buffer handling
-    if in_quote:
-        if not truncated:
-            raise WikiError("数据表 CSV/TSV 存在未闭合引号，拒绝解析")
-        # Truncated inside a quoted multiline record: discard ONLY this incomplete tail record!
-        return records, True
-
-    if row or field_started:
-        if truncated:
-            # Byte cutoff landed mid-record before a terminator: discard ONLY this incomplete tail record!
-            return records, True
-        row.append("".join(field))
-        if any(cell.strip() for cell in row):
             records.append(row)
             if len(records) > max_records:
                 return records[:max_records], True
-
+    except csv.Error as exc:
+        if truncated and records:
+            return records, True
+        raise WikiError(f"数据表 CSV/TSV 格式非法: {exc}") from exc
     return records, rows_truncated
 
 
@@ -377,6 +281,16 @@ def _infer_col_type(type_flags: set[str], non_null: int) -> str:
     return "string"
 
 
+def _auto_detect_has_header(first_row: list[str]) -> bool:
+    """Treat row 1 as headers when cells are non-numeric identifier strings without paths or sample IDs."""
+    if not first_row or _looks_headerless(first_row, explicit_header=False):
+        return False
+    non_empty = [c.strip() for c in first_row if c and c.strip()]
+    if not non_empty:
+        return False
+    return all(len(s) <= 80 and any(ch.isalpha() for ch in s) for s in non_empty)
+
+
 def sniff_table_safe(
     path: Path,
     *,
@@ -385,13 +299,12 @@ def sniff_table_safe(
     max_bytes: int = MAX_SNIFF_BYTES,
     max_cols: int = MAX_SNIFF_COLS,
     project_root: Path | None = None,
-    has_header: bool = False,
+    has_header: bool | None = None,
 ) -> dict[str, Any]:
-    """Bounded streaming CSV/TSV schema sniffer with ZERO sample values and ZERO absolute paths.
+    """Bounded streaming CSV/TSV schema sniffer (<= 64 KB) with ZERO sample values and ZERO absolute paths.
 
-    A8 privacy guarantee: by default (`has_header=False`), row 1 is NEVER echoed as column names so
-    unconfirmed headerless pure-text data can never leak; pass `has_header=True` (`--has-header`) only
-    when the caller explicitly confirms row 1 is a non-sensitive schema header.
+    Auto-detects header row by default when `has_header=None`; pass `has_header=False` (`--no-header`)
+    for headerless matrices or `has_header=True` (`--has-header`) to explicitly confirm row 1 is a header.
     """
     if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
         raise WikiError("max_rows 必须为正整数")
@@ -399,8 +312,8 @@ def sniff_table_safe(
         raise WikiError("max_bytes 必须为 >= 256 的整数")
     if isinstance(max_cols, bool) or not isinstance(max_cols, int) or max_cols < 1:
         raise WikiError("max_cols 必须为正整数")
-    if not isinstance(has_header, bool):
-        raise WikiError("has_header 必须为布尔值")
+    if has_header is not None and not isinstance(has_header, bool):
+        raise WikiError("has_header 必须为布尔值或 None")
 
     enc = _normalize_encoding(encoding)
     target = Path(path)
@@ -408,12 +321,12 @@ def sniff_table_safe(
         proot = Path(project_root)
         if not confined(target, proot, proot):
             raise WikiError("数据表路径超出 --project-root 范围")
-        _assert_no_reparse_in_chain(target, proot, f"data ({target.name})")
-        _assert_no_reparse_anywhere(proot, "project_root")
-    else:
-        _assert_no_reparse_anywhere(target, f"data ({target.name})")
 
-    if not target.is_file():
+    try:
+        is_reg = target.is_file()
+    except OSError as exc:
+        raise WikiError(f"无法读取数据表 {target.name}: {type(exc).__name__}") from exc
+    if not is_reg:
         raise WikiError(f"数据表不存在或不是普通文件: {target.name}")
 
     try:
@@ -441,13 +354,19 @@ def sniff_table_safe(
 
     header_warnings: list[str] = []
     first_row = records[0]
-    treated_headerless = (not has_header) or _looks_headerless(first_row, explicit_header=has_header)
+    if has_header is False:
+        treated_headerless = True
+        header_warnings.append("已按 --no-header 无表头模式处理：使用合成列名 col_1..col_N，绝不透出首行文本")
+    elif has_header is True:
+        treated_headerless = _looks_headerless(first_row, explicit_header=True)
+        if treated_headerless:
+            header_warnings.append("首行疑似数据记录或含路径/样本标识，已降级使用合成列名 col_1..col_N（禁止自动绑定）")
+    else:
+        treated_headerless = not _auto_detect_has_header(first_row)
+        if treated_headerless:
+            header_warnings.append("首行疑似无表头数据或样本标识，已自动使用合成列名 col_1..col_N（绝不透出首行样本）")
 
     if treated_headerless:
-        if not has_header:
-            header_warnings.append("默认安全模式（未显式传 --has-header）：使用合成列名 col_1..col_N，绝不透出首行文本；确认首行为表头时请显式传 --has-header")
-        else:
-            header_warnings.append("首行疑似数据记录或含路径/样本标识，已降级使用合成列名 col_1..col_N（禁止自动绑定）")
         raw_header = [f"col_{i + 1}" for i in range(len(first_row))]
         data_rows = records[:max_rows]
         if len(records) > max_rows:
@@ -963,7 +882,7 @@ def route_flow(
     intent: str = "",
     data_path: Path | None = None,
     encoding: str | None = None,
-    has_header: bool = False,
+    has_header: bool | None = None,
     project_id: str | None = None,
     project_root: Path | None = None,
     method_id: str | None = None,

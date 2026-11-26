@@ -414,7 +414,7 @@ def _mark_ready_many(config: Config, entry_ids: list[str]) -> list[str]:
             errors = entry_errors(config, page)
             if page.parent.name == "methods" and meta.get("method_kind") == "workflow":
                 from .paper_workflow import workflow_pre_ready_errors
-                pre = workflow_pre_ready_errors(config, page.stem, include_global_lint=True)
+                pre = workflow_pre_ready_errors(config, page.stem)
                 errors.extend(pre["errors"])
             if errors:
                 problems.append(f"{entry_id}: {'；'.join(errors)}")
