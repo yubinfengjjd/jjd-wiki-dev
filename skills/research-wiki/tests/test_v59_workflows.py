@@ -1350,3 +1350,102 @@ def test_v59_paper_exclude_cli_and_gate_flow(tmp_path: Path, capsys, monkeypatch
     undo_out2 = json.loads(capsys.readouterr().out)
     assert undo_out2["changed"] is False
     assert undo_out2["revision"] == undo_out["revision"]
+
+
+def test_v59_review_figure_sfig_short_prefix_binding_and_guards(tmp_path: Path):
+    """Gate 3 accepts unambiguous short-prefix scripts (sfig01.R / sfig01_*.R) for source-qualified
+    supplementary fig_ids (e.g. sfig01-41698-2026-1774-moesm1-e) while rejecting cross-figure binding,
+    main/supp confusion, multi-source prefix ambiguity, and helper-only scripts."""
+    config, _, _ = _setup_v59_workspace(tmp_path)
+    trace_paper(config, paper_id="2026-sfig", query="Sfig Prefix Paper", offline=True)
+    src_pdf = _make_pdf(tmp_path / "main.pdf", with_figures=True)
+    fetch_paper(config, "2026-sfig", pdf_path=src_pdf, clone_repo=False)
+    parse_paper_pdf(config, "2026-sfig", render_pages=False)
+    build_plan(config, "2026-sfig", include_supp=True)
+
+    pdir, meta = _load_paper(config, "2026-sfig")
+    sfig1_id = "sfig01-41698-2026-1774-moesm1-e"
+    sfig2_id = "sfig02-41698-2026-1774-moesm1-e"
+    meta["figures"] = [
+        {"figure": "Figure 1", "kind": "main", "fig_id": "fig01", "source_file": "paper.pdf", "legend_excerpt": "Main 1"},
+        {"figure": "Supplementary Figure 1", "kind": "supplementary", "fig_id": sfig1_id, "source_file": "41698_2026_1774_MOESM1_ESM.pdf", "legend_excerpt": "Supp 1"},
+        {"figure": "Supplementary Figure 2", "kind": "supplementary", "fig_id": sfig2_id, "source_file": "41698_2026_1774_MOESM1_ESM.pdf", "legend_excerpt": "Supp 2"},
+    ]
+    _save_paper(pdir, meta, expected_revision=meta["revision"])
+    approve_gate(config, "2026-sfig", gate="plan", by="author")
+
+    fig_dir = pdir / "src" / "figures"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("fig01.R", "sfig01.R", "sfig01_panels.R", "sfig02.R", "theme_npj_po.R", "sfig01-moesm1.R", "sfig01-moesm2.R"):
+        (fig_dir / name).write_text(f"# {name}\n", encoding="utf-8")
+    (pdir / "review" / "sbs.png").write_bytes(PNG_REAL_A)
+    (pdir / "runs" / "out.png").write_bytes(PNG_REAL_A)
+    dims = {d: "pass" for d in pw.RUBRIC_DIMS}
+
+    # Positive: unambiguous short prefix sfig01.R (with shared theme) and sfig01_panels.R pass
+    review_figure(
+        config, "2026-sfig", fig_id=sfig1_id, dims=dims, by="Reviewer-QA",
+        side_by_side="review/sbs.png", outputs=["runs/out.png"],
+        scripts=["src/figures/sfig01.R", "src/figures/theme_npj_po.R"],
+    )
+    review_figure(
+        config, "2026-sfig", fig_id=sfig1_id, dims=dims, by="Reviewer-QA",
+        side_by_side="review/sbs.png", outputs=["runs/out.png"],
+        scripts=["src/figures/sfig01_panels.R"], round_num=2,
+    )
+
+    # Negative 1: cross-figure binding (sfig02.R -> sfig01-...) rejected
+    with pytest.raises(WikiError, match="其他目标图"):
+        review_figure(
+            config, "2026-sfig", fig_id=sfig1_id, dims=dims, by="Reviewer-QA",
+            side_by_side="review/sbs.png", outputs=["runs/out.png"],
+            scripts=["src/figures/sfig02.R"], round_num=3,
+        )
+
+    # Negative 2: main/supp confusion (fig01.R -> sfig01-..., and sfig01.R -> fig01) both rejected
+    with pytest.raises(WikiError, match="其他目标图"):
+        review_figure(
+            config, "2026-sfig", fig_id=sfig1_id, dims=dims, by="Reviewer-QA",
+            side_by_side="review/sbs.png", outputs=["runs/out.png"],
+            scripts=["src/figures/fig01.R"], round_num=3,
+        )
+    with pytest.raises(WikiError, match="其他目标图"):
+        review_figure(
+            config, "2026-sfig", fig_id="fig01", dims=dims, by="Reviewer-QA",
+            side_by_side="review/sbs.png", outputs=["runs/out.png"],
+            scripts=["src/figures/sfig01.R"],
+        )
+
+    # Negative 4: shared theme helper only rejected
+    with pytest.raises(WikiError, match="专属绘图脚本|共享主题"):
+        review_figure(
+            config, "2026-sfig", fig_id=sfig1_id, dims=dims, by="Reviewer-QA",
+            side_by_side="review/sbs.png", outputs=["runs/out.png"],
+            scripts=["src/figures/theme_npj_po.R"], round_num=3,
+        )
+
+    # Negative 3: two targets sharing sfig01 prefix (sfig01-moesm1 & sfig01-moesm2) -> generic sfig01.R rejected, disambiguated passes
+    pdir, meta = _load_paper(config, "2026-sfig")
+    meta["figures"] = [
+        {"figure": "Supplementary Figure 1", "kind": "supplementary", "fig_id": "sfig01-moesm1", "source_file": "moesm1.pdf", "legend_excerpt": "M1"},
+        {"figure": "Supplementary Figure 1", "kind": "supplementary", "fig_id": "sfig01-moesm2", "source_file": "moesm2.pdf", "legend_excerpt": "M2"},
+    ]
+    _save_paper(pdir, meta, expected_revision=meta["revision"])
+
+    with pytest.raises(WikiError, match="歧义"):
+        review_figure(
+            config, "2026-sfig", fig_id="sfig01-moesm1", dims=dims, by="Reviewer-QA",
+            side_by_side="review/sbs.png", outputs=["runs/out.png"],
+            scripts=["src/figures/sfig01.R"],
+        )
+    with pytest.raises(WikiError, match="其他目标图"):
+        review_figure(
+            config, "2026-sfig", fig_id="sfig01-moesm1", dims=dims, by="Reviewer-QA",
+            side_by_side="review/sbs.png", outputs=["runs/out.png"],
+            scripts=["src/figures/sfig01-moesm2.R"],
+        )
+    review_figure(
+        config, "2026-sfig", fig_id="sfig01-moesm1", dims=dims, by="Reviewer-QA",
+        side_by_side="review/sbs.png", outputs=["runs/out.png"],
+        scripts=["src/figures/sfig01-moesm1.R"],
+    )
