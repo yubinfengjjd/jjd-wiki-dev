@@ -105,8 +105,9 @@ def exclude_figure(
         fid = target["fig_id"]
         wf = _ensure_workflow_dict(meta)
         raw_exclusions = wf.get("exclusions") if isinstance(wf.get("exclusions"), list) else []
+        matching = [ex for ex in raw_exclusions if exclusion_fig_id(ex) == fid]
         kept = [ex for ex in raw_exclusions if exclusion_fig_id(ex) != fid]
-        existed = len(kept) != len(raw_exclusions)
+        existed = bool(matching)
 
         if undo:
             wf["exclusions"] = kept
@@ -117,27 +118,44 @@ def exclude_figure(
                 new_rev = current_rev
             record: dict[str, Any] | None = None
             action = "undo"
+            changed = existed
         else:
-            record = {
-                "fig_id": fid,
-                "figure": target["figure"],
-                "kind": target["kind"],
-                "code": clean_code,
-                "reason": clean_reason,
-                "by": clean_by,
-                "at": _now_iso(),
-            }
-            wf["exclusions"] = [*kept, record]
-            saved = _save_paper(pdir, meta, expected_revision=current_rev)
-            new_rev = saved["revision"]
-            action = "updated" if existed else "excluded"
+            existing = matching[0] if len(matching) == 1 and isinstance(matching[0], dict) else None
+            unchanged = existing is not None and (
+                str(existing.get("fig_id") or "").strip(),
+                str(existing.get("figure") or "").strip(),
+                str(existing.get("kind") or "").strip(),
+                str(existing.get("code") or "").strip(),
+                str(existing.get("reason") or "").strip(),
+                str(existing.get("by") or "").strip(),
+            ) == (fid, target["figure"], target["kind"], clean_code, clean_reason, clean_by)
+            if unchanged:
+                record = existing
+                new_rev = current_rev
+                action = "unchanged"
+                changed = False
+            else:
+                record = {
+                    "fig_id": fid,
+                    "figure": target["figure"],
+                    "kind": target["kind"],
+                    "code": clean_code,
+                    "reason": clean_reason,
+                    "by": clean_by,
+                    "at": _now_iso(),
+                }
+                wf["exclusions"] = [*kept, record]
+                saved = _save_paper(pdir, meta, expected_revision=current_rev)
+                new_rev = saved["revision"]
+                action = "updated" if existed else "excluded"
+                changed = True
 
         remaining = [ent["fig_id"] for ent in _target_figure_entries(meta)]
         return {
             "paper_id": paper_id,
             "revision": new_rev,
             "action": action,
-            "changed": existed if undo else True,
+            "changed": changed,
             "fig_id": fid,
             "record": record,
             "exclusions": wf["exclusions"],

@@ -1208,7 +1208,7 @@ def test_v59_paper_next_and_approve_share_preparsed_projection(tmp_path: Path):
     assert "1500" in body
 
 
-def test_v59_paper_exclude_cli_and_gate_flow(tmp_path: Path, capsys):
+def test_v59_paper_exclude_cli_and_gate_flow(tmp_path: Path, capsys, monkeypatch):
     """rwiki paper exclude writes workflow.exclusions atomically, shrinks target_figures with zero stale_reasons,
     flows cleanly into paper next -> approve --gate plan -> Gate 3, supports idempotent update & --undo, and rejects invalid args."""
     config, cfg_path, _ = _setup_v59_workspace(tmp_path)
@@ -1294,6 +1294,26 @@ def test_v59_paper_exclude_cli_and_gate_flow(tmp_path: Path, capsys):
     after_g1 = paper_next(config, "2026-excl")
     assert after_g1["gates"]["plan"]["passed"] is True
     assert after_g1["stale_reasons"] == []
+
+    # 4b. Identical retry across seconds after Gate 1 approval is a strict no-op (keeps at, revision, digest, Gate 1 approved)
+    orig_at = out2["exclusions"][0]["at"]
+    rev_g1 = after_g1["revision"]
+    digest_g1 = after_g1["gates"]["plan"]["digest"]
+    monkeypatch.setattr(pw, "_now_iso", lambda: "2099-01-01T00:00:00+00:00")
+    rc_noop = cli_main([
+        "--config", str(cfg_path), "paper", "exclude", "2026-excl",
+        "--fig", "fig02", "--reason", "Confirmed wet-lab IHC/WB", "--code", "excluded_wet_lab", "--by", "author", "--json",
+    ])
+    assert rc_noop == 0
+    out_noop = json.loads(capsys.readouterr().out)
+    assert out_noop["changed"] is False
+    assert out_noop["revision"] == rev_g1
+    assert out_noop["record"]["at"] == orig_at
+    after_noop = paper_next(config, "2026-excl")
+    assert after_noop["gates"]["plan"]["status"] == "approved"
+    assert after_noop["gates"]["plan"]["passed"] is True
+    assert after_noop["gates"]["plan"]["digest"] == digest_g1
+    assert after_noop["stale_reasons"] == []
 
     # 5. Gate 3 passes by reviewing only remaining target figures (fig01 & sfig01); fig02 is not required
     pdir = config.sources_root / "papers" / "2026-excl"
