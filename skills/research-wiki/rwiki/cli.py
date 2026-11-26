@@ -258,7 +258,7 @@ def parser() -> argparse.ArgumentParser:
     p_step.add_argument("--project-title", help="新建课题卡时的标题")
     p_step.add_argument("--json", action="store_true")
 
-    paper = commands.add_parser("paper", help="文献复刻流水线：trace / fetch / parse / plan / deps-check / approve / review-figure / publish / status / next")
+    paper = commands.add_parser("paper", help="文献复刻流水线：trace / fetch / parse / plan / exclude / deps-check / approve / review-figure / publish / status / next")
     paper_sub = paper.add_subparsers(dest="paper_command", required=True)
     pp_trace = paper_sub.add_parser("trace", help="从二手推文/DOI/PMID/标题溯源原文献并初始化工作区")
     pp_trace.add_argument("--id", dest="paper_id", default="")
@@ -294,6 +294,16 @@ def parser() -> argparse.ArgumentParser:
     pp_plan.add_argument("--include-supp", action="store_true", help="兼容参数；现默认已纳管附图")
     pp_plan.add_argument("--main-only", action="store_true", help="仅规划 Main Figures（排除附图）")
     pp_plan.add_argument("--json", action="store_true")
+
+    pp_excl = paper_sub.add_parser("exclude", help="整张排除或恢复目标图（原子写入 workflow.exclusions）")
+    pp_excl.add_argument("paper_id")
+    pp_excl.add_argument("--fig", dest="fig_id", required=True, help="待排除或恢复的规范图号 fig_id（如 fig06 / sfig01）")
+    pp_excl.add_argument("--reason", default="", help="排除原因说明（非 --undo 时必填）")
+    pp_excl.add_argument("--code", default="excluded_unreproducible", help="排除原因码（默认 excluded_unreproducible）")
+    pp_excl.add_argument("--by", default="", help="操作署名（仅作审计备注）")
+    pp_excl.add_argument("--undo", action="store_true", help="撤销该图排除并恢复进目标图清单")
+    pp_excl.add_argument("--expect-revision", type=int, default=None, help="乐观并发校验 revision")
+    pp_excl.add_argument("--json", action="store_true")
 
     pp_deps = paper_sub.add_parser("deps-check", help="只读核查文献 R/Python 必需依赖（加 --record 落盘脱敏报告）")
     pp_deps.add_argument("paper_id")
@@ -747,6 +757,17 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif verb == "deps-check":
                 res = pw_mod.deps_check(config, args.paper_id, record=args.record)
+            elif verb == "exclude":
+                res = pw_mod.exclude_figure(
+                    config,
+                    args.paper_id,
+                    fig_id=args.fig_id,
+                    reason=args.reason,
+                    code=args.code,
+                    by=args.by,
+                    undo=args.undo,
+                    expect_revision=args.expect_revision,
+                )
             elif verb == "approve":
                 res = pw_mod.approve_gate(
                     config,

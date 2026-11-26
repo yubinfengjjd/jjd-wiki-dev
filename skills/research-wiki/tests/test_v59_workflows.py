@@ -35,7 +35,7 @@ from rwiki.paper import (
     publish_paper_workflow,
     trace_paper,
 )
-from rwiki.paper_workflow import approve_gate, deps_check, paper_next, review_figure
+from rwiki.paper_workflow import approve_gate, deps_check, exclude_figure, paper_next, review_figure
 from rwiki.store import init, save
 from rwiki.templates import mark_ready, mark_ready_many
 from rwiki.usage import record_method_use
@@ -1206,3 +1206,127 @@ def test_v59_paper_next_and_approve_share_preparsed_projection(tmp_path: Path):
     )
     body = (config.wiki_root / "methods" / f"{wid}.md").read_text(encoding="utf-8")
     assert "1500" in body
+
+
+def test_v59_paper_exclude_cli_and_gate_flow(tmp_path: Path, capsys):
+    """rwiki paper exclude writes workflow.exclusions atomically, shrinks target_figures with zero stale_reasons,
+    flows cleanly into paper next -> approve --gate plan -> Gate 3, supports idempotent update & --undo, and rejects invalid args."""
+    config, cfg_path, _ = _setup_v59_workspace(tmp_path)
+    trace_paper(config, paper_id="2026-excl", query="Exclude CLI Paper", offline=True)
+    src_pdf = tmp_path / "excl.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text(
+        (50, 50),
+        "Single-cell demo paper\n\nMethods\n\n"
+        "For single-cell RNA-seq analysis, counts from GSE999999 were processed with Seurat, UMAP, "
+        "and Wilcoxon differential expression.\n\n"
+        "Figure 1: Single-cell UMAP clustering and differential expression volcano.\n"
+        "Figure 2: External validation cohort ROC and survival analysis.\n"
+        "Supplementary Figure 1: Pathway enrichment comparison.\n",
+        fontsize=9,
+    )
+    doc.save(str(src_pdf))
+    doc.close()
+    fetch_paper(config, "2026-excl", pdf_path=src_pdf, clone_repo=False)
+    parse_paper_pdf(config, "2026-excl", render_pages=False)
+    build_plan(config, "2026-excl", include_supp=True)
+
+    before = paper_next(config, "2026-excl")
+    assert before["stale_reasons"] == []
+    assert before["gates"]["visual"]["target_figures"] == ["fig01", "fig02", "sfig01"]
+    rev0 = before["revision"]
+    digest0 = before["gates"]["plan"]["digest"]
+
+    # 1. Negative checks: unknown fig_id, empty/missing --reason, empty --code, stale revision
+    assert cli_main(["--config", str(cfg_path), "paper", "exclude", "2026-excl", "--fig", "fig99", "--reason", "missing"]) == 1
+    assert cli_main(["--config", str(cfg_path), "paper", "exclude", "2026-excl", "--fig", "fig99", "--undo"]) == 1
+    assert cli_main(["--config", str(cfg_path), "paper", "exclude", "2026-excl", "--fig", "fig02"]) == 1
+    assert cli_main(["--config", str(cfg_path), "paper", "exclude", "2026-excl", "--fig", "fig02", "--reason", "   "]) == 1
+    assert cli_main(["--config", str(cfg_path), "paper", "exclude", "2026-excl", "--fig", "fig02", "--reason", "ok", "--code", "  "]) == 1
+    with pytest.raises(WikiError, match="revision"):
+        exclude_figure(config, "2026-excl", fig_id="fig02", reason="bad rev", expect_revision=rev0 + 99)
+    capsys.readouterr()
+
+    # 2. Exclude fig02 via CLI -> revision bumps, target_figures 3 -> 2, stale_reasons == []
+    rc = cli_main([
+        "--config", str(cfg_path), "paper", "exclude", "2026-excl",
+        "--fig", "fig02", "--reason", "Wet-lab western blot only", "--by", "author", "--json",
+    ])
+    assert rc == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["action"] == "excluded"
+    assert out1["revision"] == rev0 + 1
+    assert out1["record"]["fig_id"] == "fig02"
+    assert out1["record"]["code"] == "excluded_unreproducible"
+    assert out1["target_figures"] == ["fig01", "sfig01"]
+
+    nxt1 = paper_next(config, "2026-excl")
+    assert nxt1["stale_reasons"] == []
+    assert nxt1["gates"]["visual"]["target_figures"] == ["fig01", "sfig01"]
+    assert nxt1["gates"]["plan"]["digest"] != digest0
+
+    # 3. Idempotent update on the same fig_id updates code/reason in place without duplicates
+    rc2 = cli_main([
+        "--config", str(cfg_path), "paper", "exclude", "2026-excl",
+        "--fig", "fig02", "--reason", "Confirmed wet-lab IHC/WB", "--code", "excluded_wet_lab", "--by", "author", "--json",
+    ])
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["action"] == "updated"
+    assert out2["revision"] == rev0 + 2
+    assert len(out2["exclusions"]) == 1
+    assert out2["exclusions"][0]["code"] == "excluded_wet_lab"
+
+    # 4. Run exact approve --gate plan command emitted by paper next -> passes on first try
+    nxt2 = paper_next(config, "2026-excl")
+    assert nxt2["stale_reasons"] == []
+    assert nxt2["stage"] == "gate1_plan_approval"
+    argv = list(nxt2["next_action"]["argv"])
+    assert argv[:4] == ["rwiki", "paper", "approve", "2026-excl"]
+    assert "--expect-revision" in argv and "--expect-digest" in argv
+    cli_argv = ["--config", str(cfg_path), *argv[1:]]
+    cli_argv[cli_argv.index("<作者署名>")] = "author"
+    cli_argv.append("--json")
+    assert cli_main(cli_argv) == 0
+    capsys.readouterr()
+
+    after_g1 = paper_next(config, "2026-excl")
+    assert after_g1["gates"]["plan"]["passed"] is True
+    assert after_g1["stale_reasons"] == []
+
+    # 5. Gate 3 passes by reviewing only remaining target figures (fig01 & sfig01); fig02 is not required
+    pdir = config.sources_root / "papers" / "2026-excl"
+    dims = {d: "pass" for d in pw.RUBRIC_DIMS}
+    for fid in ("fig01", "sfig01"):
+        (pdir / "src" / "figures" / f"{fid}.R").write_text(f"# {fid}\n", encoding="utf-8")
+        (pdir / "review" / f"{fid}_sbs.png").write_bytes(PNG_REAL_A)
+        (pdir / "runs" / f"{fid}.png").write_bytes(PNG_REAL_A)
+        review_figure(
+            config, "2026-excl", fig_id=fid, dims=dims, by="coord",
+            side_by_side=f"review/{fid}_sbs.png", outputs=[f"runs/{fid}.png"], scripts=[f"src/figures/{fid}.R"],
+        )
+    after_g3 = paper_next(config, "2026-excl")
+    assert after_g3["gates"]["visual"]["passed"] is True
+    assert after_g3["gates"]["visual"]["target_figures"] == ["fig01", "sfig01"]
+
+    # 6. --undo restores fig02 into target_figures (and honestly invalidates Gate 1 & Gate 3)
+    rc_undo = cli_main(["--config", str(cfg_path), "paper", "exclude", "2026-excl", "--fig", "fig02", "--undo", "--json"])
+    assert rc_undo == 0
+    undo_out = json.loads(capsys.readouterr().out)
+    assert undo_out["action"] == "undo"
+    assert undo_out["changed"] is True
+    assert undo_out["exclusions"] == []
+    assert undo_out["target_figures"] == ["fig01", "fig02", "sfig01"]
+
+    after_undo = paper_next(config, "2026-excl")
+    assert after_undo["gates"]["visual"]["target_figures"] == ["fig01", "fig02", "sfig01"]
+    assert after_undo["gates"]["visual"]["passed"] is False
+    assert after_undo["gates"]["plan"]["status"] == "stale"
+
+    # Second --undo is an idempotent no-op
+    rc_undo2 = cli_main(["--config", str(cfg_path), "paper", "exclude", "2026-excl", "--fig", "fig02", "--undo", "--json"])
+    assert rc_undo2 == 0
+    undo_out2 = json.loads(capsys.readouterr().out)
+    assert undo_out2["changed"] is False
+    assert undo_out2["revision"] == undo_out["revision"]

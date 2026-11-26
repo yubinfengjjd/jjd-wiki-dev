@@ -35,6 +35,7 @@ from .panel_manifest import (
     normalize_figure_slug,
     panel_manifest_errors,
 )
+from .paper_exclusions import exclude_figure, extract_excluded_fig_ids
 from .paper import (
     _atomic_replace_file,
     _load_paper,
@@ -1237,18 +1238,7 @@ def _upsert_revision_rules(pdir: Path, round_num: int, fig_slug: str, raw_fig: s
 def _target_figure_entries(meta: dict, *, include_excluded: bool = False) -> list[dict[str, str]]:
     """Return ordered list of target figures with stable kind+source-qualified fig_id and identity_digest."""
     wf = meta.get("workflow") if isinstance(meta.get("workflow"), dict) else {}
-    excluded: set[str] = set()
-    if not include_excluded:
-        for ex in wf.get("exclusions") or []:
-            if isinstance(ex, dict):
-                raw = str(ex.get("fig_id") or ex.get("figure") or "").strip()
-                kind = str(ex.get("kind") or "")
-                if raw:
-                    excluded.add(raw if ex.get("fig_id") else make_paper_fig_id(raw, kind))
-            else:
-                raw = str(ex).strip()
-                if raw:
-                    excluded.add(raw if re.fullmatch(r"(?:s?fig\d+|supp-[a-z0-9-]+)(?:-[a-z0-9-]+)*", raw) else normalize_figure_slug(raw))
+    excluded = set() if include_excluded else extract_excluded_fig_ids(wf.get("exclusions"))
 
     main_pdf_name = Path(str(meta.get("pdf_path") or "paper.pdf")).name
     entries: list[dict[str, str]] = []

@@ -51,6 +51,6 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
 
 1. **Trace & Fetch**：`rwiki paper trace [--post-file | --doi | --pmid | --query] [--repo <url>] --json` → `rwiki paper fetch <id> [--pdf ...] [--supp ...]`。
 2. **Parse**：`rwiki paper parse <id>` 提取全文与附加材料、剥离湿实验并生成步骤↔附件↔图注映射。
-3. **Plan & Gate 1**：`rwiki paper plan <id>` 生成抽样策略与全图清单；若人工精修 `plan.md` 第 1–4 节，无需重跑覆盖，直接汇报作者获批后执行 `rwiki paper approve <id> --gate plan --by <署名>` 自动签认当前磁盘 `plan.md` 摘要。
+3. **Plan & Gate 1**：`rwiki paper plan <id>` 生成抽样策略与全图清单；需整张排除湿实验或不可复刻图时先运行 `rwiki paper exclude <id> --fig <fig_id> --reason <说明> [--code excluded_unreproducible] [--by <署名>] [--undo]` 写入 `workflow.exclusions`；若人工精修 `plan.md` 第 1–4 节，无需重跑覆盖，直接汇报作者获批后执行 `rwiki paper approve <id> --gate plan --by <署名>` 自动签认当前磁盘 `plan.md` 摘要。
 4. **Deps (Gate 2)、Subagent Dispatch & Visual Review (Gate 3)**：通过 `rwiki pack --paper <id> --role analysis|figure --target <step|fig>` 生成子代理窄任务卡（细节见 `references/subagent-orchestration.md` 与 `references/scale-down-policy.md`）；装包先过 Gate 2，成图逐张串行通过 Gate 3 六维审查。
 5. **Publish & Gate 4**：完成衍生模板 `verify-template` + `mark-ready`、方法 `verify-method` + `map-method`、决策树 `scenarios/` 与课题卡 `rwiki project add-step <paper_id> ...` 后，运行 `rwiki paper publish <id> --id <workflow-slug> --title "<中文流程名>" --derived-methods ... --derived-templates ... [--check-only]`，补齐 `panel-manifest.yaml` / `method-manifest.yaml` / `panel-receipts.json`，核验 `rwiki gh guard` 与 `rwiki clean`，交作者执行 `rwiki mark-ready <workflow-slug>`（仅校验本工作流及关联派生项，不受历史无关旧页阻塞）。
