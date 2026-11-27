@@ -26,6 +26,11 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
      3. 绘图前执行自动化数据断言：热图每行方差 `> 0`（拦截全零/常数“死色带”）、小提琴展示基因不全零、多子图系列不复制冒充。
    - **D6 零文字截断碰撞与 Panel 字母 100% 守恒**：所有主图 + 附图的每个字母 Panel 100% 对齐；外部受控队列不可得时显式登记 `excluded_external_cohort` 并在图面对应槽位标明原因，严禁静默删减、强行合并或复制同一数据冒充双队列。
    - **逐 Panel 独立脚本 + 无损矢量拼版 + 裁剪接触表 QA + 逐张 `review-figure` 落账**：多面板图先固化 `src/figures/panel_spec.yaml` + `src/figures/theme_tokens.R`，按 `src/panels/<fig>/<fig>_<P>.R`（或 `.py`）逐 Panel 独立脚本输出精确物理尺寸真矢量 PDF + PNG，再由薄拼版器（推荐 `PyMuPDF show_pdf_page` 无损拼版，如 `src/figures/compose_<fig>.py`）合成单页矢量整图；低配机器严格一步一跑串行渲染；视觉质检统一基于 4–6 格裁剪 1:1 并排接触表（`review/panels/<fig>_contact_sheet.png`）执行 **2 轮封顶**自审，每张目标图由 Coordinator 通过 `rwiki paper review-figure <id> --fig <fig_id> --d1 ... --d6 ... --side-by-side ... --outputs ... --scripts ... --by <署名>` 将该图全部原子面板脚本 + 薄拼版器 + 共享主题一次性落账（任一维度 `fail` 自动生成 `review/revision_rules_round<N>.md` 返修单；漏绑或私增 `src/panels/` 脚本自动触发 `unreviewed_figure_scripts` 拦截）。
+   - **1:1 视觉微质感金标准（4 条硬规范）**：
+     1. **外粗内细描边随原图**：严格对照 400-DPI 原图裁剪 1:1 还原描边建筑层级（原图为粗黑外框 `lwd=1.6–1.8` + 细炭灰内格线 `#3D3D3D lwd=0.7–0.8` 则绝不擅改粗白隙；原图用白间隙才用白间隙），色条配等质感粗实黑框与内刻度；
+     2. **双轴粗短黑刻度线**：原图带行/列短刻度线或 `tidydr::theme_dr()` 左下短角标 L 轴时必须 1:1 补齐于独立防撞走廊；
+     3. **真排版符号与扎实字重**：强制真数学上标（如 `expression(bolditalic(SPP1^"+"*TAM))` 紧致无多余空格）与标准减号 `−`（`intToUtf8(0x2212L)`），拉齐原图饱满字号字重；
+     4. **饱满格内符号与单格精确长宽比（`<=1%`）**：格内 `+`/`*` 符号笔画饱满清晰（中浅色格用纯黑 `#111111`，仅极暗底才反白 `#F5F5F5`），按 400-DPI 裁剪锁定单格长宽比，诚实统计边界注记克制置于底栏小号灰斜体。
 
 ## 二、模板槽位、Schema v2 面板清单与方法清单契约
 
