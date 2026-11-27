@@ -1817,7 +1817,7 @@ def _evaluate_gates_live(config: Config, pdir: Path, meta: dict) -> dict[str, An
 
             missing_panels = unreviewed_by_fig.get(fig_slug) or []
             if missing_panels:
-                drift.append(f"检测到未绑定的面板脚本（漏绑定或评审后新增）: {', '.join(missing_panels)}")
+                drift.append(f"检测到未绑定或存在多源歧义的面板脚本: {', '.join(missing_panels)}")
 
             if drift:
                 msg = f"{fig_slug}: " + "；".join(drift)

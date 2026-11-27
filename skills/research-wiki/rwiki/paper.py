@@ -1567,6 +1567,23 @@ def _extract_code_string_literals(path: Path, text: str) -> list[str]:
             return [node.value for node in ast.walk(ast.parse(text)) if isinstance(node, ast.Constant) and isinstance(node.value, str)]
         except SyntaxError:
             pass
+    if path.suffix.lower() in (".yaml", ".yml"):
+        try:
+            import yaml
+
+            out: list[str] = []
+            stack = [yaml.safe_load(text)]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, str):
+                    out.append(cur)
+                elif isinstance(cur, dict):
+                    stack.extend(cur.values())
+                elif isinstance(cur, list):
+                    stack.extend(cur)
+            return out
+        except Exception:
+            pass
     return [m.group(1) if m.group(1) is not None else (m.group(2) or "") for m in _QUOTED_STR_RE.finditer(text)]
 
 

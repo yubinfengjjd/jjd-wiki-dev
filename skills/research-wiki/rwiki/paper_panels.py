@@ -25,7 +25,11 @@ _POSIX_ABS_ROOT_RE = re.compile(r"^/(?:mnt|data|Users|home|tmp|var|opt|etc|srv|r
 _POSIX_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 _WIN_BS_PATH_RE = re.compile(
     r"^\\{1,4}([A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_.\u4e00-\u9fff-]{1,})"
-    r"\\{1,2}([^\r\n<>|\"'*?:\\/\s]+)(?:\\{1,2}([^\r\n<>|\"'*?:]*))?$"
+    r"\\{1,2}([^\r\n<>|\"'*?:\\/\s](?:[^\r\n<>|\"'*?:\\/]*[^\r\n<>|\"'*?:\\/\s])?)"
+    r"(?:\\{1,2}([^\r\n<>|\"'*?:]*))?$"
+)
+_POSIX_UNC_RE = re.compile(
+    r"^//([A-Za-z0-9_.-]{2,})/([^\r\n<>|\"'*?:/\\\s](?:[^\r\n<>|\"'*?:/\\]*[^\r\n<>|\"'*?:/\\\s])?)(?:/[^\r\n<>|\"'*?:]*)?$"
 )
 _ESCAPE_SEG_RE = re.compile(r"^(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2})$")
 
@@ -33,6 +37,10 @@ _ESCAPE_SEG_RE = re.compile(r"^(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2
 def is_local_abs_path_literal(value: str) -> bool:
     """Detect hardcoded local drive/UNC/POSIX root paths without false-flagging R/Python regex or Unicode escapes."""
     s = (value or "").strip()
+    if len(s) >= 4 and ((s[0], s[-1]) in (("(", ")"), ("[", "]"), ("{", "}"))):
+        inner = s[1:-1].strip()
+        if inner.startswith(("\\\\", "//")) or re.match(r"^[A-Za-z]:[\\/]", inner):
+            s = inner
     if not s or _URL_SCHEME_RE.match(s) or s in ("/", "\\"):
         return False
     if s.lower().startswith("file://") or re.match(r"^[A-Za-z]:[\\/]", s):
@@ -44,6 +52,8 @@ def is_local_abs_path_literal(value: str) -> bool:
             if not _ESCAPE_SEG_RE.match(seg1) and (seg3 is not None or len(seg2) >= 2):
                 return True
         return False
+    if s.startswith("//") and "\n" not in s:
+        return bool(_POSIX_UNC_RE.match(s))
     if _POSIX_ABS_ROOT_RE.match(s):
         return True
     if s.startswith("/") and not s.startswith("//") and len(s) >= 3 and "\n" not in s:
@@ -162,16 +172,20 @@ def figure_script_binding_error(
     """Verify bound --scripts include a real plotting entrypoint for the target figure (single-file or src/panels/<fig>/)."""
     matches_path, foreign_hits, _other_ids, short_prefix, conflicts = _figure_script_matcher(fig_slug, target_entries, all_entries)
     bad_foreign: set[str] = set()
-    has_ambig = False
+    ambig_rels: list[str] = []
     for rel in script_rels:
         hits, ambig = foreign_hits(rel)
         bad_foreign.update(hits)
-        has_ambig = has_ambig or ambig
+        if ambig:
+            ambig_rels.append(rel)
     if bad_foreign:
         return f"--scripts 绑定的脚本指向其他目标图（{', '.join(sorted(bad_foreign))}），缺少图 {fig_slug} 的实际绘图入口脚本"
-    if has_ambig and not any(matches_path(rel) for rel in script_rels):
+    if ambig_rels:
         peers = ", ".join(sorted([fig_slug, *conflicts]))
-        return f"--scripts 绑定的通用短前缀脚本（{short_prefix}）在多张同前缀目标图间存在歧义（{peers}），请为图 {fig_slug} 使用显式消歧命名脚本"
+        return (
+            f"--scripts 包含归属存在多源歧义的脚本（{', '.join(sorted(ambig_rels))}；"
+            f"共享前缀 {short_prefix} 冲突目标: {peers}），请为图 {fig_slug} 使用显式消歧命名脚本"
+        )
     if any(matches_path(rel) for rel in script_rels):
         return None
     dedicated = [rel for rel, _ in iter_figure_and_panel_scripts(pdir) if matches_path(rel)]
@@ -185,23 +199,28 @@ def figure_script_binding_error(
 def find_unreviewed_panel_scripts(
     pdir: Path, target_entries: list[dict[str, str]], all_entries: list[dict[str, str]], reviews: dict[str, Any]
 ) -> tuple[list[str], dict[str, list[str]]]:
-    """Scan `src/panels/` for active target figures' panel scripts that are missing from bound review `--scripts`."""
+    """Scan `src/panels/` for active target figures' unbound or multi-source-ambiguous panel scripts."""
     panels_dir = pdir / "src" / "panels"
     if not panels_dir.is_dir():
         return [], {}
     panel_files = [rel for rel, _ in iter_figure_and_panel_scripts(pdir) if rel.startswith("src/panels/")]
     if not panel_files:
         return [], {}
-    matchers = {ent["fig_id"]: _figure_script_matcher(ent["fig_id"], target_entries, all_entries)[0] for ent in target_entries}
+    matchers = {ent["fig_id"]: _figure_script_matcher(ent["fig_id"], target_entries, all_entries) for ent in target_entries}
     by_fig: dict[str, list[str]] = {}
     all_unreviewed: list[str] = []
     for rel in panel_files:
-        for fid, matches in matchers.items():
-            if matches(rel):
-                rec = reviews.get(fid) if isinstance(reviews.get(fid), dict) else {}
-                bound = rec.get("scripts") if isinstance(rec.get("scripts"), dict) else {}
-                if rel not in bound:
-                    by_fig.setdefault(fid, []).append(rel)
-                    all_unreviewed.append(rel)
-                break
+        matched_fid = next((fid for fid, (matches, *_rest) in matchers.items() if matches(rel)), None)
+        if matched_fid is not None:
+            rec = reviews.get(matched_fid) if isinstance(reviews.get(matched_fid), dict) else {}
+            bound = rec.get("scripts") if isinstance(rec.get("scripts"), dict) else {}
+            if rel not in bound:
+                by_fig.setdefault(matched_fid, []).append(rel)
+                all_unreviewed.append(rel)
+            continue
+        ambig_fids = [fid for fid, (_matches, foreign_hits, *_rest) in matchers.items() if foreign_hits(rel)[1]]
+        if ambig_fids:
+            all_unreviewed.append(rel)
+            for fid in ambig_fids:
+                by_fig.setdefault(fid, []).append(rel)
     return sorted(set(all_unreviewed)), by_fig

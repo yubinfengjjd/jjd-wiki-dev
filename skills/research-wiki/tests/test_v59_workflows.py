@@ -1537,21 +1537,28 @@ def test_v59_panel_by_panel_workflow_unreviewed_scan_publish_and_unc_hygiene(tmp
     assert paper_mod._is_local_abs_path_literal(r"\\+") is False
     assert paper_mod._is_local_abs_path_literal(r"\u0394") is False
     assert paper_mod._is_local_abs_path_literal(r"\u0394 log2FC") is False
+    assert paper_mod._is_local_abs_path_literal("https://example.org/share/data.csv") is False
     assert paper_mod._is_local_abs_path_literal("E:/foo") is True
     assert paper_mod._is_local_abs_path_literal(r"\\server\share") is True
+    assert paper_mod._is_local_abs_path_literal(r"\\server\Lab Share\data.csv") is True
+    assert paper_mod._is_local_abs_path_literal(r"\\\\server\\Lab Share\\data.csv") is True
+    assert paper_mod._is_local_abs_path_literal("//server/share/data.csv") is True
+    assert paper_mod._is_local_abs_path_literal("//server/Lab Share/data.csv") is True
     assert paper_mod._is_local_abs_path_literal(r"\\server\share\nested\dir\file.csv") is True
     assert paper_mod._is_local_abs_path_literal(r"\\\\server\\share\\nested\\data.csv") is True
     assert paper_mod._is_local_abs_path_literal(r"\Users\alice\project\data.csv") is True
 
-    bad_unc = pdir / "src" / "panels" / "fig03" / "fig03_bad_unc.R"
-    bad_unc.write_text('p <- "\\\\\\\\server\\\\share\\\\data.csv"\n', encoding="utf-8")
-    assert any("fig03_bad_unc.R" in e for e in paper_mod._src_hygiene_errors(pdir))
-    bad_unc.unlink()
-
-    bad_drive = pdir / "src" / "panels" / "fig03" / "fig03_bad_drv.R"
-    bad_drive.write_text('p <- "E:/foo/bar.csv"\n', encoding="utf-8")
-    assert any("fig03_bad_drv.R" in e for e in paper_mod._src_hygiene_errors(pdir))
-    bad_drive.unlink()
+    for fname, snippet in (
+        ("fig03_bad_unc.R", 'p <- "\\\\\\\\server\\\\share\\\\data.csv"\n'),
+        ("fig03_bad_unc_space.R", 'p <- "\\\\\\\\server\\\\Lab Share\\\\data.csv"\n'),
+        ("fig03_bad_unc_slash.R", 'p <- "//server/share/data.csv"\n'),
+        ("fig03_bad_unc_py.py", 'p = r"\\\\server\\Lab Share\\data.csv"\n'),
+        ("fig03_bad_drv.R", 'p <- "E:/foo/bar.csv"\n'),
+    ):
+        fp_bad = pdir / "src" / "panels" / "fig03" / fname
+        fp_bad.write_text(snippet, encoding="utf-8")
+        assert any(fname in e for e in paper_mod._src_hygiene_errors(pdir)), f"missed {fname}"
+        fp_bad.unlink()
 
     # 2. Binding excluded peer panel dir to active sfig01 is strictly rejected (alone or mixed)
     with pytest.raises(WikiError, match="其他目标图"):
@@ -1624,3 +1631,39 @@ def test_v59_panel_by_panel_workflow_unreviewed_scan_publish_and_unc_hygiene(tmp
     assert "panels/fig03/fig03_A.R" in sm["archived_panel_files"]
     assert "panels/fig03/fig03_D.R" in sm["archived_panel_files"]
     assert "panels/sfig01/sfig01_C.R" in sm["archived_panel_files"]
+
+    # 7. T4-R2 MAJOR 1: When two active sfig01 sources coexist, ambiguous src/panels/sfig01/sfig01_B.R
+    # must be rejected even when mixed with a disambiguated composer, AND flagged in unreviewed_figure_scripts!
+    exclude_figure(config, "2026-pnl", fig_id=sfig1_excl, undo=True)
+    approve_gate(config, "2026-pnl", gate="plan", by="author")
+    (pdir / "src" / "figures" / f"compose_{sfig1_id}.py").write_text("# m1 composer\n", encoding="utf-8")
+    (pdir / "src" / "figures" / f"compose_{sfig1_excl}.py").write_text("# m2 composer\n", encoding="utf-8")
+    (pdir / "src" / "panels" / "sfig01" / "sfig01_B.R").write_text("# ambiguous panel B\n", encoding="utf-8")
+    with pytest.raises(WikiError, match="歧义"):
+        review_figure(
+            config, "2026-pnl", fig_id=sfig1_id, dims=dims, by="Reviewer-QA",
+            side_by_side="review/panels/sfig01_contact_sheet.png", outputs=["runs/sfig01.png"],
+            scripts=[f"src/figures/compose_{sfig1_id}.py", "src/panels/sfig01/sfig01_B.R"],
+            round_num=2,
+        )
+    # Binding disambiguated composers while leaving ambiguous src/panels/sfig01/sfig01_B.R on disk blocks Gate 3
+    review_figure(
+        config, "2026-pnl", fig_id=sfig1_id, dims=dims, by="Reviewer-QA",
+        side_by_side="review/panels/sfig01_contact_sheet.png", outputs=["runs/sfig01.png"],
+        scripts=[f"src/figures/compose_{sfig1_id}.py"], round_num=2,
+    )
+    review_figure(
+        config, "2026-pnl", fig_id=sfig1_excl, dims=dims, by="Reviewer-QA",
+        side_by_side="review/panels/sfig01_contact_sheet.png", outputs=["runs/sfig01.png"],
+        scripts=[f"src/figures/compose_{sfig1_excl}.py", f"src/panels/{sfig1_excl}/sfig01_C.R"],
+    )
+    g3_ambig = paper_next(config, "2026-pnl")["gates"]["visual"]
+    assert g3_ambig["passed"] is False
+    assert "src/panels/sfig01/sfig01_B.R" in g3_ambig["unreviewed_figure_scripts"]
+    assert g3_ambig["per_figure"][sfig1_id]["status"] == "stale"
+    assert g3_ambig["per_figure"][sfig1_excl]["status"] == "stale"
+    # Removing the ambiguous generic directory restores clean Gate 3 PASS for both disambiguated sources
+    shutil.rmtree(pdir / "src" / "panels" / "sfig01")
+    g3_clean = paper_next(config, "2026-pnl")["gates"]["visual"]
+    assert g3_clean["passed"] is True
+    assert g3_clean["unreviewed_figure_scripts"] == []
