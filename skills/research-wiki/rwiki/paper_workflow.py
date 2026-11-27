@@ -36,6 +36,7 @@ from .panel_manifest import (
     panel_manifest_errors,
 )
 from .paper_exclusions import exclude_figure, extract_excluded_fig_ids
+from .paper_panels import find_unreviewed_panel_scripts, iter_figure_and_panel_scripts
 from .paper import (
     _atomic_replace_file,
     _figure_script_matcher,
@@ -1395,14 +1396,11 @@ def _validate_one_figure_review(
             )
         if clean_no_scripts and not scripts_map:
             matches_script, *_ = _figure_script_matcher(fig_slug, target_entries, all_entries)
-            fig_dir = pdir / "src" / "figures"
-            if fig_dir.is_dir():
-                for fp in sorted(fig_dir.iterdir()):
-                    if fp.is_file() and confined(fp, fig_dir, pdir) and matches_script(fp.stem.lower()):
-                        rel_script = fp.relative_to(pdir).as_posix()
-                        raise WikiError(
-                            f"检测到目标图专属绘图脚本 {rel_script}，禁止使用 --no-scripts-reason 跳过绑定"
-                        )
+            for rel_script, _fp in iter_figure_and_panel_scripts(pdir):
+                if matches_script(rel_script):
+                    raise WikiError(
+                        f"检测到目标图专属绘图脚本 {rel_script}，禁止使用 --no-scripts-reason 跳过绑定"
+                    )
         if scripts_map:
             bind_err = figure_script_binding_error(
                 pdir, fig_slug, sorted(scripts_map), target_entries=target_entries, all_entries=all_entries
@@ -1730,8 +1728,10 @@ def _evaluate_gates_live(config: Config, pdir: Path, meta: dict) -> dict[str, An
 
     # --- Gate 3: Visual review (per-figure source-qualified IDs + identity binding + real visual outputs) ---
     target_entries = _target_figure_entries(meta)
+    all_entries = _target_figure_entries(meta, include_excluded=True)
     target_figs = [e["fig_id"] for e in target_entries]
     reviews = wf.get("figure_reviews") if isinstance(wf.get("figure_reviews"), dict) else {}
+    unreviewed_panels, unreviewed_by_fig = find_unreviewed_panel_scripts(pdir, target_entries, all_entries, reviews)
     per_figure: dict[str, dict[str, Any]] = {}
     visual_reasons: list[str] = []
 
@@ -1815,6 +1815,10 @@ def _evaluate_gates_live(config: Config, pdir: Path, meta: dict) -> dict[str, An
                 except WikiError as exc:
                     drift.append(f"{kind_label} 不可用或越界 ({rel}): {exc}")
 
+            missing_panels = unreviewed_by_fig.get(fig_slug) or []
+            if missing_panels:
+                drift.append(f"检测到未绑定的面板脚本（漏绑定或评审后新增）: {', '.join(missing_panels)}")
+
             if drift:
                 msg = f"{fig_slug}: " + "；".join(drift)
                 stale_reasons.append(msg)
@@ -1830,7 +1834,7 @@ def _evaluate_gates_live(config: Config, pdir: Path, meta: dict) -> dict[str, An
                     "reasons": [],
                 }
 
-        all_passed = bool(per_figure) and all(v["passed"] for v in per_figure.values())
+        all_passed = bool(per_figure) and all(v["passed"] for v in per_figure.values()) and not unreviewed_panels
         gate3 = {
             "status": "passed" if all_passed else "pending_or_failed",
             "passed": all_passed,
@@ -1839,7 +1843,7 @@ def _evaluate_gates_live(config: Config, pdir: Path, meta: dict) -> dict[str, An
             "passed_count": sum(1 for v in per_figure.values() if v["passed"]),
             "total_count": len(target_figs),
             "per_figure": per_figure,
-            "unreviewed_figure_scripts": [],
+            "unreviewed_figure_scripts": unreviewed_panels,
             "reasons": [] if all_passed else visual_reasons,
         }
 

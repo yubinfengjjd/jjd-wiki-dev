@@ -13,8 +13,8 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
 
 1. **禁止降级猜全文**：只依据原文献全文 PDF + 附加材料 + 作者开源仓库复刻；遇付费墙或反爬验证立即停机，请作者提供本地文件（`rwiki paper fetch <id> --pdf <路径> --supp <路径>`）。
 2. **忠于原文方法与开源仓库只读起手**：统计检验、阈值、归一化默认严格对齐原文 Methods/Supp 或 `upstream_repo/`；需因小样本调整算法时先向作者说明并获批。不盲跑未审阅的整库脚本。
-3. **装包前置批次审批铁律（Gate 2）**：开始计算或安装任何缺失 R/Python 包前，必须运行 `rwiki paper deps-check <id> --record` 整理「已装 vs 缺失包、对应步骤与风险」清单，经作者 `rwiki paper approve <id> --gate deps --by <署名>` 批准后再装入 Wiki 专用环境；严禁装入系统或课题库。
-4. **先查重再建项 & 禁散落探针**：新建分析分支或模板前必跑 `rwiki find` 与 `rwiki check-dup`；本地脚本按序写入 `<sources_root>/papers/<paper_id>/src/`（允许保留上游质控脚本如 `src/01_qc.R` 与共享主题脚本如 `src/figures/theme_nature.R`），严禁留 `chk.R`/`tmp.py` 等散落探针，收口跑 `rwiki clean`。
+3. **装包前置批次审批与原生包必装优先铁律（Gate 2，禁事前静默平替）**：开始计算或安装任何缺失 R/Python 包前，必须运行 `rwiki paper deps-check <id> --record` 整理「已装 vs 缺失包、对应步骤与风险」清单，经作者 `rwiki paper approve <id> --gate deps --by <署名>` 批准后再装入 Wiki 专用环境；严禁装入系统或课题库。**原文献核心 R/Python 包（如 `irGSEA`、`monocle`、`GseaVis`、`CellChat`、`ComplexHeatmap`、`corrplot`、`scDist`、`UpSetR`、`survminer` 等）必须在 Gate 2 呈报审批并真实尝试安装，严禁事前以“高风险/编译麻烦”静默降级平替；仅在真实安装失败、附完整报错日志并获作者批准后才允许平替；本机已安装的原生绘图包一律强制调用。**
+4. **先查重再建项 & 逐 Panel 源码契约 & 禁散落探针**：新建分析分支或模板前必跑 `rwiki find` 与 `rwiki check-dup`；本地脚本按序写入 `<sources_root>/papers/<paper_id>/src/`（允许保留上游质控脚本如 `src/01_qc.R`、共享令牌/主题 `src/figures/panel_spec.yaml` + `src/figures/theme_tokens.R`、逐 Panel 原子脚本 `src/panels/<fig>/<fig>_<P>.R` 及薄拼版器 `src/figures/compose_<fig>.py`），严禁留 `chk.R`/`tmp.py` 等散落探针，收口跑 `rwiki clean`。
 5. **1:1 视觉忠实度六维硬标准（D1–D6，严禁“出图就算”、“形似神不似”与“死色带”）**：
    - **D1 逐 Panel 吸管精确配色（`Per-Panel Eyedropper Hex Lock`）**：直接从原图各 Panel 像素采样精确分类 Hex、连续渐变端点（low/mid/high 与方向）、背景底色与分节横幅底色，严禁跨图套用近似色或默认色板。
    - **D2 整图（`≤ ±3%`）与逐 Panel 宽窄比例（`≤ ±8%`）锁定（`Panel BBox Lock`）**：写代码前从原图 PNG 实测各行高比、列宽比与每个 Panel 的 Bounding-Box 占比，精确写入 `patchwork::plot_layout(widths=..., heights=...)` / `cowplot` / `gridspec`，锁定 UMAP/空转 `coord_fixed()` 与热图方/扁格长宽比。
@@ -25,7 +25,7 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
      2. `00_sample_data` 必须执行**原文重点展示基因非零表达保底抽样**（固定 `seed = 42`）；
      3. 绘图前执行自动化数据断言：热图每行方差 `> 0`（拦截全零/常数“死色带”）、小提琴展示基因不全零、多子图系列不复制冒充。
    - **D6 零文字截断碰撞与 Panel 字母 100% 守恒**：所有主图 + 附图的每个字母 Panel 100% 对齐；外部受控队列不可得时显式登记 `excluded_external_cohort` 并在图面对应槽位标明原因，严禁静默删减、强行合并或复制同一数据冒充双队列。
-   - **单进程串行渲染 + 全图逐张 `review-figure` 落账**：低配机器严格一步一跑串行渲染；每张目标图生成 `side_by_side.png` 后由 Coordinator 逐维核查并通过 `rwiki paper review-figure <id> --fig <fig_id> --d1 ... --d6 ... --side-by-side ... --outputs ... --scripts ... --by <署名>` 落账（任一维度 `fail` 自动生成 `review/revision_rules_round<N>.md` 返修单）。
+   - **逐 Panel 独立脚本 + 无损矢量拼版 + 裁剪接触表 QA + 逐张 `review-figure` 落账**：多面板图先固化 `src/figures/panel_spec.yaml` + `src/figures/theme_tokens.R`，按 `src/panels/<fig>/<fig>_<P>.R`（或 `.py`）逐 Panel 独立脚本输出精确物理尺寸真矢量 PDF + PNG，再由薄拼版器（推荐 `PyMuPDF show_pdf_page` 无损拼版，如 `src/figures/compose_<fig>.py`）合成单页矢量整图；低配机器严格一步一跑串行渲染；视觉质检统一基于 4–6 格裁剪 1:1 并排接触表（`review/panels/<fig>_contact_sheet.png`）执行 **2 轮封顶**自审，每张目标图由 Coordinator 通过 `rwiki paper review-figure <id> --fig <fig_id> --d1 ... --d6 ... --side-by-side ... --outputs ... --scripts ... --by <署名>` 将该图全部原子面板脚本 + 薄拼版器 + 共享主题一次性落账（任一维度 `fail` 自动生成 `review/revision_rules_round<N>.md` 返修单；漏绑或私增 `src/panels/` 脚本自动触发 `unreviewed_figure_scripts` 拦截）。
 
 ## 二、模板槽位、Schema v2 面板清单与方法清单契约
 
@@ -45,8 +45,8 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
 ├── intake/ (paper.pdf, supp/*)           # 原文 PDF 与附加材料
 ├── extracted/                            # methods_computational.md, excluded_wet_lab.md, captions.json, step_supp_map.json, pages/
 ├── upstream_repo/<repo_name>/            # 作者开源代码稀疏浅克隆
-├── src/ (00_sample_data.*, 01_*, figures/*, runtime.json)
-└── data_small/ , runs/ , review/         # 小样本数据、运行日志与 side_by_side.png 审查记录
+├── src/ (00_sample_data.*, 01_*, figures/panel_spec.yaml, figures/theme_tokens.R, figures/compose_*.py, panels/<fig>/<fig>_<P>.R, runtime.json)
+└── data_small/ , runs/ , review/ (panels/<fig>_contact_sheet.png, side_by_side.png) # 小样本数据、运行日志与裁剪接触表/并排审查记录
 ```
 
 1. **Trace & Fetch**：`rwiki paper trace [--post-file | --doi | --pmid | --query] [--repo <url>] --json` → `rwiki paper fetch <id> [--pdf ...] [--supp ...]`。

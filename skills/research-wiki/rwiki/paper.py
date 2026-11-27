@@ -28,6 +28,17 @@ from .method_verify import _assert_no_reparse_in_chain, _sanitize_text
 from .naming import title_hygiene_issues, validate_new_id
 from .pages import read_page, write_page
 from .panel_manifest import panel_manifest_errors
+from .paper_panels import (
+    PAPER_SCAFFOLD_DIRS,
+    _FIG_SCRIPT_EXTS,
+    _FIG_SLUG_REF_RE,
+    _SHARED_HELPER_STEM_TOKENS,
+    _figure_script_matcher,
+    _short_fig_prefix,
+    _stem_has_fig_token,
+    figure_script_binding_error,
+    is_local_abs_path_literal,
+)
 from .push_guard import find_abs_paths
 from .store import guarded, save, vault_write_lock
 
@@ -97,7 +108,7 @@ def _paper_dir(config: Config, paper_id: str) -> Path:
 
 def _ensure_paper_scaffold(pdir: Path) -> None:
     """Create canonical local replication workspace subdirectories."""
-    for rel in ("intake", "intake/supp", "extracted", "extracted/pages", "upstream_repo", "src", "src/figures", "data_small", "runs", "review"):
+    for rel in PAPER_SCAFFOLD_DIRS:
         (pdir / rel).mkdir(parents=True, exist_ok=True)
     readme = pdir / "src" / "README.md"
     if not readme.exists():
@@ -105,8 +116,9 @@ def _ensure_paper_scaffold(pdir: Path) -> None:
             "# 本机复现工程源码目录 (`src/`)\n\n"
             "- `00_sample_data.R / .py`：小规模数据抽样脚本（固定 `seed = 42`）\n"
             "- `01_<step_slug>.R / .py`：按编号排序的分步生信分析脚本（严禁无编号散落调试文件）\n"
-            "- `figures/figXX_panelY.R / .py`：单面板 1:1 复刻源码\n"
-            "- `figures/compose_figXX.R / .py`：整图拼图脚本\n"
+            "- `panels/<fig>/<fig>_<P>.R / .py`：逐 Panel 独立原子脚本（输出精确物理尺寸真矢量 PDF + PNG）\n"
+            "- `figures/panel_spec.yaml` & `figures/theme_tokens.R`：物理尺寸/画风设计令牌与共享主题\n"
+            "- `figures/compose_<fig>.py`（或 `figures/<fig>.R`）：整图无损矢量薄拼版器\n"
             "- `runtime.json`：本机最小运行依赖声明\n",
             encoding="utf-8",
             newline="\n",
@@ -1276,64 +1288,6 @@ def parse_plan_scale_strategy(plan_text: str) -> dict:
     return parsed
 
 
-_FIG_SLUG_REF_RE = re.compile(r"(?:^|[^a-z0-9])(s?fig\d+|supp-[a-z0-9-]+)")
-_SHARED_HELPER_STEM_TOKENS = (
-    "theme", "util", "utils", "helper", "common", "palette", "style", "shared",
-    "base", "lib", "setup", "config", "constants", "defaults", "colors", "colours",
-    "fonts", "aesthetic", "aes",
-)
-_FIG_SCRIPT_EXTS = frozenset({".r", ".rmd", ".qmd", ".py", ".ipynb", ".sh", ".m", ".pl"})
-
-
-def _stem_has_fig_token(stem: str, token: str) -> bool:
-    return bool(token and re.search(rf"(?:^|[^a-z0-9]){re.escape(token)}(?:$|[^a-z0-9])", stem))
-
-def _short_fig_prefix(fig_slug: str, target_entries: list | None) -> tuple[str | None, list[str]]:
-    slug = fig_slug.lower()
-    base = next((str(e.get("base_slug") or "").lower() for e in (target_entries or []) if str(e.get("fig_id") or "").lower() == slug), "")
-    base = base or (m.group(1) if (m := re.match(r"^(s?fig\d+)-", slug)) else "")
-    if not base or base == slug:
-        return None, []
-    conflicts = [str(e.get("fig_id") or "") for e in (target_entries or []) if (fid := str(e.get("fig_id") or "").lower()) != slug and (fid == base or str(e.get("base_slug") or "").lower() == base or fid.startswith(base + "-"))]
-    return base, conflicts
-
-def _figure_script_matcher(fig_slug: str, target_entries: list | None, all_entries: list | None = None):
-    slug = fig_slug.lower()
-    known = all_entries if all_entries is not None else (target_entries or [])
-    other_ids = sorted({fid for e in known if (fid := str(e.get("fig_id") or "").lower()) and fid != slug})
-    short_prefix, conflicts = _short_fig_prefix(slug, target_entries)
-    allowed_short = short_prefix if (short_prefix and not conflicts) else None
-    def _matches(s: str) -> bool:
-        if _stem_has_fig_token(s, slug) and not any(len(o) > len(slug) and _stem_has_fig_token(s, o) for o in other_ids):
-            return True
-        return bool(allowed_short) and _stem_has_fig_token(s, allowed_short) and not any(_stem_has_fig_token(s, o) for o in other_ids)
-    return _matches, other_ids, short_prefix, conflicts
-
-def figure_script_binding_error(pdir: Path, fig_slug: str, script_rels: list, *, target_entries: list | None = None, all_entries: list | None = None) -> str | None:
-    """Verify bound --scripts include a real plotting entrypoint for the target figure."""
-    slug = fig_slug.lower()
-    stems = [PurePosixPath(rel).stem.lower() for rel in script_rels]
-    matches, other_ids, short_prefix, conflicts = _figure_script_matcher(slug, target_entries, all_entries)
-    if any(matches(s) for s in stems):
-        return None
-    other_hits = sorted({o for s in stems for o in other_ids if _stem_has_fig_token(s, o) and (len(o) > len(slug) or not _stem_has_fig_token(s, slug))})
-    if other_hits:
-        return f"--scripts 绑定的脚本指向其他目标图（{', '.join(other_hits)}），缺少图 {fig_slug} 的实际绘图入口脚本"
-    if short_prefix and conflicts and any(_stem_has_fig_token(s, short_prefix) for s in stems):
-        peers = ", ".join(sorted([fig_slug, *conflicts]))
-        return f"--scripts 绑定的通用短前缀脚本（{short_prefix}）在多张同前缀目标图间存在歧义（{peers}），请为图 {fig_slug} 使用显式消歧命名脚本"
-    other_refs = sorted({m.group(1).lower() for s in stems for m in _FIG_SLUG_REF_RE.finditer(s)} - {slug})
-    if other_refs:
-        return f"--scripts 绑定的脚本指向其他目标图（{', '.join(other_refs)}），缺少图 {fig_slug} 的实际绘图入口脚本"
-    fig_dir = pdir / "src" / "figures"
-    dedicated = [fp.relative_to(pdir).as_posix() for fp in (sorted(fig_dir.iterdir()) if fig_dir.is_dir() else ()) if fp.is_file() and confined(fp, fig_dir, pdir) and fp.suffix.lower() in _FIG_SCRIPT_EXTS and matches(fp.stem.lower())]
-    if dedicated:
-        return f"检测到目标图专属绘图脚本 {dedicated[0]}，--scripts 必须绑定匹配 {fig_slug} 的绘图入口脚本（不能只绑定共享主题/辅助脚本或其他脚本）"
-    if all(any(tok in stem for tok in _SHARED_HELPER_STEM_TOKENS) for stem in stems):
-        return f"--scripts 仅绑定共享主题/辅助工具脚本（{', '.join(script_rels)}），缺少图 {fig_slug} 的实际绘图入口脚本"
-    return None
-
-
 def _collect_archival_plan(pdir: Path, meta: dict, *, max_file_mb: float = 4.5) -> dict:
     """Validate and snapshot all upstream_repo/ and src/ files under strict path & reparse confinement."""
     limit_bytes = int(max_file_mb * 1024 * 1024)
@@ -1392,7 +1346,7 @@ def _collect_archival_plan(pdir: Path, meta: dict, *, max_file_mb: float = 4.5) 
             _assert_no_reparse_in_chain(f, pdir, f"src/{f.relative_to(local_src).as_posix()}")
             if not confined(f, local_src, pdir):
                 raise WikiError(f"src/ 文件越界: {f.name}")
-            if f.suffix.lower() not in _CODE_EXTS and f.name not in ("README.md", "runtime.json"):
+            if f.suffix.lower() not in _CODE_EXTS and f.name not in ("README.md", "runtime.json", "panel_spec.yaml", "panel_spec.yml"):
                 continue
             if f.stat().st_size > limit_bytes:
                 continue
@@ -1567,6 +1521,7 @@ def _sync_code_assets_to_wiki(
             "archived_upstream_files": archived_upstream,
             "skipped_upstream_files": archival["skipped_upstream"],
             "archived_code_files": archived_code,
+            "archived_panel_files": [p for p in archived_code if p.startswith("panels/")],
         }
         manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         (stage_src / "source-manifest.json").write_bytes(manifest_bytes)
@@ -1600,35 +1555,10 @@ def _sync_code_assets_to_wiki(
 
 _STRAY_PROBE_RE = re.compile(r"^(?:chk|tmp|temp|debug|test|scratch|a|b|foo|bar)[0-9_.-]*\.(?:r|py|sh|rmd|qmd)$", re.I)
 _QUOTED_STR_RE = re.compile(r"""(?:"([^"\n\\]*(?:\\.[^"\n\\]*)*)"|'([^'\n\\]*(?:\\.[^'\n\\]*)*)')""")
-_URL_SCHEME_RE = re.compile(r"^(?:https?|ftp|doi|mailto|s3|gs):", re.I)
-_POSIX_ABS_ROOT_RE = re.compile(r"^/(?:mnt|data|Users|home|tmp|var|opt|etc|srv|root|private|Volumes|proc|sys|dev|usr|bin|lib)(?:/|$)")
-_POSIX_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 
 
 def _is_local_abs_path_literal(value: str) -> bool:
-    s = (value or "").strip()
-    if not s or _URL_SCHEME_RE.match(s) or s in ("/", "\\"):
-        return False
-    if s.lower().startswith("file://") or re.match(r"^[A-Za-z]:[\\/]", s) or s.startswith("\\\\"):
-        return True
-    if s.startswith("\\") and len(s) >= 3 and "\n" not in s:
-        if re.match(r"^\\[A-Za-z0-9_\u4e00-\u9fff][^\r\n<>|\"'*?:]*$", s):
-            return True
-    if _POSIX_ABS_ROOT_RE.match(s):
-        return True
-    if s.startswith("/") and not s.startswith("//") and len(s) >= 3 and "\n" not in s:
-        if s.startswith("/<") or s.endswith(">") or re.fullmatch(r"/[^/\s]+/[gimsuy]+", s):
-            return False
-        parts = PurePosixPath(s).parts
-        if len(parts) >= 3 and all(seg and seg not in (".", "..") and not any(c in seg for c in "<>|\"'*?") for seg in parts[1:]):
-            return True
-        if len(parts) == 2 and parts[1] not in (".", ".."):
-            seg = parts[1]
-            if (_POSIX_FILE_EXT_RE.search(seg) and not any(c in seg for c in "<>|\"'*?")) or re.fullmatch(
-                r"[A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9._\u4e00-\u9fff-]{1,}", seg
-            ):
-                return True
-    return False
+    return is_local_abs_path_literal(value)
 
 
 def _extract_code_string_literals(path: Path, text: str) -> list[str]:
@@ -1663,7 +1593,7 @@ def _src_hygiene_errors(pdir: Path) -> list[str]:
             continue
         if _STRAY_PROBE_RE.match(f.name):
             errors.append(f"src/ 存在散落探针/临时脚本，请清理或规范编号: src/{rel}")
-        if f.suffix.lower() in _CODE_EXTS or f.name == "runtime.json":
+        if f.suffix.lower() in _CODE_EXTS or f.name in ("runtime.json", "panel_spec.yaml", "panel_spec.yml"):
             try:
                 text = f.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as exc:

@@ -1477,3 +1477,150 @@ def test_v59_review_figure_sfig_short_prefix_binding_and_guards(tmp_path: Path):
         side_by_side="review/sbs.png", outputs=["runs/out.png"],
         no_scripts_reason="only excluded peer script remains", round_num=4,
     )
+
+
+def test_v59_panel_by_panel_workflow_unreviewed_scan_publish_and_unc_hygiene(tmp_path: Path):
+    """Per-panel src/panels/<fig>/ workflow: scaffold creates src/panels & review/panels, Gate 3 binds
+    atomic panel scripts + composer + theme, short-prefix sfig panels work while blocking excluded/cross-figure
+    bindings, missing panel scripts populate unreviewed_figure_scripts, publish syncs src/panels/ -> code/panels/,
+    and path hygiene avoids false positives on R regex/unicode escapes while still blocking real local/UNC paths."""
+    import rwiki.paper as paper_mod
+
+    config, _, _ = _setup_v59_workspace(tmp_path)
+    trace_paper(config, paper_id="2026-pnl", query="Panel Workflow Paper", offline=True)
+    pdir = config.sources_root / "papers" / "2026-pnl"
+    assert (pdir / "src" / "panels").is_dir()
+    assert (pdir / "review" / "panels").is_dir()
+
+    src_pdf = _make_pdf(tmp_path / "pnl.pdf", with_figures=True)
+    fetch_paper(config, "2026-pnl", pdf_path=src_pdf, clone_repo=False)
+    parse_paper_pdf(config, "2026-pnl", render_pages=False)
+    build_plan(config, "2026-pnl", include_supp=True)
+
+    pdir, meta = _load_paper(config, "2026-pnl")
+    sfig1_id = "sfig01-41698-2026-1774-moesm1-e"
+    sfig1_excl = "sfig01-41698-2026-1774-moesm2-e"
+    meta["figures"] = [
+        {"figure": "Figure 3", "kind": "main", "fig_id": "fig03", "source_file": "paper.pdf", "legend_excerpt": "Fig 3"},
+        {"figure": "Supplementary Figure 1", "kind": "supplementary", "fig_id": sfig1_id, "source_file": "moesm1.pdf", "legend_excerpt": "Supp 1A"},
+        {"figure": "Supplementary Figure 1", "kind": "supplementary", "fig_id": sfig1_excl, "source_file": "moesm2.pdf", "legend_excerpt": "Supp 1B"},
+    ]
+    _save_paper(pdir, meta, expected_revision=meta["revision"])
+    exclude_figure(config, "2026-pnl", fig_id=sfig1_excl, reason="Excluded duplicate supp source", by="author")
+    approve_gate(config, "2026-pnl", gate="plan", by="author")
+
+    # Populate src/panels/ + src/figures/ including R regex & unicode literals that must NOT false-trigger UNC check
+    (pdir / "src" / "panels" / "fig03").mkdir(parents=True, exist_ok=True)
+    (pdir / "src" / "panels" / "sfig01").mkdir(parents=True, exist_ok=True)
+    (pdir / "src" / "panels" / sfig1_excl).mkdir(parents=True, exist_ok=True)
+    (pdir / "src" / "panels" / "fig03" / "fig03_A.R").write_text(
+        'lbl <- gsub("([a-z])", "\\\\1", x)\n'
+        'lbl2 <- gsub("\\\\+", " ", lbl)\n'
+        'ylab <- "\\u0394 log2FC"\n',
+        encoding="utf-8",
+    )
+    (pdir / "src" / "panels" / "fig03" / "fig03_D.R").write_text("# fig03 panel D\n", encoding="utf-8")
+    (pdir / "src" / "panels" / "sfig01" / "sfig01_C.R").write_text("# sfig01 panel C\n", encoding="utf-8")
+    (pdir / "src" / "panels" / sfig1_excl / "sfig01_C.R").write_text("# excluded source panel C\n", encoding="utf-8")
+    (pdir / "src" / "figures" / "compose_fig03.py").write_text("# lossless PyMuPDF composer\n", encoding="utf-8")
+    (pdir / "src" / "figures" / "theme_tokens.R").write_text("# shared tokens\n", encoding="utf-8")
+    (pdir / "src" / "figures" / "panel_spec.yaml").write_text("figure: fig03\npanels: [A, D]\n", encoding="utf-8")
+    (pdir / "review" / "panels" / "fig03_contact_sheet.png").write_bytes(PNG_REAL_A)
+    (pdir / "review" / "panels" / "sfig01_contact_sheet.png").write_bytes(PNG_REAL_A)
+    (pdir / "runs" / "fig03.png").write_bytes(PNG_REAL_A)
+    (pdir / "runs" / "sfig01.png").write_bytes(PNG_REAL_A)
+    dims = {d: "pass" for d in pw.RUBRIC_DIMS}
+
+    # 1. UNC / escape hygiene: R regex "\\1", "\\+", "\u0394" clean; real E:/foo & \\server\share strictly rejected
+    assert paper_mod._src_hygiene_errors(pdir) == []
+    assert paper_mod._is_local_abs_path_literal(r"\\1") is False
+    assert paper_mod._is_local_abs_path_literal(r"\\+") is False
+    assert paper_mod._is_local_abs_path_literal(r"\u0394") is False
+    assert paper_mod._is_local_abs_path_literal(r"\u0394 log2FC") is False
+    assert paper_mod._is_local_abs_path_literal("E:/foo") is True
+    assert paper_mod._is_local_abs_path_literal(r"\\server\share") is True
+    assert paper_mod._is_local_abs_path_literal(r"\\server\share\nested\dir\file.csv") is True
+    assert paper_mod._is_local_abs_path_literal(r"\\\\server\\share\\nested\\data.csv") is True
+    assert paper_mod._is_local_abs_path_literal(r"\Users\alice\project\data.csv") is True
+
+    bad_unc = pdir / "src" / "panels" / "fig03" / "fig03_bad_unc.R"
+    bad_unc.write_text('p <- "\\\\\\\\server\\\\share\\\\data.csv"\n', encoding="utf-8")
+    assert any("fig03_bad_unc.R" in e for e in paper_mod._src_hygiene_errors(pdir))
+    bad_unc.unlink()
+
+    bad_drive = pdir / "src" / "panels" / "fig03" / "fig03_bad_drv.R"
+    bad_drive.write_text('p <- "E:/foo/bar.csv"\n', encoding="utf-8")
+    assert any("fig03_bad_drv.R" in e for e in paper_mod._src_hygiene_errors(pdir))
+    bad_drive.unlink()
+
+    # 2. Binding excluded peer panel dir to active sfig01 is strictly rejected (alone or mixed)
+    with pytest.raises(WikiError, match="其他目标图"):
+        review_figure(
+            config, "2026-pnl", fig_id=sfig1_id, dims=dims, by="Reviewer-QA",
+            side_by_side="review/panels/sfig01_contact_sheet.png", outputs=["runs/sfig01.png"],
+            scripts=[f"src/panels/{sfig1_excl}/sfig01_C.R"],
+        )
+    with pytest.raises(WikiError, match="其他目标图"):
+        review_figure(
+            config, "2026-pnl", fig_id=sfig1_id, dims=dims, by="Reviewer-QA",
+            side_by_side="review/panels/sfig01_contact_sheet.png", outputs=["runs/sfig01.png"],
+            scripts=["src/panels/sfig01/sfig01_C.R", f"src/panels/{sfig1_excl}/sfig01_C.R"],
+        )
+    # --no-scripts-reason cannot bypass existing src/panels/fig03/ scripts
+    with pytest.raises(WikiError, match="专属绘图脚本"):
+        review_figure(
+            config, "2026-pnl", fig_id="fig03", dims=dims, by="Reviewer-QA",
+            side_by_side="review/panels/fig03_contact_sheet.png", outputs=["runs/fig03.png"],
+            no_scripts_reason="trying to skip",
+        )
+
+    # 3. Short-prefix panel script src/panels/sfig01/sfig01_C.R passes for unique active sfig01-41698-...
+    review_figure(
+        config, "2026-pnl", fig_id=sfig1_id, dims=dims, by="Reviewer-QA",
+        side_by_side="review/panels/sfig01_contact_sheet.png", outputs=["runs/sfig01.png"],
+        scripts=["src/panels/sfig01/sfig01_C.R", "src/figures/theme_tokens.R"],
+    )
+
+    # 4. Omitting fig03_D.R triggers unreviewed_figure_scripts & blocks Gate 3
+    review_figure(
+        config, "2026-pnl", fig_id="fig03", dims=dims, by="Reviewer-QA",
+        side_by_side="review/panels/fig03_contact_sheet.png", outputs=["runs/fig03.png"],
+        scripts=["src/panels/fig03/fig03_A.R", "src/figures/compose_fig03.py", "src/figures/theme_tokens.R"],
+    )
+    g3_missing = paper_next(config, "2026-pnl")["gates"]["visual"]
+    assert g3_missing["passed"] is False
+    assert g3_missing["unreviewed_figure_scripts"] == ["src/panels/fig03/fig03_D.R"]
+    assert g3_missing["per_figure"]["fig03"]["status"] == "stale"
+
+    # 5. Binding all atomic panel scripts + composer + theme passes Gate 3 with zero unreviewed_figure_scripts
+    review_figure(
+        config, "2026-pnl", fig_id="fig03", dims=dims, by="Reviewer-QA",
+        side_by_side="review/panels/fig03_contact_sheet.png", outputs=["runs/fig03.png"],
+        scripts=[
+            "src/panels/fig03/fig03_A.R",
+            "src/panels/fig03/fig03_D.R",
+            "src/figures/compose_fig03.py",
+            "src/figures/theme_tokens.R",
+        ],
+        round_num=2,
+    )
+    g3_ok = paper_next(config, "2026-pnl")["gates"]["visual"]
+    assert g3_ok["passed"] is True
+    assert g3_ok["unreviewed_figure_scripts"] == []
+
+    # 6. Publish auto-syncs src/panels/ -> methods/<wf>/code/panels/ plus composer, theme_tokens.R, panel_spec.yaml
+    wid = publish_paper_workflow(
+        config, "2026-pnl", workflow_id="paper-pnl-wf", title="逐面板无损矢量工作流测试",
+        derived_methods=["differential-expression"], derived_templates=["deg-volcano"],
+    )
+    wf_dir = config.wiki_root / "methods" / wid
+    assert (wf_dir / "code" / "panels" / "fig03" / "fig03_A.R").is_file()
+    assert (wf_dir / "code" / "panels" / "fig03" / "fig03_D.R").is_file()
+    assert (wf_dir / "code" / "panels" / "sfig01" / "sfig01_C.R").is_file()
+    assert (wf_dir / "code" / "figures" / "compose_fig03.py").is_file()
+    assert (wf_dir / "code" / "figures" / "theme_tokens.R").is_file()
+    assert (wf_dir / "code" / "figures" / "panel_spec.yaml").is_file()
+    sm = json.loads((wf_dir / "source" / "source-manifest.json").read_text(encoding="utf-8"))
+    assert "panels/fig03/fig03_A.R" in sm["archived_panel_files"]
+    assert "panels/fig03/fig03_D.R" in sm["archived_panel_files"]
+    assert "panels/sfig01/sfig01_C.R" in sm["archived_panel_files"]
