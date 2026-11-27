@@ -19,7 +19,8 @@ from .naming import (
     validate_new_id,
 )
 from .pages import read_page, write_page
-from .store import guarded, save
+from .read_cache import invalidate_cache
+from .store import guarded, save, vault_write_lock
 
 
 def _validate_analysis_method(wiki_root: Path, ref: str) -> str:
@@ -388,99 +389,102 @@ def promote_default_template(
     journal_style: str | None = None,
 ) -> dict:
     """Promote a template to `style_tier=default` in its (primary_method, chart_types[0]) slot."""
-    root = config.wiki_root
-    tpage = resolve_page_ref(root, template_id, expected_type="template")
-    if tpage is None:
-        raise WikiError(f"模板不存在: {template_id}")
-    meta, body = read_page(tpage)
-    if meta.get("status") == "archived":
-        raise WikiError(f"模板已归档，不能设为默认: {tpage.stem}")
-    canonical_id = str(meta.get("id") or tpage.stem)
-
-    raw_pm = meta.get("primary_method")
-    if not isinstance(raw_pm, str) or not raw_pm.strip():
-        raise WikiError(f"模板 {canonical_id} 缺少非空 primary_method，无法定位 Output Slot")
-    resolved_pm = resolve_page_ref(root, raw_pm.strip(), expected_type="method")
-    canonical_pm = resolved_pm.stem if resolved_pm is not None else raw_pm.strip()
-
-    chart_types = meta.get("chart_types")
-    if not isinstance(chart_types, list) or not chart_types or not str(chart_types[0]).strip():
-        raise WikiError(f"模板 {canonical_id} 缺少 chart_types[0]，无法定位 Output Slot")
-    primary_chart = str(chart_types[0]).strip()
-
-    if craft_tier is not None:
-        if craft_tier not in CRAFT_TIERS:
-            raise WikiError(f"craft_tier 必须为 gold、standard 或 legacy（收到: {craft_tier!r}）")
-        meta["craft_tier"] = craft_tier
-    if journal_style is not None:
-        if not isinstance(journal_style, str) or not journal_style.strip():
-            raise WikiError("journal_style 必须为非空字符串")
-        meta["journal_style"] = journal_style.strip()
-
-    peers: list[tuple[str, Path, dict, str]] = []
-    tpl_dir = root / "templates"
-    if tpl_dir.is_dir():
-        for page in sorted(tpl_dir.glob("*.md")):
-            if page == tpage:
-                continue
-            try:
-                peer_meta, peer_body = read_page(page)
-            except WikiError:
-                continue
-            if peer_meta.get("type") != "template" or peer_meta.get("status") == "archived":
-                continue
-            peer_pm = str(peer_meta.get("primary_method") or "").strip()
-            if peer_pm:
-                resolved_peer_pm = resolve_page_ref(root, peer_pm, expected_type="method")
-                peer_pm = resolved_peer_pm.stem if resolved_peer_pm is not None else peer_pm
-            peer_cts = peer_meta.get("chart_types")
-            peer_ct0 = str(peer_cts[0]).strip() if isinstance(peer_cts, list) and peer_cts else ""
-            if peer_pm == canonical_pm and peer_ct0 == primary_chart:
-                peers.append((str(peer_meta.get("id") or page.stem), page, peer_meta, peer_body))
-
-    demoted_ids: list[str] = []
-    touched = [tpage]
-    if peers:
-        if not str(meta.get("journal_style") or "").strip():
-            raise WikiError(f"模板 {canonical_id} 缺少非空 journal_style，请先补齐再设为默认")
-        missing_js = [pid for pid, _, peer_meta, _ in peers if not str(peer_meta.get("journal_style") or "").strip()]
-        if missing_js:
-            raise WikiError(
-                f"同槽位模板缺少非空 journal_style，请先补齐再执行 promote-default: {', '.join(missing_js)}"
-            )
-        meta["style_tier"] = "default"
-        target_tags = meta.get("tags")
-        target_primary_tag = target_tags[0] if isinstance(target_tags, list) and target_tags else None
-        for pid, ppage, peer_meta, peer_body in peers:
-            peer_meta["style_tier"] = "variant"
-            if isinstance(target_primary_tag, str) and target_primary_tag.strip():
-                peer_tags = peer_meta.get("tags")
-                if not isinstance(peer_tags, list):
-                    peer_meta["tags"] = [target_primary_tag]
-                elif target_primary_tag not in peer_tags:
-                    peer_tags.append(target_primary_tag)
-            demoted_ids.append(pid)
-            touched.append(ppage)
-    else:
-        meta["style_tier"] = "default"
-
     from .acceptance import acceptance_stale, record_acceptance
 
-    refresh_acceptance: list[Path] = []
-    if meta.get("status") == "ready" and not acceptance_stale(tpage):
-        refresh_acceptance.append(tpage)
-    for _, ppage, peer_meta, _ in peers:
-        if peer_meta.get("status") == "ready" and not acceptance_stale(ppage):
-            refresh_acceptance.append(ppage)
-    acc_files = [p.with_suffix("") / "acceptance.json" for p in refresh_acceptance]
+    root = config.wiki_root
+    if craft_tier is not None and craft_tier not in CRAFT_TIERS:
+        raise WikiError(f"craft_tier 必须为 gold、standard 或 legacy（收到: {craft_tier!r}）")
+    if journal_style is not None and (not isinstance(journal_style, str) or not journal_style.strip()):
+        raise WikiError("journal_style 必须为非空字符串")
 
-    with guarded(config, *touched, *acc_files):
-        write_page(tpage, meta, body)
-        for _, ppage, peer_meta, peer_body in peers:
-            write_page(ppage, peer_meta, peer_body)
-        for p in refresh_acceptance:
-            record_acceptance(config, p)
-        save(config, f"promote default template {canonical_id}")
+    with vault_write_lock(root):
+        invalidate_cache(root)
+        tpage = resolve_page_ref(root, template_id, expected_type="template")
+        if tpage is None:
+            raise WikiError(f"模板不存在: {template_id}")
+        meta, body = read_page(tpage)
+        if meta.get("status") == "archived":
+            raise WikiError(f"模板已归档，不能设为默认: {tpage.stem}")
+        canonical_id = str(meta.get("id") or tpage.stem)
+
+        raw_pm = meta.get("primary_method")
+        if not isinstance(raw_pm, str) or not raw_pm.strip():
+            raise WikiError(f"模板 {canonical_id} 缺少非空 primary_method，无法定位 Output Slot")
+        resolved_pm = resolve_page_ref(root, raw_pm.strip(), expected_type="method")
+        canonical_pm = resolved_pm.stem if resolved_pm is not None else raw_pm.strip()
+
+        chart_types = meta.get("chart_types")
+        if not isinstance(chart_types, list) or not chart_types or not str(chart_types[0]).strip():
+            raise WikiError(f"模板 {canonical_id} 缺少 chart_types[0]，无法定位 Output Slot")
+        primary_chart = str(chart_types[0]).strip()
+
+        if craft_tier is not None:
+            meta["craft_tier"] = craft_tier
+        if journal_style is not None:
+            meta["journal_style"] = journal_style.strip()
+
+        peers: list[tuple[str, Path, dict, str]] = []
+        tpl_dir = root / "templates"
+        if tpl_dir.is_dir():
+            for page in sorted(tpl_dir.glob("*.md")):
+                if page == tpage:
+                    continue
+                try:
+                    peer_meta, peer_body = read_page(page)
+                except WikiError:
+                    continue
+                if peer_meta.get("type") != "template" or peer_meta.get("status") == "archived":
+                    continue
+                peer_pm = str(peer_meta.get("primary_method") or "").strip()
+                if peer_pm:
+                    resolved_peer_pm = resolve_page_ref(root, peer_pm, expected_type="method")
+                    peer_pm = resolved_peer_pm.stem if resolved_peer_pm is not None else peer_pm
+                peer_cts = peer_meta.get("chart_types")
+                peer_ct0 = str(peer_cts[0]).strip() if isinstance(peer_cts, list) and peer_cts else ""
+                if peer_pm == canonical_pm and peer_ct0 == primary_chart:
+                    peers.append((str(peer_meta.get("id") or page.stem), page, peer_meta, peer_body))
+
+        demoted_ids: list[str] = []
+        touched = [tpage]
+        if peers:
+            if not str(meta.get("journal_style") or "").strip():
+                raise WikiError(f"模板 {canonical_id} 缺少非空 journal_style，请先补齐再设为默认")
+            missing_js = [pid for pid, _, peer_meta, _ in peers if not str(peer_meta.get("journal_style") or "").strip()]
+            if missing_js:
+                raise WikiError(
+                    f"同槽位模板缺少非空 journal_style，请先补齐再执行 promote-default: {', '.join(missing_js)}"
+                )
+            meta["style_tier"] = "default"
+            target_tags = meta.get("tags")
+            target_primary_tag = target_tags[0] if isinstance(target_tags, list) and target_tags else None
+            for pid, ppage, peer_meta, peer_body in peers:
+                peer_meta["style_tier"] = "variant"
+                if isinstance(target_primary_tag, str) and target_primary_tag.strip():
+                    peer_tags = peer_meta.get("tags")
+                    if not isinstance(peer_tags, list):
+                        peer_meta["tags"] = [target_primary_tag]
+                    elif target_primary_tag not in peer_tags:
+                        peer_tags.append(target_primary_tag)
+                demoted_ids.append(pid)
+                touched.append(ppage)
+        else:
+            meta["style_tier"] = "default"
+
+        refresh_acceptance: list[Path] = []
+        if meta.get("status") == "ready" and not acceptance_stale(tpage):
+            refresh_acceptance.append(tpage)
+        for _, ppage, peer_meta, _ in peers:
+            if peer_meta.get("status") == "ready" and not acceptance_stale(ppage):
+                refresh_acceptance.append(ppage)
+        acc_files = [p.with_suffix("") / "acceptance.json" for p in refresh_acceptance]
+
+        with guarded(config, *touched, *acc_files):
+            write_page(tpage, meta, body)
+            for _, ppage, peer_meta, peer_body in peers:
+                write_page(ppage, peer_meta, peer_body)
+            for p in refresh_acceptance:
+                record_acceptance(config, p)
+            save(config, f"promote default template {canonical_id}")
 
     return {
         "promoted": canonical_id,

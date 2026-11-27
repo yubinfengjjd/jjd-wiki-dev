@@ -63,6 +63,94 @@ def _is_exempt_panel_helper(filename: str) -> bool:
     return stem.startswith(("theme_", "compose_"))
 
 
+def panel_script_coverage_errors(
+    declared_scripts: set[str],
+    available_code_paths: set[str],
+) -> list[str]:
+    """Check that every non-helper `.R`/`.py` script under `code/panels/` is declared in `declared_scripts`."""
+    errors: list[str] = []
+    for rel in sorted(available_code_paths):
+        norm = rel.replace("\\", "/").lstrip("/")
+        if not norm.startswith("code/panels/"):
+            continue
+        parts = norm.split("/")
+        if "__pycache__" in parts:
+            continue
+        name = parts[-1]
+        if Path(name).suffix.lower() not in (".r", ".py"):
+            continue
+        if _is_exempt_panel_helper(name):
+            continue
+        if norm not in declared_scripts:
+            errors.append(
+                f"panel-manifest.yaml 未登账的孤儿面板脚本: {norm}"
+                "（请补充至 panel-manifest.yaml 或按共享辅件规范命名；磁盘扫描覆盖 .R/.py 脚本）"
+            )
+    return errors
+
+
+def candidate_panel_manifest_errors(
+    config: Config,
+    pdir: Path,
+    workflow_id: str,
+    planned_code_paths: set[str] | None = None,
+) -> list[str]:
+    """Validate existing workflow `panel-manifest.yaml` or workspace candidate against planned archival scripts."""
+    wf_manifest = config.wiki_root / "methods" / workflow_id / MANIFEST_FILENAME
+    if wf_manifest.is_file():
+        return panel_manifest_errors(config, workflow_id)
+    errors: list[str] = []
+    for cand in (pdir / "review" / MANIFEST_FILENAME, pdir / "src" / MANIFEST_FILENAME):
+        if not cand.is_file():
+            continue
+        try:
+            data = yaml.safe_load(cand.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            errors.append(f"候选 {cand.relative_to(pdir).as_posix()} 读取失败: {exc}")
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("panels"), list):
+            errors.append(f"候选 {cand.relative_to(pdir).as_posix()} 格式非法（缺少 panels 列表）")
+            continue
+        raw_schema = data.get("schema_version")
+        is_v2_plus = isinstance(raw_schema, int) and not isinstance(raw_schema, bool) and raw_schema >= 2
+        declared_scripts: set[str] = set()
+        for idx, item in enumerate(data["panels"]):
+            if not isinstance(item, dict):
+                continue
+            tier = item.get("evidence_tier")
+            is_excluded = isinstance(tier, str) and tier in EXCLUDED_EVIDENCE_TIERS
+            if not is_excluded and is_v2_plus:
+                sp = item.get("script_path")
+                if not _validate_nonempty_str(sp) or not _is_safe_relative_path(sp.strip()):
+                    errors.append(f"候选 panel-manifest.yaml panels[{idx}].script_path 缺失或不是安全的相对路径")
+                else:
+                    norm_sp = sp.strip()
+                    declared_scripts.add(norm_sp)
+                    if planned_code_paths is not None and norm_sp not in planned_code_paths:
+                        errors.append(
+                            f"候选 panel-manifest.yaml panels[{idx}].script_path 声明的脚本缺失或无法归档: {norm_sp}"
+                        )
+            if item.get("template_disposition") == "paper_variant":
+                tid = item.get("template_id")
+                if not _validate_nonempty_str(tid):
+                    errors.append(f"候选 panel-manifest panels[{idx}] paper_variant 缺少 template_id")
+                    continue
+                tpage = resolve_page_ref(config.wiki_root, tid.strip(), expected_type="template")
+                if tpage is None:
+                    errors.append(f"候选 panel-manifest panels[{idx}] 引用的 paper_variant 模板不存在: {tid}")
+                    continue
+                tmeta, _ = read_page(tpage)
+                if tmeta.get("status") != "ready":
+                    errors.append(
+                        f"候选 panel-manifest panels[{idx}] 引用的 paper_variant 模板尚未 ready: {tid}（当前 {tmeta.get('status')!r}），"
+                        f"请先完成 verify-template 并由作者 rwiki mark-ready {tid}"
+                    )
+        if is_v2_plus and planned_code_paths is not None:
+            errors.extend(panel_script_coverage_errors(declared_scripts, planned_code_paths))
+        break
+    return errors
+
+
 def normalize_figure_slug(label: str) -> str:
     """Map human figure labels like 'Fig. 1' / 'Supp. Fig. 3' to canonical slugs ('fig01', 'sfig03')."""
     text = (label or "").strip()
@@ -336,17 +424,12 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
     if is_v2_plus:
         panels_dir = asset_dir / "code" / "panels"
         if panels_dir.is_dir():
-            for script in sorted(panels_dir.rglob("*")):
-                if not script.is_file() or script.suffix.lower() not in (".r", ".py"):
-                    continue
-                if "__pycache__" in script.parts or _is_exempt_panel_helper(script.name):
-                    continue
-                rel = script.relative_to(asset_dir).as_posix()
-                if rel not in declared_scripts:
-                    errors.append(
-                        f"panel-manifest.yaml 未登账的孤儿面板脚本: {rel}"
-                        "（请补充至 panel-manifest.yaml 或按共享辅件规范命名）"
-                    )
+            disk_panel_paths = {
+                script.relative_to(asset_dir).as_posix()
+                for script in panels_dir.rglob("*")
+                if script.is_file()
+            }
+            errors.extend(panel_script_coverage_errors(declared_scripts, disk_panel_paths))
 
     gallery_entry = data.get("gallery_entry")
     if is_v2_plus and computed_panels and not _validate_nonempty_str(gallery_entry):

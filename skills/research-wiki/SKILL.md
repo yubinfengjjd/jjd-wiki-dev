@@ -31,7 +31,7 @@ description: Use when the author wants a template, figure or analysis method fro
 6. 打开图看一眼；没有看图能力就把目视检查写成待办。数据、脚本、成图都留在课题目录。
 7. 任务授权包含正式 Wiki 写入时才回写：`rwiki record-use <模板 id> --project <slug> --title … --output <png>`；只做了分析用 `record-method-use`。只记路径与判断。
 
-medfig-render、medpaper-pipeline 出图前先 `rwiki find`：有可用绘图模板（或历史归档模板）就给作者候选（含同图型不同顶刊风格），没有就照常出图。按列名或研究问题初筛也可用 `suggest` / `suggest-methods` / `suggest-pipeline` / `discover-methods`；课题步进卡用 `rwiki project {list,show,add-step}`，课题本地经验写 `<课题>\01_analysis\lessons.jsonl`。见 references/project-reuse.md、references/project-state.md。
+medfig-render、medpaper-pipeline 出图前先 `rwiki find`：有可用绘图模板（或历史归档模板）就给作者候选（含同图型不同顶刊风格），没有就照常出图。按列名或研究问题初筛也可用 `suggest` / `suggest-methods` / `suggest-pipeline` / `discover-methods`；查看方法或场景下游分支及步骤前置红线（`preconditions`）用 `rwiki next <方法或场景id>`；课题步进卡用 `rwiki project {list,show,add-step}`，课题本地经验写 `<课题>\01_analysis\lessons.jsonl`。见 references/project-reuse.md、references/project-state.md。
 
 ### 统一检索与轻量检出
 
@@ -93,6 +93,6 @@ medfig-render、medpaper-pipeline 出图前先 `rwiki find`：有可用绘图模
 - references/project-reuse.md、references/project-state.md：课题推荐、适配与课题状态层
 - references/llm-wiki-mode.md：LLM Wiki 模式、网页删除与预览、Obsidian
 - references/github-workflow.md：GitHub Flow、gh 子命令、风险档与门禁、env 段、CI 跳过范围
-- references/paper-workflow.md：文献复刻 8 阶段状态机与 Gate 1–4 门禁（`rwiki paper status --next` / `deps-check` / `approve` / `review-figure` / `publish --check-only`）、子代理任务卡（`rwiki pack --paper`）与课题只读路由（`rwiki flow route`）的 6 端统一契约 SSOT
+- references/paper-workflow.md：文献复刻 8 阶段状态机与 Gate 1–4 门禁（`rwiki paper status --next` / `deps-check` / `approve` / `review-figure` / `publish --check-only`，v2 面板与步骤清单双向核对 `.R`/`.py` 脚本覆盖）、子代理任务卡（`rwiki pack --paper`）与课题只读路由（`rwiki flow route`）的 6 端统一契约 SSOT
 - `paper-replication` 技能 & `rwiki paper`：文献复刻的视觉 1:1、Panel 覆盖、排除枚举、真实数据与前端实测规则见 `skills/paper-replication/SKILL.md`；命令与状态机契约以 `references/paper-workflow.md` 为 6 端 SSOT。
 

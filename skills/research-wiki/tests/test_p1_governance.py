@@ -519,3 +519,306 @@ def test_format_next_steps_preconditions():
         }],
     })
     assert "前置红线：红线甲；红线乙" in text
+
+
+# ---------- Round 2/2 QA Regression Tests ----------
+
+def test_first_publish_check_only_bidirectional_manifest_reconciliation(wiki_repo, tmp_path):
+    """BLOCKER: first-publish `check_publish_readiness` reconciles candidate v2 manifests
+    against planned archival `.R`/`.py` scripts before `wiki/methods/<wf>` exists."""
+    from dataclasses import replace
+    from rwiki.paper import _ensure_paper_scaffold, _paper_dir, _save_paper, check_publish_readiness
+
+    config, _, _ = wiki_repo
+    config = replace(config, sources_root=tmp_path / "sources")
+    pdir = _paper_dir(config, "demo-first-pub")
+    _ensure_paper_scaffold(pdir)
+    _save_paper(pdir, {
+        "schema_version": 2,
+        "paper_id": "demo-first-pub",
+        "title": "Demo First Publish",
+        "stage": "S7_WIKI_PUBLISH",
+        "gallery_entry": "demo-entry",
+    })
+    (pdir / "src" / "panels").mkdir(parents=True, exist_ok=True)
+    (pdir / "src" / "steps").mkdir(parents=True, exist_ok=True)
+    _seed_gallery(config, entry="demo-entry")
+
+    # Planned archival scripts: 2 panels (+2 exempt helpers) & 2 step scripts
+    (pdir / "src" / "panels" / "fig01_a.R").write_text("# panel A\n", encoding="utf-8")
+    (pdir / "src" / "panels" / "fig02_orphan.R").write_text("# orphan panel\n", encoding="utf-8")
+    (pdir / "src" / "panels" / "_panel_common.R").write_text("# shared helper\n", encoding="utf-8")
+    (pdir / "src" / "panels" / "theme_pub.R").write_text("# theme helper\n", encoding="utf-8")
+    (pdir / "src" / "steps" / "01_load.R").write_text("# step 1\n", encoding="utf-8")
+    (pdir / "src" / "02_orphan.py").write_text("# orphan step\n", encoding="utf-8")
+
+    # Candidate manifests intentionally miss orphan scripts AND declare missing scripts
+    _panel_manifest(
+        pdir / "review",
+        [
+            _computed_panel("code/panels/fig01_a.R"),
+            {**_computed_panel("code/panels/fig99_missing.R"), "panel_key": "fig01/B", "panel_letter": "B"},
+        ],
+        gallery_entry="demo-entry",
+    )
+    _method_manifest(
+        pdir / "review",
+        "demo-first-pub-workflow",
+        [
+            _step("s01", "code/steps/01_load.R"),
+            _step("s02", "code/09_missing.R"),
+        ],
+        schema_version=2,
+    )
+
+    # Target wiki workflow dir does NOT exist yet (first publish)
+    assert not (config.wiki_root / "methods" / "demo-first-pub-workflow").exists()
+
+    report = check_publish_readiness(
+        config, "demo-first-pub",
+        workflow_id="demo-first-pub-workflow", title="首发文献复刻工作流",
+    )
+    errors = report["errors"]
+    assert any("code/panels/fig02_orphan.R" in b and "孤儿面板脚本" in b for b in errors)
+    assert any("code/panels/fig99_missing.R" in b for b in errors)
+    assert any("code/02_orphan.py" in b and "孤儿分析步骤脚本" in b for b in errors)
+    assert any("code/09_missing.R" in b for b in errors)
+    assert not any("_panel_common.R" in b or "theme_pub.R" in b for b in errors)
+
+    # Now fix both candidate manifests to match all planned scripts exactly
+    _panel_manifest(
+        pdir / "review",
+        [
+            _computed_panel("code/panels/fig01_a.R"),
+            {**_computed_panel("code/panels/fig02_orphan.R"), "panel_key": "fig01/B", "panel_letter": "B"},
+        ],
+        gallery_entry="demo-entry",
+    )
+    _method_manifest(
+        pdir / "review",
+        "demo-first-pub-workflow",
+        [
+            _step("s01", "code/steps/01_load.R"),
+            _step("s02", "code/02_orphan.py"),
+        ],
+        schema_version=2,
+    )
+    report_clean = check_publish_readiness(
+        config, "demo-first-pub",
+        workflow_id="demo-first-pub-workflow", title="首发文献复刻工作流",
+    )
+    manifest_errors = [
+        b for b in report_clean["errors"]
+        if "panel-manifest" in b or "method-manifest" in b or "孤儿" in b or "script_path" in b
+    ]
+    assert manifest_errors == []
+
+    # Legacy v1 method-manifest skips reverse orphan step scan on first publish too
+    _method_manifest(
+        pdir / "review",
+        "demo-first-pub-workflow",
+        [_step("s01", "code/steps/01_load.R")],
+        schema_version=1,
+    )
+    report_v1 = check_publish_readiness(
+        config, "demo-first-pub",
+        workflow_id="demo-first-pub-workflow", title="首发文献复刻工作流",
+    )
+    assert not any("code/02_orphan.py" in b for b in report_v1["errors"])
+
+
+def test_promote_default_reads_fresh_inside_lock_and_rolls_back_on_error(wiki_repo, monkeypatch):
+    """MAJOR: promote-default reads target/peers inside vault_write_lock (preserving concurrent
+    edits to author blocks) and rolls back pages + catalog on failure."""
+    import threading
+    import time
+    from rwiki.store import vault_write_lock
+
+    config, _, _ = wiki_repo
+    root = config.wiki_root
+    _write_taxonomy(config)
+    _write_method(root)
+    _write_chart_type(root)
+    _write_template(root, "tpl-old", style_tier="default", journal_style="js-old", tags=["single-cell"])
+    _write_template(root, "tpl-new", style_tier="variant", journal_style="js-new", tags=["single-cell"])
+    write_catalog(config)
+
+    # Part A: Concurrent writer edits tpl-old author block while holding vault_write_lock
+    lock_acquired = threading.Event()
+    errors_in_thread: list[BaseException] = []
+
+    def _concurrent_author_edit():
+        try:
+            with vault_write_lock(root):
+                lock_acquired.set()
+                time.sleep(0.08)
+                old_path = root / "templates" / "tpl-old.md"
+                meta, body = read_page(old_path)
+                updated_body = body.replace(
+                    "<!-- user:start -->\n<!-- user:end -->",
+                    "<!-- user:start -->\n并发作者备注必须保留\n<!-- user:end -->",
+                )
+                write_page(old_path, meta, updated_body)
+        except BaseException as exc:  # pragma: no cover
+            errors_in_thread.append(exc)
+
+    t = threading.Thread(target=_concurrent_author_edit)
+    t.start()
+    assert lock_acquired.wait(timeout=2.0)
+    res = promote_default_template(config, "tpl-new", craft_tier="gold")
+    t.join(timeout=5.0)
+    assert errors_in_thread == []
+    assert res["promoted"] == "tpl-new" and res["demoted"] == ["tpl-old"]
+    old_meta, old_body = read_page(root / "templates" / "tpl-old.md")
+    assert old_meta["style_tier"] == "variant"
+    assert "并发作者备注必须保留" in old_body
+
+    # Part B: Simulated failure inside save triggers full rollback of pages & catalog
+    old_bytes = (root / "templates" / "tpl-old.md").read_bytes()
+    new_bytes = (root / "templates" / "tpl-new.md").read_bytes()
+    cat_bytes = (root / CATALOG).read_bytes()
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated save failure")
+
+    monkeypatch.setattr("rwiki.curation_workflow.save", _boom)
+    with pytest.raises(RuntimeError, match="simulated save failure"):
+        promote_default_template(config, "tpl-old", craft_tier="standard")
+
+    assert (root / "templates" / "tpl-old.md").read_bytes() == old_bytes
+    assert (root / "templates" / "tpl-new.md").read_bytes() == new_bytes
+    assert (root / CATALOG).read_bytes() == cat_bytes
+
+
+def test_flow_route_analyze_preconditions_isolated_across_scenarios(wiki_repo, monkeypatch):
+    """MAJOR: preconditions are scoped to intent-matched scenarios and never bleed across
+    unrelated scenarios sharing a broad method_id."""
+    config, _, _ = wiki_repo
+    root = config.wiki_root
+    _write_method(root, mid="set-intersection-and-group-stats", title="集合交集与组间统计")
+    (root / "scenarios").mkdir(exist_ok=True)
+    write_page(root / "scenarios" / "group-comparison.md", _scenario_meta(
+        [{"step": 1, "id": "dist", "title": "组间分布诊断", "method_id": "set-intersection-and-group-stats",
+          "preconditions": ["小样本严禁只画均值柱状图"]}],
+        id="group-comparison", title="组间比较", keywords=["组间比较", "箱线图"],
+        summary="两组或多组连续指标分布与差异展示",
+    ), BODY)
+    write_page(root / "scenarios" / "correlation.md", _scenario_meta(
+        [{"step": 1, "id": "corr", "title": "连续变量相关性检验", "method_id": "set-intersection-and-group-stats",
+          "preconditions": ["相关性不等于因果调控"]}],
+        id="correlation", title="相关性分析", keywords=["相关性", "共表达"],
+        summary="变量两两相关与共表达网络",
+    ), BODY)
+
+    monkeypatch.setattr(agent_flow_mod, "suggest_methods", lambda *a, **k: [{
+        "id": "set-intersection-and-group-stats", "title": "集合交集与组间统计",
+        "page": "methods/set-intersection-and-group-stats.md",
+        "status": "ready", "score": 1.0, "reasons": [], "applicable": "",
+        "not_applicable": "", "inputs": [], "outputs": [], "implementations": [],
+    }])
+    monkeypatch.setattr(agent_flow_mod, "discover_methods", lambda *a, **k: {"candidates": []})
+    monkeypatch.setattr(agent_flow_mod, "replay_available", lambda *a, **k: False)
+
+    res_gc = agent_flow_mod.route_flow(config, mode="analyze", intent="组间比较")
+    assert res_gc["verified_candidates"][0]["preconditions"] == ["小样本严禁只画均值柱状图"]
+    assert {e["scenario"] for e in res_gc["scenario_preconditions"]} == {"group-comparison"}
+
+    res_cor = agent_flow_mod.route_flow(config, mode="analyze", intent="相关性分析")
+    assert res_cor["verified_candidates"][0]["preconditions"] == ["相关性不等于因果调控"]
+    assert {e["scenario"] for e in res_cor["scenario_preconditions"]} == {"correlation"}
+
+
+def test_pack_explicit_scenario_all_steps_and_budget_truncation(wiki_repo):
+    """MAJOR: explicit `--scenario` keeps all steps under sufficient budget (no hard [:3] cap),
+    and reports omitted step count explicitly when budget-truncated."""
+    config, _, _ = wiki_repo
+    root = config.wiki_root
+    _write_method(root)
+    (root / "scenarios").mkdir(exist_ok=True)
+    steps = [
+        {"step": idx, "id": f"s{idx}", "title": f"阶段步骤{idx}·临床队列评估与验证", "method_id": "test-m",
+         "when": f"进入第 {idx} 步临床预测与多队列验证分析场景时的触发说明、样本核对与前置核验要求",
+         "preconditions": [
+             f"红线要求{idx}：必须先核验第{idx}步数据完整性、随访时间单位一致与独立观测单位",
+             f"红线补充{idx}：训练折拟合与外部队列验证必须严格隔离并报告置信区间",
+         ]}
+        for idx in range(1, 5)
+    ]
+    write_page(root / "scenarios" / "four-step-flow.md", _scenario_meta(steps, id="four-step-flow", title="四步生存流程"), BODY)
+
+    pack_full = build_context_pack(config, scenario_id="four-step-flow", max_chars=4000)
+    for idx in range(1, 5):
+        assert f"阶段步骤{idx}" in pack_full["markdown"]
+        assert f"红线要求{idx}" in pack_full["markdown"]
+    assert len(pack_full["scenario_preconditions"]) == 4
+    assert "省略其余" not in pack_full["markdown"]
+
+    pack_tight = build_context_pack(config, scenario_id="four-step-flow", max_chars=650)
+    assert pack_tight["truncated"] is True
+    assert len(pack_tight["markdown"]) <= 650
+    assert "省略其余" in pack_tight["markdown"]
+    assert 1 <= len(pack_tight["scenario_preconditions"]) < 4
+    for entry in pack_tight["scenario_preconditions"]:
+        assert entry["preconditions"][0] in pack_tight["markdown"]
+
+
+def test_next_scenario_surfaces_step_preconditions(wiki_repo):
+    """MAJOR: `rwiki next <scenario>` surfaces scenario step preconditions cleanly."""
+    from rwiki.suggest import suggest_next_steps
+
+    config, _, _ = wiki_repo
+    root = config.wiki_root
+    _write_method(root)
+    (root / "scenarios").mkdir(exist_ok=True)
+    write_page(root / "scenarios" / "demo-flow.md", _scenario_meta([
+        {"step": 1, "id": "s1", "title": "装载校验", "method_id": "test-m",
+         "preconditions": ["必须先核对样本独立性"]},
+    ]), BODY)
+
+    data = suggest_next_steps(config, "demo-flow")
+    branches = data["curated_branches"]
+    assert len(branches) == 1
+    assert branches[0]["preconditions"] == ["必须先核对样本独立性"]
+    rendered = format_next_steps(data)
+    assert "前置红线：必须先核对样本独立性" in rendered
+
+
+def test_lint_validates_scenario_step_interfaces_not_requires(wiki_repo):
+    """MAJOR: `lint` validates scenario step `interface`/`inputs`/`outputs` against `wiki/interfaces/`,
+    catching inverted slugs while leaving project-input tokens in `requires` untouched."""
+    config, _, _ = wiki_repo
+    root = config.wiki_root
+    _write_taxonomy(config)
+    (root / "interfaces").mkdir(exist_ok=True)
+    write_page(root / "interfaces" / "pseudotime-trajectory-table.md", {
+        "type": "interface", "slug": "pseudotime-trajectory-table",
+        "title": "拟时序轨迹表", "columns": {"cell_id": "细胞 ID"},
+    }, BODY)
+    (root / "scenarios").mkdir(exist_ok=True)
+    sp = root / "scenarios" / "iface-check.md"
+    write_page(sp, _scenario_meta([
+        {
+            "step": 1, "id": "s1", "title": "轨迹推断",
+            "requires": ["visium-spatial-object"],
+            "inputs": [],
+            "outputs": ["trajectory-pseudotime-table"],
+            "interface": "trajectory-pseudotime-table",
+        },
+    ], id="iface-check", title="接口检查场景"), BODY)
+
+    errors = [line for line in lint(config) if line.startswith("ERROR ")]
+    assert any("steps[0].interface 引用的接口页不存在: trajectory-pseudotime-table" in e for e in errors)
+    assert any("steps[0].outputs 引用的接口页不存在: trajectory-pseudotime-table" in e for e in errors)
+    assert not any("visium-spatial-object" in e for e in errors)
+
+    write_page(sp, _scenario_meta([
+        {
+            "step": 1, "id": "s1", "title": "轨迹推断",
+            "requires": ["visium-spatial-object"],
+            "inputs": [],
+            "outputs": ["pseudotime-trajectory-table"],
+            "interface": "pseudotime-trajectory-table",
+        },
+    ], id="iface-check", title="接口检查场景"), BODY)
+    errors_after = [line for line in lint(config) if line.startswith("ERROR ")]
+    assert not any("iface-check.md" in e and ("interface" in e or "outputs" in e) for e in errors_after)

@@ -59,6 +59,77 @@ def _is_exempt_step_helper(filename: str) -> bool:
     return stem.startswith(("theme_", "compose_"))
 
 
+def method_script_coverage_errors(
+    declared_step_scripts: set[str],
+    available_code_paths: set[str],
+) -> list[str]:
+    """Check that every non-helper `.R`/`.py` step script under `code/steps/` or `code/NN_*.{R,py}` is declared."""
+    disk_step_scripts: set[str] = set()
+    for rel in available_code_paths:
+        norm = rel.replace("\\", "/").lstrip("/")
+        parts = norm.split("/")
+        if len(parts) < 2 or parts[0] != "code" or "__pycache__" in parts:
+            continue
+        name = parts[-1]
+        if _is_exempt_step_helper(name):
+            continue
+        if len(parts) >= 3 and parts[1] == "steps":
+            if Path(name).suffix.lower() in (".r", ".py"):
+                disk_step_scripts.add(norm)
+        elif len(parts) == 2 and _NUMBERED_STEP_SCRIPT_RE.match(name):
+            disk_step_scripts.add(norm)
+    return [
+        f"method-manifest.yaml 未登账的孤儿分析步骤脚本: {rel}"
+        "（请补充至 method-manifest.yaml steps[].script_path；磁盘扫描覆盖 .R/.py 脚本）"
+        for rel in sorted(disk_step_scripts - declared_step_scripts)
+    ]
+
+
+def candidate_method_manifest_errors(
+    config: Config,
+    pdir: Path,
+    workflow_id: str,
+    planned_code_paths: set[str] | None = None,
+) -> list[str]:
+    """Validate existing workflow `method-manifest.yaml` or workspace candidate against planned archival scripts."""
+    wf_manifest = config.wiki_root / "methods" / workflow_id / METHOD_MANIFEST_FILENAME
+    if wf_manifest.is_file():
+        return method_manifest_errors(config, workflow_id)
+    errors: list[str] = []
+    for cand in (pdir / "review" / METHOD_MANIFEST_FILENAME, pdir / "src" / METHOD_MANIFEST_FILENAME):
+        if not cand.is_file():
+            continue
+        try:
+            data = yaml.safe_load(cand.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            errors.append(f"候选 {cand.relative_to(pdir).as_posix()} 读取失败: {exc}")
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("steps"), list):
+            errors.append(f"候选 {cand.relative_to(pdir).as_posix()} 格式非法（缺少 steps 列表）")
+            continue
+        raw_schema = data.get("schema_version")
+        is_v2_plus = isinstance(raw_schema, int) and not isinstance(raw_schema, bool) and raw_schema >= 2
+        if is_v2_plus:
+            declared_step_scripts: set[str] = set()
+            for idx, step in enumerate(data["steps"]):
+                if not isinstance(step, dict):
+                    continue
+                sp = step.get("script_path")
+                if not _validate_nonempty_str(sp) or not _is_safe_relative_path(sp.strip()):
+                    errors.append(f"候选 method-manifest.yaml steps[{idx}].script_path 缺失或不是安全的相对路径")
+                else:
+                    norm_sp = sp.strip()
+                    declared_step_scripts.add(norm_sp)
+                    if planned_code_paths is not None and norm_sp not in planned_code_paths:
+                        errors.append(
+                            f"候选 method-manifest.yaml steps[{idx}].script_path 声明的脚本缺失或无法归档: {norm_sp}"
+                        )
+            if planned_code_paths is not None:
+                errors.extend(method_script_coverage_errors(declared_step_scripts, planned_code_paths))
+        break
+    return errors
+
+
 def _panel_manifest_requires_method_manifest(asset_dir: Path) -> bool:
     panel_path = asset_dir / PANEL_MANIFEST_FILENAME
     if not panel_path.is_file():
@@ -258,30 +329,21 @@ def method_manifest_errors(config: Config, method_path: Path | str) -> list[str]
                 errors.append(f"{prefix} method_disposition=paper_specific_only 时必须声明非空字符串 disposition_note")
 
     if is_v2_plus:
-        disk_step_scripts: set[str] = set()
         code_dir = asset_dir / "code"
+        available_code_paths: set[str] = set()
         steps_dir = code_dir / "steps"
         if steps_dir.is_dir():
-            for script in steps_dir.rglob("*"):
-                if (
-                    script.is_file()
-                    and script.suffix.lower() in (".r", ".py")
-                    and "__pycache__" not in script.parts
-                    and not _is_exempt_step_helper(script.name)
-                ):
-                    disk_step_scripts.add(script.relative_to(asset_dir).as_posix())
-        if code_dir.is_dir():
-            for script in sorted(code_dir.iterdir()):
-                if (
-                    script.is_file()
-                    and _NUMBERED_STEP_SCRIPT_RE.match(script.name)
-                    and not _is_exempt_step_helper(script.name)
-                ):
-                    disk_step_scripts.add(script.relative_to(asset_dir).as_posix())
-        for rel in sorted(disk_step_scripts - declared_step_scripts):
-            errors.append(
-                f"method-manifest.yaml 未登账的孤儿分析步骤脚本: {rel}"
-                "（请补充至 method-manifest.yaml steps[].script_path）"
+            available_code_paths.update(
+                script.relative_to(asset_dir).as_posix()
+                for script in steps_dir.rglob("*")
+                if script.is_file()
             )
+        if code_dir.is_dir():
+            available_code_paths.update(
+                script.relative_to(asset_dir).as_posix()
+                for script in code_dir.iterdir()
+                if script.is_file()
+            )
+        errors.extend(method_script_coverage_errors(declared_step_scripts, available_code_paths))
 
     return errors

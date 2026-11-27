@@ -112,6 +112,24 @@ def _scenario_topology_errors(root: Path, meta: dict) -> list[str]:
                 errors.append(f"steps[{idx}].subtree 必须为字符串")
             elif sub.strip() and resolve_page_ref(root, sub.strip(), expected_type="scenario") is None:
                 errors.append(f"steps[{idx}].subtree 引用的场景页不存在: {sub}")
+        raw_iface = step.get("interface")
+        if raw_iface is not None:
+            if not isinstance(raw_iface, str):
+                errors.append(f"steps[{idx}].interface 必须为字符串")
+            elif raw_iface.strip() and resolve_page_ref(root, raw_iface.strip(), expected_type="interface") is None:
+                errors.append(f"steps[{idx}].interface 引用的接口页不存在: {raw_iface}")
+        for io_key in ("inputs", "outputs"):
+            raw_io = step.get(io_key)
+            if raw_io is None:
+                continue
+            if not isinstance(raw_io, list):
+                errors.append(f"steps[{idx}].{io_key} 必须为字符串列表")
+                continue
+            for item in raw_io:
+                if not isinstance(item, str) or not item.strip():
+                    errors.append(f"steps[{idx}].{io_key} 包含空接口 ID")
+                elif resolve_page_ref(root, item.strip(), expected_type="interface") is None:
+                    errors.append(f"steps[{idx}].{io_key} 引用的接口页不存在: {item}")
         has_explicit_next = ("next" in step) or ("next_steps" in step)
         for key in ("next", "next_steps"):
             if key not in step or step[key] is None:

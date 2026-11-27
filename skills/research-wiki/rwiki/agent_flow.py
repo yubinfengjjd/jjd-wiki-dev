@@ -619,7 +619,7 @@ def _evidence_state_for_page(config: Config, page: Path, prof: str, *, verified_
 
 
 def _intent_tokens(intent: str) -> set[str]:
-    return {tok for tok in re.findall(r"[a-z0-9]+|[一-鿿]+", (intent or "").casefold()) if len(tok) >= 2}
+    return {tok for tok in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", (intent or "").casefold()) if len(tok) >= 2}
 
 
 def _collect_scenario_preconditions(
@@ -627,15 +627,30 @@ def _collect_scenario_preconditions(
     candidate_method_ids: list[str],
     intent: str,
 ) -> tuple[dict[str, list[str]], list[dict[str, Any]]]:
-    """Collect `scenarios/*.md` `steps[].preconditions` matching candidates or intent tokens."""
+    """Collect `scenarios/*.md` `steps[].preconditions` scoped to intent-matched scenarios.
+
+    When one or more scenarios match `intent` (by title/keywords/summary/step), preconditions
+    are strictly scoped to those relevant scenarios so unrelated scenarios sharing a broad
+    `method_id` never bleed across topics. Falls back to `candidate_method_ids` matching only
+    when no scenario matches `intent`.
+    """
     candidate_set = {str(mid) for mid in candidate_method_ids if mid}
+    intent_cf = (intent or "").casefold().strip()
     tokens = _intent_tokens(intent)
-    by_method: dict[str, list[str]] = {}
-    direct_entries: list[dict[str, Any]] = []
-    intent_entries: list[dict[str, Any]] = []
+    relevant_by_method: dict[str, list[str]] = {}
+    relevant_direct: list[dict[str, Any]] = []
+    relevant_other: list[dict[str, Any]] = []
+    fallback_by_method: dict[str, list[str]] = {}
+    fallback_entries: list[dict[str, Any]] = []
 
     def _haystack(*parts: Any) -> str:
         return " ".join(str(p) for p in parts if p).casefold()
+
+    def _add_by_method(target: dict[str, list[str]], mid: str, items: list[str]) -> None:
+        bucket = target.setdefault(mid, [])
+        for item in items:
+            if item not in bucket:
+                bucket.append(item)
 
     for spath, smeta in readable_pages(config.wiki_root):
         if smeta.get("type") != "scenario" or smeta.get("status") == "archived":
@@ -643,10 +658,22 @@ def _collect_scenario_preconditions(
         steps = smeta.get("steps")
         if not isinstance(steps, list):
             continue
+        scenario_terms = [
+            str(term).strip().casefold()
+            for term in [spath.stem, smeta.get("title"), *(smeta.get("keywords") or [])]
+            if isinstance(term, str) and len(term.strip()) >= 2
+        ]
         scenario_text = _haystack(
-            smeta.get("title"), smeta.get("summary"),
-            " ".join(smeta.get("keywords") or []), " ".join(smeta.get("tags") or []),
+            spath.stem, smeta.get("title"), smeta.get("summary"),
+            " ".join(smeta.get("keywords") or []),
         )
+        scenario_hit = bool(tokens) and (
+            any(tok in scenario_text for tok in tokens)
+            or any(term in intent_cf for term in scenario_terms)
+        )
+
+        step_rows: list[tuple[dict[str, Any], str | None, list[str], bool, bool]] = []
+        any_step_hit = False
         for st in steps:
             if not isinstance(st, dict):
                 continue
@@ -662,17 +689,16 @@ def _collect_scenario_preconditions(
                 mpage = resolve_page_ref(config.wiki_root, raw_mid.strip(), expected_type="method")
                 canonical_mid = mpage.stem if mpage is not None else raw_mid.strip()
             direct = canonical_mid is not None and canonical_mid in candidate_set
-            intent_hit = bool(tokens) and (
-                any(tok in scenario_text for tok in tokens)
-                or any(tok in _haystack(st.get("title")) for tok in tokens)
-            )
-            if not direct and not intent_hit:
-                continue
-            if direct:
-                bucket = by_method.setdefault(canonical_mid, [])
-                for item in clean_pre:
-                    if item not in bucket:
-                        bucket.append(item)
+            step_text = _haystack(st.get("id"), st.get("title"), st.get("when"))
+            step_hit = bool(tokens) and any(tok in step_text for tok in tokens)
+            if step_hit:
+                any_step_hit = True
+            step_rows.append((st, canonical_mid, clean_pre, direct, step_hit))
+
+        if not step_rows:
+            continue
+        scenario_relevant = scenario_hit or any_step_hit
+        for st, canonical_mid, clean_pre, direct, step_hit in step_rows:
             entry = {
                 "scenario": spath.stem,
                 "scenario_title": smeta.get("title") or spath.stem,
@@ -681,10 +707,20 @@ def _collect_scenario_preconditions(
                 "method_id": canonical_mid,
                 "preconditions": clean_pre,
             }
-            (direct_entries if direct else intent_entries).append(entry)
+            if scenario_relevant:
+                if scenario_hit or step_hit:
+                    if direct and canonical_mid:
+                        _add_by_method(relevant_by_method, canonical_mid, clean_pre)
+                        relevant_direct.append(entry)
+                    else:
+                        relevant_other.append(entry)
+            elif direct and canonical_mid:
+                _add_by_method(fallback_by_method, canonical_mid, clean_pre)
+                fallback_entries.append(entry)
 
-    matched_entries = (direct_entries + intent_entries)[:8]
-    return by_method, matched_entries
+    if relevant_direct or relevant_other:
+        return relevant_by_method, (relevant_direct + relevant_other)[:8]
+    return fallback_by_method, fallback_entries[:8]
 
 
 def _route_analyze(

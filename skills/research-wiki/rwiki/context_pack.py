@@ -471,12 +471,13 @@ def build_context_pack(
                         step_num=s.get("step"),
                     )
                 ]
-                chosen = matched[:4] if stage_query else steps[:3]
-                block = [f"## 决策树：`scenarios/{spage.stem}` · {_compact(_sanitize_text(smeta.get('title', spage.stem)), 80)}"]
+                chosen = (matched if stage_query else steps) if scenario_is_explicit else (matched[:4] if stage_query else steps[:3])
+                heading_lines = [f"## 决策树：`scenarios/{spage.stem}` · {_compact(_sanitize_text(smeta.get('title', spage.stem)), 80)}"]
                 if smeta.get("summary"):
-                    block.append(f"- 摘要：{_compact(_sanitize_text(smeta['summary']), 220)}")
+                    heading_lines.append(f"- 摘要：{_compact(_sanitize_text(smeta['summary']), 220)}")
                 if stage_query and not chosen:
-                    block.append(f"- （未命中匹配阶段 `{stage_query}` 的决策树步骤）")
+                    heading_lines.append(f"- （未命中匹配阶段 `{stage_query}` 的决策树步骤）")
+                step_records: list[dict[str, Any]] = []
                 for st in chosen:
                     mid = str(st.get("method_id") or "").strip()
                     if mid:
@@ -498,32 +499,48 @@ def build_context_pack(
                     pre_items = [_sanitize_text(str(p)) for p in raw_pre if isinstance(p, str) and p.strip()]
                     safe_mid = _sanitize_text(mid) if mid else "-"
                     safe_st_title = _sanitize_text(str(st.get("title") or st.get("id") or ""))
-                    block.append(f"- **Step {st.get('step', '?')} · {safe_st_title}** (`method: {safe_mid}`)")
+                    st_lines = [f"- **Step {st.get('step', '?')} · {safe_st_title}** (`method: {safe_mid}`)"]
                     if st.get("when"):
-                        block.append(f"  - 触发：{_compact(_sanitize_text(st['when']), 150)}")
+                        st_lines.append(f"  - 触发：{_compact(_sanitize_text(st['when']), 150)}")
                     if reqs:
-                        block.append(f"  - 上游前提：`{reqs}`")
+                        st_lines.append(f"  - 上游前提：`{reqs}`")
+                    pre_entry = None
                     if pre_items:
-                        block.append(
+                        st_lines.append(
                             f"  - 前置红线（Preconditions）：{'；'.join(_compact(p, 160) for p in pre_items[:4])}"
                         )
-                        scenario_preconditions.append({
+                        pre_entry = {
                             "scenario": spage.stem,
                             "step_id": str(st.get("id") or st.get("step") or ""),
                             "step_title": safe_st_title,
                             "preconditions": pre_items,
-                        })
+                        }
                     if tpls:
-                        block.append(f"  - 关联资产：`{tpls}`")
+                        st_lines.append(f"  - 关联资产：`{tpls}`")
                     if nxts:
-                        block.append(f"  - 后续分支：`{nxts}`")
-                candidate_sections.append({
-                    "id": "scenario",
-                    "priority": 2 if scenario_is_explicit else 3,
-                    "mandatory": scenario_is_explicit,
-                    "text": "\n".join(block),
-                    "meta": {"scenario": spage.stem},
-                })
+                        st_lines.append(f"  - 后续分支：`{nxts}`")
+                    step_records.append({
+                        "step_id": str(st.get("id") or st.get("step") or ""),
+                        "precondition_entry": pre_entry,
+                        "text": "\n".join(st_lines),
+                    })
+                if step_records:
+                    candidate_sections.append({
+                        "id": "scenario",
+                        "priority": 2 if scenario_is_explicit else 3,
+                        "mandatory": scenario_is_explicit,
+                        "heading": "\n".join(heading_lines),
+                        "records": step_records,
+                        "meta": {"scenario": spage.stem},
+                    })
+                else:
+                    candidate_sections.append({
+                        "id": "scenario",
+                        "priority": 2 if scenario_is_explicit else 3,
+                        "mandatory": scenario_is_explicit,
+                        "text": "\n".join(heading_lines),
+                        "meta": {"scenario": spage.stem},
+                    })
 
         # L3: Only fall back to project-wide methods when NO stage filter was requested!
         if not target_methods and fallback_project_methods and not stage_query:
@@ -792,6 +809,9 @@ def build_context_pack(
                     included["project"] = sec["meta"]["project"]
                 elif sid == "scenario":
                     included["scenario"] = sec["meta"]["scenario"]
+                    for rec in sec.get("records") or []:
+                        if rec.get("precondition_entry"):
+                            scenario_preconditions.append(rec["precondition_entry"])
                 elif sid == "methods":
                     for rec in sec["records"]:
                         included["methods"].append(rec["method_id"])
@@ -834,6 +854,10 @@ def build_context_pack(
                                     for tid in first_rec["templates"]:
                                         if tid in snippet:
                                             included["templates"].append(tid)
+                                elif sid == "scenario":
+                                    included["scenario"] = sec["meta"]["scenario"]
+                                    if first_rec.get("precondition_entry") and "前置红线" in snippet:
+                                        scenario_preconditions.append(first_rec["precondition_entry"])
                                 elif sid == "local_project" and first_rec["kind"] == "lesson":
                                     visible_local_lessons += 1
                                 continue
@@ -843,6 +867,7 @@ def build_context_pack(
                     sec_lines = [heading]
                     sec_used = needed_hdr
                     added_any = False
+                    kept_scenario_recs: list[dict[str, Any]] = []
                     for r_idx, rec in enumerate(recs):
                         r_text = rec["text"]
                         add_len = 1 + len(r_text)
@@ -855,6 +880,11 @@ def build_context_pack(
                                 included["templates"].extend(rec["templates"])
                             elif sid == "interfaces":
                                 included["interfaces"].append(rec["interface_id"])
+                            elif sid == "scenario":
+                                included["scenario"] = sec["meta"]["scenario"]
+                                kept_scenario_recs.append(rec)
+                                if rec.get("precondition_entry"):
+                                    scenario_preconditions.append(rec["precondition_entry"])
                             elif sid == "local_project" and rec["kind"] == "lesson":
                                 visible_local_lessons += 1
                         else:
@@ -873,9 +903,30 @@ def build_context_pack(
                                             for tid in rec["templates"]:
                                                 if tid in snippet:
                                                     included["templates"].append(tid)
+                                        elif sid == "scenario":
+                                            included["scenario"] = sec["meta"]["scenario"]
+                                            kept_scenario_recs.append(rec)
+                                            if rec.get("precondition_entry") and "前置红线" in snippet:
+                                                scenario_preconditions.append(rec["precondition_entry"])
                                         elif sid == "local_project" and rec["kind"] == "lesson":
                                             visible_local_lessons += 1
                             break
+                    # When a scenario section had to omit steps due to budget, add an explicit omission notice
+                    if sid == "scenario" and added_any and len(kept_scenario_recs) < len(recs):
+                        sc_slug = sec["meta"]["scenario"]
+                        omitted_steps = len(recs) - len(kept_scenario_recs)
+                        note = f"- （因字符预算受限，省略其余 {omitted_steps} 个步骤；完整步骤请用 rwiki show {sc_slug}）"
+                        while sec_used + 1 + len(note) > _rem() and len(kept_scenario_recs) > 1:
+                            dropped = kept_scenario_recs.pop()
+                            popped_line = sec_lines.pop()
+                            sec_used -= 1 + len(popped_line)
+                            if dropped.get("precondition_entry") and dropped["precondition_entry"] in scenario_preconditions:
+                                scenario_preconditions.remove(dropped["precondition_entry"])
+                            omitted_steps = len(recs) - len(kept_scenario_recs)
+                            note = f"- （因字符预算受限，省略其余 {omitted_steps} 个步骤；完整步骤请用 rwiki show {sc_slug}）"
+                        if sec_used + 1 + len(note) <= _rem():
+                            sec_lines.append(note)
+                            sec_used += 1 + len(note)
                     # Drop orphan lessons heading if zero lessons fit
                     if sid == "local_project" and sec_lines and sec_lines[-1] == "### 已确认经验（accepted lessons）":
                         sec_lines.pop()
@@ -946,6 +997,7 @@ def build_context_pack(
             included["project"] = None
         if included["scenario"] and f"scenarios/{included['scenario']}" not in body_md:
             included["scenario"] = None
+            scenario_preconditions = []
         if included["paper"] and f"papers/{included['paper']}" not in body_md:
             included["paper"] = None
         included["local_lessons_count"] = visible_local_lessons

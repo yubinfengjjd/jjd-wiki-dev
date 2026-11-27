@@ -27,8 +27,8 @@ from .method_implementations import implementation_status
 from .method_verify import _assert_no_reparse_in_chain, _sanitize_text
 from .naming import title_hygiene_issues, validate_new_id
 from .pages import read_page, write_page
-from .method_manifest import method_manifest_errors
-from .panel_manifest import panel_manifest_errors
+from .method_manifest import candidate_method_manifest_errors
+from .panel_manifest import candidate_panel_manifest_errors
 from .paper_panels import (
     PAPER_SCAFFOLD_DIRS,
     _FIG_SCRIPT_EXTS,
@@ -1623,43 +1623,44 @@ def _src_hygiene_errors(pdir: Path) -> list[str]:
     return errors
 
 
-def _candidate_panel_manifest_errors(config: Config, pdir: Path, workflow_id: str) -> list[str]:
-    """Validate existing workflow panel-manifest.yaml or candidate manifest in paper workspace."""
-    import yaml
+def _candidate_panel_manifest_errors(
+    config: Config,
+    pdir: Path,
+    workflow_id: str,
+    *,
+    archival: dict | None = None,
+) -> list[str]:
+    """Validate existing or workspace candidate `panel-manifest.yaml` against planned archival scripts."""
+    planned = (
+        {
+            f"code/{item['dest_rel']}"
+            for item in (archival.get("code_items") or [])
+            if isinstance(item, dict) and isinstance(item.get("dest_rel"), str) and item["dest_rel"].strip()
+        }
+        if archival is not None
+        else None
+    )
+    return candidate_panel_manifest_errors(config, pdir, workflow_id, planned_code_paths=planned)
 
-    wf_manifest = config.wiki_root / "methods" / workflow_id / "panel-manifest.yaml"
-    if wf_manifest.is_file():
-        return panel_manifest_errors(config, workflow_id)
-    errors: list[str] = []
-    for cand in (pdir / "review" / "panel-manifest.yaml", pdir / "src" / "panel-manifest.yaml"):
-        if not cand.is_file():
-            continue
-        try:
-            data = yaml.safe_load(cand.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-            errors.append(f"候选 {cand.relative_to(pdir).as_posix()} 读取失败: {exc}")
-            continue
-        if not isinstance(data, dict) or not isinstance(data.get("panels"), list):
-            errors.append(f"候选 {cand.relative_to(pdir).as_posix()} 格式非法（缺少 panels 列表）")
-            continue
-        for idx, item in enumerate(data["panels"]):
-            if isinstance(item, dict) and item.get("template_disposition") == "paper_variant":
-                tid = item.get("template_id")
-                if not isinstance(tid, str) or not tid.strip():
-                    errors.append(f"候选 panel-manifest panels[{idx}] paper_variant 缺少 template_id")
-                    continue
-                tpage = resolve_page_ref(config.wiki_root, tid.strip(), expected_type="template")
-                if tpage is None:
-                    errors.append(f"候选 panel-manifest panels[{idx}] 引用的 paper_variant 模板不存在: {tid}")
-                    continue
-                tmeta, _ = read_page(tpage)
-                if tmeta.get("status") != "ready":
-                    errors.append(
-                        f"候选 panel-manifest panels[{idx}] 引用的 paper_variant 模板尚未 ready: {tid}（当前 {tmeta.get('status')!r}），"
-                        f"请先完成 verify-template 并由作者 rwiki mark-ready {tid}"
-                    )
-        break
-    return errors
+
+def _candidate_method_manifest_errors(
+    config: Config,
+    pdir: Path,
+    workflow_id: str,
+    *,
+    archival: dict | None = None,
+) -> list[str]:
+    """Validate existing or workspace candidate `method-manifest.yaml` against planned archival scripts."""
+    planned = (
+        {
+            f"code/{item['dest_rel']}"
+            for item in (archival.get("code_items") or [])
+            if isinstance(item, dict) and isinstance(item.get("dest_rel"), str) and item["dest_rel"].strip()
+        }
+        if archival is not None
+        else None
+    )
+    return candidate_method_manifest_errors(config, pdir, workflow_id, planned_code_paths=planned)
 
 
 def _compute_publish_payload_digest(
@@ -2110,8 +2111,8 @@ def check_publish_readiness(
         if tmeta.get("status") != "ready":
             errors.append(f"引用的衍生模板 {tid} 尚未 ready（当前 {tmeta.get('status')!r}），请先运行 verify-template 并由作者执行 rwiki mark-ready {tid}")
 
-    errors.extend(_candidate_panel_manifest_errors(config, pdir, workflow_id))
-    for manifest_err in method_manifest_errors(config, workflow_id):
+    errors.extend(_candidate_panel_manifest_errors(config, pdir, workflow_id, archival=archival))
+    for manifest_err in _candidate_method_manifest_errors(config, pdir, workflow_id, archival=archival):
         if manifest_err not in errors:
             errors.append(manifest_err)
     if sync_code:
