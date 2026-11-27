@@ -54,10 +54,10 @@ def _is_safe_relative_path(value: str) -> bool:
 
 def _is_exempt_panel_helper(filename: str) -> bool:
     """Shared/helper scripts under `code/panels/` exempt from manifest declaration."""
-    name = Path(filename).name
+    name = Path(filename).name.lower()
     if name == "__init__.py" or name.startswith("_"):
         return True
-    stem = Path(filename).stem
+    stem = Path(filename).stem.lower()
     if stem.endswith(("_helpers", "_helper", "_utils", "_common")):
         return True
     return stem.startswith(("theme_", "compose_"))
