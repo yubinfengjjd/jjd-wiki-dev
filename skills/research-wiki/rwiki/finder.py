@@ -63,6 +63,8 @@ def _template_record(config: Config, path: Path, meta: dict, body: str) -> dict:
         record["style_tier"] = meta["style_tier"]
     if meta.get("journal_style"):
         record["journal_style"] = meta["journal_style"]
+    if meta.get("craft_tier"):
+        record["craft_tier"] = meta["craft_tier"]
     return record
 
 
@@ -284,6 +286,8 @@ def format_find(results: list[dict]) -> str:
                 state += f" · {tier_labels[record['style_tier']]}"
             if record.get("journal_style"):
                 state += f" ({record['journal_style']})"
+            if record.get("craft_tier"):
+                state += f" · {record['craft_tier']}"
         elif record["kind"] == "method":
             state += f" · {record['status']}" + (" · 可用" if record.get("usable") else "")
         elif record["kind"] == "item":
@@ -397,6 +401,8 @@ def show(config: Config, entry_id: str) -> dict:
             result["style_tier"] = meta["style_tier"]
         if meta.get("journal_style"):
             result["journal_style"] = meta["journal_style"]
+        if meta.get("craft_tier"):
+            result["craft_tier"] = meta["craft_tier"]
         result["next"] = [f"wiki.py use {entry_id} --project <课题目录>",
                           f"wiki.py render {entry_id} --data <数据目录> --out <输出目录> --bindings <bindings.json>"]
     elif kind == "method":
@@ -431,6 +437,9 @@ def format_show(detail: dict) -> str:
             style_parts.append(tier_map.get(st, str(st)))
         if detail.get("journal_style") or meta.get("journal_style"):
             style_parts.append(f"风格来源：{detail.get('journal_style') or meta.get('journal_style')}")
+        if detail.get("craft_tier") or meta.get("craft_tier"):
+            ct = detail.get("craft_tier") or meta.get("craft_tier")
+            style_parts.append(f"工艺分级：{ct}")
         if detail.get("evidence_state") == "not_checked":
             style_parts.append("回放状态未核对（not_checked）")
         elif "usable" in detail:

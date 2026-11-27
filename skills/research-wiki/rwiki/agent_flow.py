@@ -12,7 +12,7 @@ from .acceptance import ready_for_use
 from .adapters import CHART_RULES
 from .aliases import resolve_page_ref
 from .asset_checkout import assets_state, profile as checkout_profile
-from .catalog import readable_pages
+from .catalog import craft_tier_rank, readable_pages
 from .confine import confined
 from .config import Config
 from .context_pack import _load_local_state, build_context_pack
@@ -618,6 +618,75 @@ def _evidence_state_for_page(config: Config, page: Path, prof: str, *, verified_
     return "verified" if verified_ok else "not_verified"
 
 
+def _intent_tokens(intent: str) -> set[str]:
+    return {tok for tok in re.findall(r"[a-z0-9]+|[一-鿿]+", (intent or "").casefold()) if len(tok) >= 2}
+
+
+def _collect_scenario_preconditions(
+    config: Config,
+    candidate_method_ids: list[str],
+    intent: str,
+) -> tuple[dict[str, list[str]], list[dict[str, Any]]]:
+    """Collect `scenarios/*.md` `steps[].preconditions` matching candidates or intent tokens."""
+    candidate_set = {str(mid) for mid in candidate_method_ids if mid}
+    tokens = _intent_tokens(intent)
+    by_method: dict[str, list[str]] = {}
+    direct_entries: list[dict[str, Any]] = []
+    intent_entries: list[dict[str, Any]] = []
+
+    def _haystack(*parts: Any) -> str:
+        return " ".join(str(p) for p in parts if p).casefold()
+
+    for spath, smeta in readable_pages(config.wiki_root):
+        if smeta.get("type") != "scenario" or smeta.get("status") == "archived":
+            continue
+        steps = smeta.get("steps")
+        if not isinstance(steps, list):
+            continue
+        scenario_text = _haystack(
+            smeta.get("title"), smeta.get("summary"),
+            " ".join(smeta.get("keywords") or []), " ".join(smeta.get("tags") or []),
+        )
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            raw_pre = st.get("preconditions")
+            if not isinstance(raw_pre, list):
+                continue
+            clean_pre = [str(p).strip() for p in raw_pre if isinstance(p, str) and p.strip()]
+            if not clean_pre:
+                continue
+            canonical_mid: str | None = None
+            raw_mid = st.get("method_id")
+            if isinstance(raw_mid, str) and raw_mid.strip():
+                mpage = resolve_page_ref(config.wiki_root, raw_mid.strip(), expected_type="method")
+                canonical_mid = mpage.stem if mpage is not None else raw_mid.strip()
+            direct = canonical_mid is not None and canonical_mid in candidate_set
+            intent_hit = bool(tokens) and (
+                any(tok in scenario_text for tok in tokens)
+                or any(tok in _haystack(st.get("title")) for tok in tokens)
+            )
+            if not direct and not intent_hit:
+                continue
+            if direct:
+                bucket = by_method.setdefault(canonical_mid, [])
+                for item in clean_pre:
+                    if item not in bucket:
+                        bucket.append(item)
+            entry = {
+                "scenario": spath.stem,
+                "scenario_title": smeta.get("title") or spath.stem,
+                "step_id": str(st.get("id") or st.get("step") or ""),
+                "step_title": str(st.get("title") or ""),
+                "method_id": canonical_mid,
+                "preconditions": clean_pre,
+            }
+            (direct_entries if direct else intent_entries).append(entry)
+
+    matched_entries = (direct_entries + intent_entries)[:8]
+    return by_method, matched_entries
+
+
 def _route_analyze(
     config: Config,
     *,
@@ -656,6 +725,11 @@ def _route_analyze(
             "evidence_state": ev_state,
             "executable": ev_state == "verified" or (prof == "full" and item.get("status") == "ready"),
         })
+
+    candidate_ids = [c["id"] for c in verified_candidates] + ([method_id] if method_id else [])
+    by_method, matched_entries = _collect_scenario_preconditions(config, candidate_ids, intent)
+    for cand in verified_candidates:
+        cand["preconditions"] = by_method.get(cand["id"], [])
 
     opportunity_candidates: list[dict[str, Any]] = []
     for cand in disc_raw.get("candidates") or []:
@@ -713,6 +787,7 @@ def _route_analyze(
         "verified_candidates": verified_candidates,
         "opportunity_candidates": opportunity_candidates,
         "opportunity_note": "opportunity_candidates 仅为未验证/缺分支研究机会，不可直接当作可执行推荐。",
+        "scenario_preconditions": matched_entries,
         "context_pack": context_pack_summary,
         "author_gates": [
             "推荐前必核对方法页的「适用 / 不适用 / 输入」与课题数据观测单位、量纲和统计前提",
@@ -758,10 +833,21 @@ def _route_plot(
                 "ready_for_use": is_ready,
                 "style_tier": str(meta.get("style_tier") or "default"),
                 "journal_style": str(meta.get("journal_style") or ""),
+                "craft_tier": str(meta.get("craft_tier") or "standard"),
                 "evidence_state": _evidence_state_for_page(
                     config, path, prof, verified_ok=replay_available(path.with_suffix(""))
                 ),
             })
+
+    for members in slot_members.values():
+        members.sort(
+            key=lambda m: (
+                m["style_tier"] != "default",
+                not m["ready_for_use"],
+                craft_tier_rank(m.get("craft_tier")),
+                m["id"],
+            )
+        )
 
     canonical_method: str | None = None
     if method_id:
@@ -799,7 +885,10 @@ def _route_plot(
         lead_id = eligible_default["id"] if eligible_default else tid
         lead_page, lead_meta = tpl_meta_by_id.get(lead_id, (tpage, tmeta))
         lead_hit = hit_by_id.get(lead_id, hit)
-        variants = [m for m in members if m["id"] != lead_id]
+        variants = sorted(
+            (m for m in members if m["id"] != lead_id),
+            key=lambda m: (not m["ready_for_use"], craft_tier_rank(m.get("craft_tier")), m["id"]),
+        )
 
         lead_ev = _evidence_state_for_page(
             config, lead_page, prof, verified_ok=replay_available(lead_page.with_suffix(""))
@@ -824,6 +913,7 @@ def _route_plot(
                 "preview": f"templates/{lead_id}/preview.png",
                 "journal_style": str(lead_meta.get("journal_style") or ""),
                 "style_tier": str(lead_meta.get("style_tier") or "default"),
+                "craft_tier": str(lead_meta.get("craft_tier") or "standard"),
                 "evidence_state": lead_ev,
                 "score": lead_hit.get("score"),
                 "reasons": lead_hit.get("reasons") or [],

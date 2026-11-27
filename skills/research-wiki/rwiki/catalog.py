@@ -11,6 +11,14 @@ STATUSES = ("draft", "ready", "archived")
 PAGE_DIRS = ("layouts", "templates", "methods", "interfaces", "chart-types", "projects",
              "sources", "recipes", "scenarios")
 ARCHIVE_INDEX = "index-archive.md"
+CRAFT_TIERS = ("gold", "standard", "legacy")
+CRAFT_TIER_RANK = {"gold": 0, "standard": 1, "legacy": 2}
+
+
+def craft_tier_rank(value: object) -> int:
+    if isinstance(value, str):
+        return CRAFT_TIER_RANK.get(value.strip(), 1)
+    return 1
 
 
 def page_paths(wiki_root: Path) -> list[Path]:

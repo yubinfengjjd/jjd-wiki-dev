@@ -181,6 +181,12 @@ def parser() -> argparse.ArgumentParser:
     map_cmd.add_argument("--json", action="store_true")
     audit_cmd = commands.add_parser("curate-audit", help="只读审计方法-可视化覆盖率、断链、命名规范与重复簇")
     audit_cmd.add_argument("--json", action="store_true")
+    promote_default = commands.add_parser(
+        "promote-default", help="将同槽位模板提升为默认 default（其余降为 variant）")
+    promote_default.add_argument("template_id")
+    promote_default.add_argument("--craft-tier", choices=("gold", "standard", "legacy"), default=None)
+    promote_default.add_argument("--journal-style", default=None)
+    promote_default.add_argument("--json", action="store_true")
     attach = commands.add_parser("attach-template")
     attach.add_argument("entry_id")
     attach.add_argument("template_id")
@@ -999,6 +1005,15 @@ def main(argv: list[str] | None = None) -> int:
                     note=args.note,
                 )
                 _print(res) if args.json else print(json.dumps(res, ensure_ascii=False))
+        elif args.command == "promote-default":
+            from .curation_workflow import promote_default_template
+            res = promote_default_template(
+                config,
+                args.template_id,
+                craft_tier=args.craft_tier,
+                journal_style=args.journal_style,
+            )
+            _print(res) if args.json else print(json.dumps(res, ensure_ascii=False))
         elif args.command == "attach-template":
             attach_template(config, args.entry_id, args.template_id, args.panels.split(","))
         elif args.command == "render":

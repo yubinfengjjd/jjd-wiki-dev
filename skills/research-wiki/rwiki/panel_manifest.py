@@ -52,6 +52,17 @@ def _is_safe_relative_path(value: str) -> bool:
     return all(part not in ("", ".", "..") and part == part.rstrip(" .") for part in parts)
 
 
+def _is_exempt_panel_helper(filename: str) -> bool:
+    """Shared/helper scripts under `code/panels/` exempt from manifest declaration."""
+    name = Path(filename).name
+    if name == "__init__.py" or name.startswith("_"):
+        return True
+    stem = Path(filename).stem
+    if stem.endswith(("_helpers", "_helper", "_utils", "_common")):
+        return True
+    return stem.startswith(("theme_", "compose_"))
+
+
 def normalize_figure_slug(label: str) -> str:
     """Map human figure labels like 'Fig. 1' / 'Supp. Fig. 3' to canonical slugs ('fig01', 'sfig03')."""
     text = (label or "").strip()
@@ -114,6 +125,7 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
 
     seen_panels: set[tuple[str, str]] = set()
     seen_panel_keys: set[str] = set()
+    declared_scripts: set[str] = set()
     for idx, item in enumerate(data["panels"]):
         if not isinstance(item, dict):
             errors.append(f"panel-manifest.yaml panels[{idx}] 必须为对象")
@@ -174,6 +186,12 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
         if script_path is not None:
             if not _validate_nonempty_str(script_path) or not _is_safe_relative_path(script_path.strip()):
                 errors.append(f"panel-manifest.yaml panels[{idx}].script_path 必须为安全的相对路径")
+        if (
+            not is_excluded
+            and _validate_nonempty_str(script_path)
+            and _is_safe_relative_path(script_path.strip())
+        ):
+            declared_scripts.add(script_path.strip())
 
         if not is_excluded:
             tid = item.get("template_id")
@@ -314,6 +332,21 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
                 )
                 continue
             computed_panels.setdefault(str(slug).strip(), set()).add(_panel_letter(letter))
+
+    if is_v2_plus:
+        panels_dir = asset_dir / "code" / "panels"
+        if panels_dir.is_dir():
+            for script in sorted(panels_dir.rglob("*")):
+                if not script.is_file() or script.suffix.lower() not in (".r", ".py"):
+                    continue
+                if "__pycache__" in script.parts or _is_exempt_panel_helper(script.name):
+                    continue
+                rel = script.relative_to(asset_dir).as_posix()
+                if rel not in declared_scripts:
+                    errors.append(
+                        f"panel-manifest.yaml 未登账的孤儿面板脚本: {rel}"
+                        "（请补充至 panel-manifest.yaml 或按共享辅件规范命名）"
+                    )
 
     gallery_entry = data.get("gallery_entry")
     if is_v2_plus and computed_panels and not _validate_nonempty_str(gallery_entry):

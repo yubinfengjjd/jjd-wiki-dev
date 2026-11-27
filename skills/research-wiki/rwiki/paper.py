@@ -27,6 +27,7 @@ from .method_implementations import implementation_status
 from .method_verify import _assert_no_reparse_in_chain, _sanitize_text
 from .naming import title_hygiene_issues, validate_new_id
 from .pages import read_page, write_page
+from .method_manifest import method_manifest_errors
 from .panel_manifest import panel_manifest_errors
 from .paper_panels import (
     PAPER_SCAFFOLD_DIRS,
@@ -2110,6 +2111,9 @@ def check_publish_readiness(
             errors.append(f"引用的衍生模板 {tid} 尚未 ready（当前 {tmeta.get('status')!r}），请先运行 verify-template 并由作者执行 rwiki mark-ready {tid}")
 
     errors.extend(_candidate_panel_manifest_errors(config, pdir, workflow_id))
+    for manifest_err in method_manifest_errors(config, workflow_id):
+        if manifest_err not in errors:
+            errors.append(manifest_err)
     if sync_code:
         errors.extend(_src_hygiene_errors(pdir))
 

@@ -18,6 +18,7 @@ from .panel_manifest import MANIFEST_FILENAME as PANEL_MANIFEST_FILENAME
 METHOD_MANIFEST_FILENAME = "method-manifest.yaml"
 VALID_METHOD_DISPOSITIONS = frozenset({"method_impl", "reuse_impl", "paper_specific_only"})
 _SAFE_STEP_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_NUMBERED_STEP_SCRIPT_RE = re.compile(r"^[0-9]{2}[A-Za-z]?_.*\.(?:r|py)$", re.I)
 
 
 def method_manifest_path_for(config: Config, method_path: Path | str) -> Path:
@@ -45,6 +46,17 @@ def _is_safe_relative_path(value: str) -> bool:
         return False
     parts = value.split("/")
     return all(part not in ("", ".", "..") and part == part.rstrip(" .") for part in parts)
+
+
+def _is_exempt_step_helper(filename: str) -> bool:
+    """Shared/helper scripts under `code/` exempt from manifest declaration."""
+    name = Path(filename).name
+    if name == "__init__.py" or name.startswith("_"):
+        return True
+    stem = Path(filename).stem
+    if stem.endswith(("_helpers", "_helper", "_utils", "_common")):
+        return True
+    return stem.startswith(("theme_", "compose_"))
 
 
 def _panel_manifest_requires_method_manifest(asset_dir: Path) -> bool:
@@ -153,6 +165,7 @@ def method_manifest_errors(config: Config, method_path: Path | str) -> list[str]
     raw_schema = data.get("schema_version")
     if not isinstance(raw_schema, int) or isinstance(raw_schema, bool) or raw_schema < 1:
         errors.append("method-manifest.yaml 字段 schema_version 必须为大于等于 1 的整数")
+    is_v2_plus = isinstance(raw_schema, int) and not isinstance(raw_schema, bool) and raw_schema >= 2
     for field in ("paper_id", "workflow_id"):
         if not _validate_nonempty_str(data.get(field)):
             errors.append(f"method-manifest.yaml 字段 {field} 必须为非空字符串")
@@ -165,6 +178,7 @@ def method_manifest_errors(config: Config, method_path: Path | str) -> list[str]
         errors.append("method-manifest.yaml 的 steps 至少需包含 1 条计算步骤")
 
     seen_step_ids: set[str] = set()
+    declared_step_scripts: set[str] = set()
     for idx, step in enumerate(data["steps"]):
         prefix = f"method-manifest.yaml steps[{idx}]"
         if not isinstance(step, dict):
@@ -187,6 +201,7 @@ def method_manifest_errors(config: Config, method_path: Path | str) -> list[str]
         if not _validate_nonempty_str(script_path) or not _is_safe_relative_path(script_path.strip()):
             errors.append(f"{prefix}.script_path 必须为安全的相对路径")
         else:
+            declared_step_scripts.add(script_path.strip())
             candidate = asset_dir / script_path.strip()
             if not confined(candidate, asset_dir, config.wiki_root) or not candidate.is_file():
                 errors.append(f"{prefix}.script_path 指向的脚本文件不存在或越界: {script_path.strip()}")
@@ -241,5 +256,32 @@ def method_manifest_errors(config: Config, method_path: Path | str) -> list[str]
                 errors.append(f"{prefix} method_disposition=paper_specific_only 时 implementation_id 必须为 None")
             if not _validate_nonempty_str(step.get("disposition_note")):
                 errors.append(f"{prefix} method_disposition=paper_specific_only 时必须声明非空字符串 disposition_note")
+
+    if is_v2_plus:
+        disk_step_scripts: set[str] = set()
+        code_dir = asset_dir / "code"
+        steps_dir = code_dir / "steps"
+        if steps_dir.is_dir():
+            for script in steps_dir.rglob("*"):
+                if (
+                    script.is_file()
+                    and script.suffix.lower() in (".r", ".py")
+                    and "__pycache__" not in script.parts
+                    and not _is_exempt_step_helper(script.name)
+                ):
+                    disk_step_scripts.add(script.relative_to(asset_dir).as_posix())
+        if code_dir.is_dir():
+            for script in sorted(code_dir.iterdir()):
+                if (
+                    script.is_file()
+                    and _NUMBERED_STEP_SCRIPT_RE.match(script.name)
+                    and not _is_exempt_step_helper(script.name)
+                ):
+                    disk_step_scripts.add(script.relative_to(asset_dir).as_posix())
+        for rel in sorted(disk_step_scripts - declared_step_scripts):
+            errors.append(
+                f"method-manifest.yaml 未登账的孤儿分析步骤脚本: {rel}"
+                "（请补充至 method-manifest.yaml steps[].script_path）"
+            )
 
     return errors

@@ -5,6 +5,7 @@ from pathlib import Path
 from .aliases import DIR_TO_TYPE, alias_errors, resolve_page_ref
 from .catalog import (
     ARCHIVE_INDEX,
+    CRAFT_TIERS,
     LAYOUT_STATUSES,
     METHOD_STATUSES,
     STATUSES,
@@ -301,6 +302,12 @@ def metadata_errors(meta: dict, vocabulary: frozenset[str] | None = None) -> lis
                         req = step.get("requires")
                         if not isinstance(req, list) or any(not isinstance(item, str) or not item.strip() for item in req):
                             errors.append(f"steps[{idx}].requires 必须为非空字符串列表")
+                    if isinstance(step, dict) and "preconditions" in step:
+                        pre = step.get("preconditions")
+                        if not isinstance(pre, list) or not pre or any(
+                            not isinstance(item, str) or not item.strip() for item in pre
+                        ):
+                            errors.append(f"steps[{idx}].preconditions 必须为非空字符串列表")
         return finish(errors)
     if page_type not in ("layout", "template", "method", "recipe"):
         return finish(errors)
@@ -330,6 +337,9 @@ def metadata_errors(meta: dict, vocabulary: frozenset[str] | None = None) -> lis
             errors.append("style_tier 必须为 default 或 variant")
         if "journal_style" in meta and (not isinstance(meta.get("journal_style"), str) or not meta["journal_style"].strip()):
             errors.append("journal_style 必须为非空字符串")
+        if "craft_tier" in meta and meta.get("craft_tier") is not None:
+            if meta.get("craft_tier") not in CRAFT_TIERS:
+                errors.append("craft_tier 必须为 gold、standard 或 legacy")
     if page_type == "method":
         from .method_implementations import implementation_metadata_errors
         from .method_taxonomy import purpose_errors

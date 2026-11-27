@@ -16,12 +16,13 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 from threading import RLock
 
+from .catalog import craft_tier_rank
 from .config import Config
 from .errors import WikiError
 from .pages import read_page
 
 SCHEMA_VERSION = 1
-INDEX_VERSION = 7
+INDEX_VERSION = 8
 LOCK = RLock()
 PAGE_DIRS = ("methods", "recipes", "templates", "scenarios", "interfaces", "chart-types", "projects", "sources", "layouts")
 SOURCE_EXTENSIONS = {".py", ".r", ".rmd", ".qmd", ".md", ".jl", ".sql", ".sh", ".js", ".ts", ".c", ".cpp", ".h"}
@@ -158,6 +159,8 @@ def _record(path: Path, meta: dict, body: str, config: Config) -> dict:
             result["style_tier"] = meta["style_tier"]
         if meta.get("journal_style"):
             result["journal_style"] = meta["journal_style"]
+        if meta.get("craft_tier"):
+            result["craft_tier"] = meta["craft_tier"]
     if kind == 'layout':
         result['reference_only'] = True
     if kind == "scenario":
@@ -581,6 +584,7 @@ def rank_export(index: dict, query: str, kind=None, level=None, runnable=False, 
             -r["score"],
             r.get("status") != "ready",
             r.get("style_tier") != "default",
+            craft_tier_rank(r.get("craft_tier")),
             r["id"],
         )
     )

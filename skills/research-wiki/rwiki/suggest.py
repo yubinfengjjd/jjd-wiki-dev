@@ -297,6 +297,7 @@ def _normalize_next_step(item: dict) -> dict:
         "intermediate_interface": str(item.get("intermediate_interface") or item.get("interface") or ""),
         "viz_templates": viz_refs,
         "requires": _str_list(item.get("requires")),
+        "preconditions": _str_list(item.get("preconditions")),
         "subtree": str(item.get("subtree") or "").strip(),
     }
 
@@ -573,6 +574,7 @@ def suggest_next_steps(config: Config, node_id: str, query: str = "") -> dict:
                 "required_object": required_obj,
                 "produced_interface": norm_step["intermediate_interface"],
                 "requires": norm_step["requires"],
+                "preconditions": norm_step["preconditions"],
                 "subtree": norm_step["subtree"],
                 "next_methods": next_methods,
                 "reference_recipes": reference_recipes,
@@ -772,6 +774,8 @@ def format_next_steps(payload: dict) -> str:
                 lines.append(f"     分析假设：{branch['hypothesis']}")
             if branch.get("requires"):
                 lines.append("     多上游汇合前提：" + " + ".join(branch["requires"]))
+            if branch.get("preconditions"):
+                lines.append("     前置红线：" + "；".join(branch["preconditions"]))
             if branch.get("subtree"):
                 lines.append(f"     专题子分支树：{branch['subtree']}")
             if branch.get("produced_interface"):

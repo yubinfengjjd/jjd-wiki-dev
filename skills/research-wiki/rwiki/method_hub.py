@@ -172,6 +172,8 @@ def _load_template_catalog(config: Config, hidden: set[str]) -> list[dict]:
             item["style_tier"] = meta["style_tier"]
         if meta.get("journal_style"):
             item["journal_style"] = meta["journal_style"]
+        if meta.get("craft_tier"):
+            item["craft_tier"] = meta["craft_tier"]
         catalog.append(item)
     return catalog
 
@@ -303,6 +305,8 @@ def _attached_visualizations(
             curated_entry["style_tier"] = tpl["style_tier"]
         if tpl.get("journal_style"):
             curated_entry["journal_style"] = tpl["journal_style"]
+        if tpl.get("craft_tier"):
+            curated_entry["craft_tier"] = tpl["craft_tier"]
         if tpl.get("primary_method_id"):
             curated_entry["primary_method"] = tpl["primary_method_id"]
         curated.append(curated_entry)
@@ -367,6 +371,8 @@ def _attached_visualizations(
                 compat_entry["style_tier"] = tpl["style_tier"]
             if tpl.get("journal_style"):
                 compat_entry["journal_style"] = tpl["journal_style"]
+            if tpl.get("craft_tier"):
+                compat_entry["craft_tier"] = tpl["craft_tier"]
             if tpl.get("primary_method_id"):
                 compat_entry["primary_method"] = tpl["primary_method_id"]
             object_compatible.append(compat_entry)
@@ -423,6 +429,8 @@ def _attached_visualizations(
                 bridged_entry["style_tier"] = tpl["style_tier"]
             if tpl.get("journal_style"):
                 bridged_entry["journal_style"] = tpl["journal_style"]
+            if tpl.get("craft_tier"):
+                bridged_entry["craft_tier"] = tpl["craft_tier"]
             if tpl.get("primary_method_id"):
                 bridged_entry["primary_method"] = tpl["primary_method_id"]
             render_bridged.append(bridged_entry)

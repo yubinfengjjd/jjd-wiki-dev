@@ -9,7 +9,7 @@ from typing import Any
 
 from .aliases import resolve_page_ref
 from .asset_checkout import profile as checkout_profile
-from .catalog import readable_pages
+from .catalog import craft_tier_rank, readable_pages
 from .config import Config
 from .errors import WikiError
 from .interfaces import load_interface
@@ -294,15 +294,15 @@ def _select_recommended_templates(cands: list[dict[str, Any]], *, is_light: bool
     if not cands:
         return []
 
-    def _rank_key(c: dict[str, Any]) -> tuple[int, int, int, str]:
+    def _rank_key(c: dict[str, Any]) -> tuple[int, ...]:
         status_rank = 0 if c["status"] == "ready" else 1
         tier_rank = 0 if c["style_tier"] == "default" else 1
         if is_light:
             # M3: In light checkout, replay is not checked — keep evidence-dependent ranking neutral!
-            return (status_rank, tier_rank, 0, c["id"])
+            return (status_rank, tier_rank, craft_tier_rank(c.get("craft_tier")), 0, c["id"])
         # L1: In full mode, replay-verified ready templates rank ahead of unverified defaults
         replay_rank = 0 if c["replay_state"] == "pass" else 1
-        return (status_rank, replay_rank, tier_rank, c["id"])
+        return (status_rank, replay_rank, tier_rank, craft_tier_rank(c.get("craft_tier")), c["id"])
 
     ranked = sorted(cands, key=_rank_key)
     ready_only = [c for c in ranked if c["status"] == "ready"]
@@ -364,6 +364,7 @@ def build_context_pack(
         target_interfaces: list[str] = []
         inferred_scenario: str | None = explicit_scenario
         scenario_is_explicit = explicit_scenario is not None
+        scenario_preconditions: list[dict[str, Any]] = []
         warnings: list[str] = []
 
         # Collect candidate sections with priority metadata for budget-aware assembly (M4)
@@ -493,6 +494,8 @@ def build_context_pack(
                     reqs = ", ".join(_sanitize_text(str(r)) for r in raw_reqs)
                     tpls = ", ".join(_sanitize_text(str(t)) for t in raw_tpls[:5])
                     nxts = ", ".join(_sanitize_text(str(n)) for n in raw_nxts)
+                    raw_pre = st.get("preconditions") if isinstance(st.get("preconditions"), list) else []
+                    pre_items = [_sanitize_text(str(p)) for p in raw_pre if isinstance(p, str) and p.strip()]
                     safe_mid = _sanitize_text(mid) if mid else "-"
                     safe_st_title = _sanitize_text(str(st.get("title") or st.get("id") or ""))
                     block.append(f"- **Step {st.get('step', '?')} · {safe_st_title}** (`method: {safe_mid}`)")
@@ -500,6 +503,16 @@ def build_context_pack(
                         block.append(f"  - 触发：{_compact(_sanitize_text(st['when']), 150)}")
                     if reqs:
                         block.append(f"  - 上游前提：`{reqs}`")
+                    if pre_items:
+                        block.append(
+                            f"  - 前置红线（Preconditions）：{'；'.join(_compact(p, 160) for p in pre_items[:4])}"
+                        )
+                        scenario_preconditions.append({
+                            "scenario": spage.stem,
+                            "step_id": str(st.get("id") or st.get("step") or ""),
+                            "step_title": safe_st_title,
+                            "preconditions": pre_items,
+                        })
                     if tpls:
                         block.append(f"  - 关联资产：`{tpls}`")
                     if nxts:
@@ -533,6 +546,7 @@ def build_context_pack(
                 "status": str(meta.get("status") or "draft"),
                 "style_tier": str(meta.get("style_tier") or "default"),
                 "journal_style": str(meta.get("journal_style") or ""),
+                "craft_tier": str(meta.get("craft_tier") or "standard"),
                 "chart_types": meta.get("chart_types") if isinstance(meta.get("chart_types"), list) else [],
                 "replay_state": replay_state,
             })
@@ -963,6 +977,7 @@ def build_context_pack(
             "truncated": truncated,
             "warnings": clean_warnings,
             "included": included,
+            "scenario_preconditions": scenario_preconditions,
             "omitted": {
                 "methods": omitted_methods,
                 "templates": omitted_templates,
