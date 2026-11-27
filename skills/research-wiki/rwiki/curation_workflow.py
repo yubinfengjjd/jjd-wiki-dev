@@ -464,10 +464,22 @@ def promote_default_template(
     else:
         meta["style_tier"] = "default"
 
-    with guarded(config, *touched):
+    from .acceptance import acceptance_stale, record_acceptance
+
+    refresh_acceptance: list[Path] = []
+    if meta.get("status") == "ready" and not acceptance_stale(tpage):
+        refresh_acceptance.append(tpage)
+    for _, ppage, peer_meta, _ in peers:
+        if peer_meta.get("status") == "ready" and not acceptance_stale(ppage):
+            refresh_acceptance.append(ppage)
+    acc_files = [p.with_suffix("") / "acceptance.json" for p in refresh_acceptance]
+
+    with guarded(config, *touched, *acc_files):
         write_page(tpage, meta, body)
         for _, ppage, peer_meta, peer_body in peers:
             write_page(ppage, peer_meta, peer_body)
+        for p in refresh_acceptance:
+            record_acceptance(config, p)
         save(config, f"promote default template {canonical_id}")
 
     return {

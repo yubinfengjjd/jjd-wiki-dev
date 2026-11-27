@@ -366,6 +366,60 @@ def test_promote_default_template(wiki_repo):
     assert errors == []
 
 
+def test_promote_default_preserves_ready_acceptance(wiki_repo, monkeypatch):
+    from rwiki.acceptance import acceptance_stale, record_acceptance
+
+    config, _, _ = wiki_repo
+    root = config.wiki_root
+    _write_taxonomy(config)
+    _write_method(root)
+    _write_chart_type(root)
+    ready_body = (
+        "# 模板\n\n<!-- facts:start -->\n<!-- facts:end -->\n\n"
+        "## 适用\n\n适合差异表达火山图。\n\n"
+        "## 不适用\n\n不适合无统计检验的原始计数矩阵。\n\n"
+        "## 知识关联检查\n\n已核对主归属方法与接口映射。\n\n"
+        "## 使用记录\n\n<!-- user:start -->\n<!-- user:end -->\n"
+    )
+    for tid, tier, js in (("tpl-old", "default", "js-old"), ("tpl-new", "variant", "js-new")):
+        _write_template(root, tid, status="ready", style_tier=tier, journal_style=js, tags=["single-cell"])
+        pm, _ = read_page(root / "templates" / f"{tid}.md")
+        write_page(root / "templates" / f"{tid}.md", pm, ready_body)
+        tdir = root / "templates" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "preview.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (tdir / "spec.json").write_text(
+            json.dumps({
+                "entry": "code/render.R",
+                "language": "r",
+                "tables": {
+                    "main": {
+                        "filename": "main.csv",
+                        "interface": "",
+                        "description": "测试输入表",
+                        "columns": {"x": {"type": "float", "description": "测试数值列"}},
+                    }
+                },
+                "style": {},
+            }),
+            encoding="utf-8",
+        )
+        (tdir / "code").mkdir(exist_ok=True)
+        (tdir / "code" / "render.R").write_text("# ok\n", encoding="utf-8")
+    monkeypatch.setattr("rwiki.acceptance.replay_available", lambda *a, **k: True)
+    record_acceptance(config, root / "templates" / "tpl-old.md")
+    record_acceptance(config, root / "templates" / "tpl-new.md")
+    assert not acceptance_stale(root / "templates" / "tpl-old.md")
+    assert not acceptance_stale(root / "templates" / "tpl-new.md")
+
+    res = promote_default_template(config, "tpl-new", craft_tier="gold")
+    assert res["promoted"] == "tpl-new" and res["demoted"] == ["tpl-old"]
+    assert not acceptance_stale(root / "templates" / "tpl-old.md")
+    assert not acceptance_stale(root / "templates" / "tpl-new.md")
+    errors = [line for line in lint(config) if line.startswith("ERROR ")]
+    assert errors == []
+
+
 def test_promote_default_rejects_invalid_targets(wiki_repo):
     config, _, _ = wiki_repo
     root = config.wiki_root
