@@ -31,6 +31,11 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
      2. **双轴粗短黑刻度线**：原图带行/列短刻度线或 `tidydr::theme_dr()` 左下短角标 L 轴时必须 1:1 补齐于独立防撞走廊；
      3. **真排版符号与扎实字重**：强制真数学上标（如 `expression(bolditalic(SPP1^"+"*TAM))` 紧致无多余空格）与标准减号 `−`（`intToUtf8(0x2212L)`），拉齐原图饱满字号字重；
      4. **饱满格内符号与单格精确长宽比（`<=1%`）**：格内 `+`/`*` 符号笔画饱满清晰（中浅色格用纯黑 `#111111`，仅极暗底才反白 `#F5F5F5`），按 400-DPI 裁剪锁定单格长宽比，诚实统计边界注记克制置于底栏小号灰斜体。
+   - **原生绘图函数敏感度与计算-绘图对象直通（铁律 5）**：
+     1. **视觉指纹溯源**：拆解面板前先识别原图是否由领域包原生绘图函数直接绘出（如 `irGSEA.upset` / `irGSEA.bubble` / `irGSEA.heatmap`、`GseaVis::gseaNb`、`monocle::plot_cell_trajectory`、`Seurat::VlnPlot(stack=TRUE)` + `tidydr::theme_dr`、`CellChat::netVisual_circle` / `netVisual_bubble`、`scDist::scDistPlot`、`ComplexHeatmap::Heatmap` / `oncoPrint` / `UpSet`、`corrplot`、`survminer::ggsurvplot`、`rmda::plot_decision_curve(cost.benefit.axis=TRUE)`）；
+     2. **计算-绘图对象直通（Stage 5 必留原生 `.rds`）**：若某面板由包原生绘图函数出图，计算阶段除落盘冻结统计表（TSV/CSV）外，**必须同步保存对应的轻量原生结果对象 `.rds`**（如 `gseaResult`、`CellDataSet`、`irGSEA` 评分对象、`CellChat`、`survfit` 等，可先剥离大原始矩阵瘦身），严禁只导出扁平表导致绘图端被迫手搓重画；
+     3. **L1 → L2 → L3 参数优先调优阶梯（Stage 6 禁无故重画）**：`L1` 必先用 `args()` / `formals()` 核查原生绘图函数全部参数并直接调参出图；`L2` 允许在原生返回值基础上叠加 `ggplot2` / 装饰修饰；仅当实测包级硬限制（如 R 4.5 崩溃或原包确实无法表达目标元素）并在 `panel_spec.yaml` 写明 `native_tier: L3` 与 `native_fn_escalation_reason` 后，才允许底层 `ggplot2` / `grid` 重建；
+     4. **QA 双向门禁**：计算验收核查原生绘图所需 `.rds` 对象齐全，视觉验收拦截“已装原包且对象在手却越级跳过 L1/L2 降级手搓”。
 
 ## 二、模板槽位、Schema v2 面板清单与方法清单契约
 
