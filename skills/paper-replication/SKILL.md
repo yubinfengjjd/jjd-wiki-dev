@@ -30,7 +30,7 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
      1. **外粗内细描边随原图**：严格对照 400-DPI 原图裁剪 1:1 还原描边建筑层级（原图为粗黑外框 `lwd=1.6–1.8` + 细炭灰内格线 `#3D3D3D lwd=0.7–0.8` 则绝不擅改粗白隙；原图用白间隙才用白间隙），色条配等质感粗实黑框与内刻度；
      2. **双轴粗短黑刻度线**：原图带行/列短刻度线或 `tidydr::theme_dr()` 左下短角标 L 轴时必须 1:1 补齐于独立防撞走廊；
      3. **真排版符号与扎实字重**：强制真数学上标（如 `expression(bolditalic(SPP1^"+"*TAM))` 紧致无多余空格）与标准减号 `−`（`intToUtf8(0x2212L)`），拉齐原图饱满字号字重；
-     4. **饱满格内符号与单格精确长宽比（`<=1%`）**：格内 `+`/`*` 符号笔画饱满清晰（中浅色格用纯黑 `#111111`，仅极暗底才反白 `#F5F5F5`），按 400-DPI 裁剪锁定单格长宽比，诚实统计边界注记克制置于底栏小号灰斜体。
+     4. **饱满格内符号与单格精确长宽比（`<=1%`）**：格内 `+`/`*` 符号笔画饱满清晰（中浅色格用纯黑 `#111111`，仅极暗底才反白 `#F5F5F5`），按 400-DPI 裁剪锁定单格长宽比，统计边界与方法学披露统一写入伴随文件 `runs/<fig>_notes.md`（严禁污染图面，详见铁律 7）。
    - **原生绘图函数敏感度与计算-绘图对象直通（铁律 5）**：
      1. **视觉指纹溯源**：拆解面板前先识别原图是否由领域包原生绘图函数直接绘出（如 `irGSEA.upset` / `irGSEA.bubble` / `irGSEA.heatmap`、`GseaVis::gseaNb`、`monocle::plot_cell_trajectory`、`Seurat::VlnPlot(stack=TRUE)` + `tidydr::theme_dr`、`CellChat::netVisual_circle` / `netVisual_bubble`、`scDist::scDistPlot`、`ComplexHeatmap::Heatmap` / `oncoPrint` / `UpSet`、`corrplot`、`survminer::ggsurvplot`、`rmda::plot_decision_curve(cost.benefit.axis=TRUE)`）；
      2. **计算-绘图对象直通（Stage 5 必留原生 `.rds`）**：若某面板由包原生绘图函数出图，计算阶段除落盘冻结统计表（TSV/CSV）外，**必须同步保存对应的轻量原生结果对象 `.rds`**（如 `gseaResult`、`CellDataSet`、`irGSEA` 评分对象、`CellChat`、`survfit` 等，可先剥离大原始矩阵瘦身），严禁只导出扁平表导致绘图端被迫手搓重画；
@@ -41,6 +41,11 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
      2. **禁样式一刀切**：严禁把热图类黑外框/黑描边/白底箱线默认强套到无描边小提琴+黑点须线（`pointrange`）、独立分面点图或开放轴去离群点箱线图上；
      3. **原生结构参数必检**：先查决定视觉拓扑的高级原生参数（如 `Seurat::DotPlot(features = named_list)` 多框分面、`ComplexHeatmap::draw(align_heatmap_legend = "heatmap_center")` 色条主体居中、`gghalves::geom_half_violin()` 真拼合半小提琴）；
      4. **T3 6 维逐格视觉 Diff 否决门禁**：严禁仅凭“无重叠无裁切”放行，凡图型亚型偷换、物理分面退化为虚线、原图无离群点却满屏黑点、色条未随主体居中、吸管色阶跑偏或标题漏上标，一律判 `D1/D4 fail` 打回。
+   - **图面纯净与披露分层制 + 光学字号/画布比例守恒律（铁律 7）**：
+     1. **严禁画布污染（铁律 7A）**：出版图面上只允许出现原刊同类型的文字与元素，绝对禁止在图顶/图底凭空添加原文不存在的灰白色副标题、长脚注或 QA 免责说明；
+     2. **披露分层强绑定**：全部方法学边界、供体/样本数细节、排除例数、探索性切点、敏感性分析与色阶截断说明必须写入每张图的伴随文件 **`runs/<fig>_notes.md`**（同步入 `source.json` / Figure Legend），图面既有标签自身保持 100% 写实零造假；
+     3. **光学字号/画布比例守恒（铁律 7B）**：字号、粗斜体字重、线宽与表文/留白占比必须按 `画布物理宽 / 标准出版页宽 (~7.2 in)` 等比换算，动笔前解剖卡扩至 **8 维**（新增 `typography_optical_scale` 与 `spatial_proportion_anchors`），杜绝大画布配 6–8 pt 蚂蚁字与空旷白洞；
+     4. **QA 反向纪律与双尺度验收**：严禁 QA 再要求往图面塞多余灰白字，反之成品图面见多余灰白字或在 100% 整图阅读比例下字号/比例/落位明显失衡，一律直接判 `D4/D6 fail` 打回。
 
 ## 二、模板槽位、Schema v2 面板清单与方法清单契约
 
