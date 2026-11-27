@@ -36,6 +36,11 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
      2. **计算-绘图对象直通（Stage 5 必留原生 `.rds`）**：若某面板由包原生绘图函数出图，计算阶段除落盘冻结统计表（TSV/CSV）外，**必须同步保存对应的轻量原生结果对象 `.rds`**（如 `gseaResult`、`CellDataSet`、`irGSEA` 评分对象、`CellChat`、`survfit` 等，可先剥离大原始矩阵瘦身），严禁只导出扁平表导致绘图端被迫手搓重画；
      3. **L1 → L2 → L3 参数优先调优阶梯（Stage 6 禁无故重画）**：`L1` 必先用 `args()` / `formals()` 核查原生绘图函数全部参数并直接调参出图；`L2` 允许在原生返回值基础上叠加 `ggplot2` / 装饰修饰；仅当实测包级硬限制（如 R 4.5 崩溃或原包确实无法表达目标元素）并在 `panel_spec.yaml` 写明 `native_tier: L3` 与 `native_fn_escalation_reason` 后，才允许底层 `ggplot2` / `grid` 重建；
      4. **QA 双向门禁**：计算验收核查原生绘图所需 `.rds` 对象齐全，视觉验收拦截“已装原包且对象在手却越级跳过 L1/L2 降级手搓”。
+   - **动笔前 400-DPI 视觉拓扑解剖卡与 6 维视觉 Diff 否决门禁（铁律 6）**：
+     1. **开工前 6 字段视觉拓扑解剖卡**：动笔前对照 400-DPI 原图裁剪在 `panel_spec.yaml` 锁死 6 项结构化字段（`geometry_topology` 图型亚型、`frame_grid_separator` 外框/网格/物理分面、`stroke_and_outliers` 描边与 `outlier.shape = NA`、`legend_alignment` 相对热图/绘图主体居中、`palette_eyedropper` 400-DPI 吸管采色、`typography_callouts` 含标题全位置真上标 `⁺`/减号 `−` 与引导线）；
+     2. **禁样式一刀切**：严禁把热图类黑外框/黑描边/白底箱线默认强套到无描边小提琴+黑点须线（`pointrange`）、独立分面点图或开放轴去离群点箱线图上；
+     3. **原生结构参数必检**：先查决定视觉拓扑的高级原生参数（如 `Seurat::DotPlot(features = named_list)` 多框分面、`ComplexHeatmap::draw(align_heatmap_legend = "heatmap_center")` 色条主体居中、`gghalves::geom_half_violin()` 真拼合半小提琴）；
+     4. **T3 6 维逐格视觉 Diff 否决门禁**：严禁仅凭“无重叠无裁切”放行，凡图型亚型偷换、物理分面退化为虚线、原图无离群点却满屏黑点、色条未随主体居中、吸管色阶跑偏或标题漏上标，一律判 `D1/D4 fail` 打回。
 
 ## 二、模板槽位、Schema v2 面板清单与方法清单契约
 
