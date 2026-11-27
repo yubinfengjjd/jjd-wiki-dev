@@ -1288,39 +1288,33 @@ _FIG_SCRIPT_EXTS = frozenset({".r", ".rmd", ".qmd", ".py", ".ipynb", ".sh", ".m"
 def _stem_has_fig_token(stem: str, token: str) -> bool:
     return bool(token and re.search(rf"(?:^|[^a-z0-9]){re.escape(token)}(?:$|[^a-z0-9])", stem))
 
-
 def _short_fig_prefix(fig_slug: str, target_entries: list | None) -> tuple[str | None, list[str]]:
     slug = fig_slug.lower()
     base = next((str(e.get("base_slug") or "").lower() for e in (target_entries or []) if str(e.get("fig_id") or "").lower() == slug), "")
-    if not base:
-        m = re.match(r"^(s?fig\d+)-", slug)
-        base = m.group(1) if m else ""
+    base = base or (m.group(1) if (m := re.match(r"^(s?fig\d+)-", slug)) else "")
     if not base or base == slug:
         return None, []
-    conflicts = [
-        str(e.get("fig_id") or "") for e in (target_entries or [])
-        if (fid := str(e.get("fig_id") or "").lower()) != slug
-        and (fid == base or str(e.get("base_slug") or "").lower() == base or fid.startswith(base + "-"))
-    ]
+    conflicts = [str(e.get("fig_id") or "") for e in (target_entries or []) if (fid := str(e.get("fig_id") or "").lower()) != slug and (fid == base or str(e.get("base_slug") or "").lower() == base or fid.startswith(base + "-"))]
     return base, conflicts
 
-
-def figure_script_binding_error(
-    pdir: Path, fig_slug: str, script_rels: list, *, target_entries: list | None = None
-) -> str | None:
-    """Verify bound --scripts include a real plotting entrypoint for the target figure."""
+def _figure_script_matcher(fig_slug: str, target_entries: list | None, all_entries: list | None = None):
     slug = fig_slug.lower()
-    stems = [PurePosixPath(rel).stem.lower() for rel in script_rels]
-    other_ids = [fid for e in (target_entries or []) if (fid := str(e.get("fig_id") or "").lower()) and fid != slug]
+    known = all_entries if all_entries is not None else (target_entries or [])
+    other_ids = sorted({fid for e in known if (fid := str(e.get("fig_id") or "").lower()) and fid != slug})
     short_prefix, conflicts = _short_fig_prefix(slug, target_entries)
     allowed_short = short_prefix if (short_prefix and not conflicts) else None
-
-    def _matches_target(s: str) -> bool:
+    def _matches(s: str) -> bool:
         if _stem_has_fig_token(s, slug) and not any(len(o) > len(slug) and _stem_has_fig_token(s, o) for o in other_ids):
             return True
         return bool(allowed_short) and _stem_has_fig_token(s, allowed_short) and not any(_stem_has_fig_token(s, o) for o in other_ids)
+    return _matches, other_ids, short_prefix, conflicts
 
-    if any(_matches_target(s) for s in stems):
+def figure_script_binding_error(pdir: Path, fig_slug: str, script_rels: list, *, target_entries: list | None = None, all_entries: list | None = None) -> str | None:
+    """Verify bound --scripts include a real plotting entrypoint for the target figure."""
+    slug = fig_slug.lower()
+    stems = [PurePosixPath(rel).stem.lower() for rel in script_rels]
+    matches, other_ids, short_prefix, conflicts = _figure_script_matcher(slug, target_entries, all_entries)
+    if any(matches(s) for s in stems):
         return None
     other_hits = sorted({o for s in stems for o in other_ids if _stem_has_fig_token(s, o) and (len(o) > len(slug) or not _stem_has_fig_token(s, slug))})
     if other_hits:
@@ -1332,10 +1326,7 @@ def figure_script_binding_error(
     if other_refs:
         return f"--scripts 绑定的脚本指向其他目标图（{', '.join(other_refs)}），缺少图 {fig_slug} 的实际绘图入口脚本"
     fig_dir = pdir / "src" / "figures"
-    dedicated = [
-        fp.relative_to(pdir).as_posix() for fp in (sorted(fig_dir.iterdir()) if fig_dir.is_dir() else ())
-        if fp.is_file() and confined(fp, fig_dir, pdir) and fp.suffix.lower() in _FIG_SCRIPT_EXTS and _matches_target(fp.stem.lower())
-    ]
+    dedicated = [fp.relative_to(pdir).as_posix() for fp in (sorted(fig_dir.iterdir()) if fig_dir.is_dir() else ()) if fp.is_file() and confined(fp, fig_dir, pdir) and fp.suffix.lower() in _FIG_SCRIPT_EXTS and matches(fp.stem.lower())]
     if dedicated:
         return f"检测到目标图专属绘图脚本 {dedicated[0]}，--scripts 必须绑定匹配 {fig_slug} 的绘图入口脚本（不能只绑定共享主题/辅助脚本或其他脚本）"
     if all(any(tok in stem for tok in _SHARED_HELPER_STEM_TOKENS) for stem in stems):

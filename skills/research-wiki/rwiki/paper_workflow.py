@@ -38,14 +38,13 @@ from .panel_manifest import (
 from .paper_exclusions import exclude_figure, extract_excluded_fig_ids
 from .paper import (
     _atomic_replace_file,
+    _figure_script_matcher,
     _load_paper,
     _load_paper_strict,
     _paper_dir,
     _paper_lock,
     _resolve_main_pdf,
     _save_paper,
-    _short_fig_prefix,
-    _stem_has_fig_token,
     figure_script_binding_error,
     parse_plan_scale_strategy,
     validate_pdf_file,
@@ -1384,6 +1383,7 @@ def _validate_one_figure_review(
         scripts_map[rel] = sha256_bytes_strict(fp)
 
     target_entries = _target_figure_entries(meta)
+    all_entries = _target_figure_entries(meta, include_excluded=True)
     clean_no_scripts = (no_scripts_reason or "").strip()
     if verdict == "pass":
         if not outputs_map:
@@ -1394,23 +1394,18 @@ def _validate_one_figure_review(
                 "（确无本地脚本的特殊情况请显式提供 --no-scripts-reason <说明>）"
             )
         if clean_no_scripts and not scripts_map:
-            short_p, conflicts = _short_fig_prefix(fig_slug, target_entries)
-            allowed_short = short_p if (short_p and not conflicts) else None
+            matches_script, *_ = _figure_script_matcher(fig_slug, target_entries, all_entries)
             fig_dir = pdir / "src" / "figures"
             if fig_dir.is_dir():
                 for fp in sorted(fig_dir.iterdir()):
-                    st = fp.stem.lower()
-                    if fp.is_file() and confined(fp, fig_dir, pdir) and (
-                        _stem_has_fig_token(st, fig_slug.lower())
-                        or (allowed_short and _stem_has_fig_token(st, allowed_short))
-                    ):
+                    if fp.is_file() and confined(fp, fig_dir, pdir) and matches_script(fp.stem.lower()):
                         rel_script = fp.relative_to(pdir).as_posix()
                         raise WikiError(
                             f"检测到目标图专属绘图脚本 {rel_script}，禁止使用 --no-scripts-reason 跳过绑定"
                         )
         if scripts_map:
             bind_err = figure_script_binding_error(
-                pdir, fig_slug, sorted(scripts_map), target_entries=target_entries
+                pdir, fig_slug, sorted(scripts_map), target_entries=target_entries, all_entries=all_entries
             )
             if bind_err:
                 raise WikiError(bind_err)

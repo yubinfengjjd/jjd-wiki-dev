@@ -1449,3 +1449,31 @@ def test_v59_review_figure_sfig_short_prefix_binding_and_guards(tmp_path: Path):
         side_by_side="review/sbs.png", outputs=["runs/out.png"],
         scripts=["src/figures/sfig01-moesm1.R"],
     )
+
+    # T4-R2: Even after sfig01-moesm2 is excluded via paper exclude, binding sfig01-moesm2.R to
+    # sfig01-moesm1 must still be rejected, while generic sfig01.R and sfig01-moesm1.R pass
+    exclude_figure(config, "2026-sfig", fig_id="sfig01-moesm2", reason="Excluded duplicate source", by="author")
+    with pytest.raises(WikiError, match="其他目标图"):
+        review_figure(
+            config, "2026-sfig", fig_id="sfig01-moesm1", dims=dims, by="Reviewer-QA",
+            side_by_side="review/sbs.png", outputs=["runs/out.png"],
+            scripts=["src/figures/sfig01-moesm2.R"], round_num=2,
+        )
+    review_figure(
+        config, "2026-sfig", fig_id="sfig01-moesm1", dims=dims, by="Reviewer-QA",
+        side_by_side="review/sbs.png", outputs=["runs/out.png"],
+        scripts=["src/figures/sfig01.R"], round_num=2,
+    )
+    review_figure(
+        config, "2026-sfig", fig_id="sfig01-moesm1", dims=dims, by="Reviewer-QA",
+        side_by_side="review/sbs.png", outputs=["runs/out.png"],
+        scripts=["src/figures/sfig01-moesm1.R"], round_num=3,
+    )
+    # --no-scripts-reason reuses the same matcher: when only excluded sfig01-moesm2.R remains on disk, it does not falsely block sfig01-moesm1
+    for nm in ("sfig01.R", "sfig01_panels.R", "sfig01-moesm1.R"):
+        (fig_dir / nm).unlink()
+    review_figure(
+        config, "2026-sfig", fig_id="sfig01-moesm1", dims=dims, by="Reviewer-QA",
+        side_by_side="review/sbs.png", outputs=["runs/out.png"],
+        no_scripts_reason="only excluded peer script remains", round_num=4,
+    )
