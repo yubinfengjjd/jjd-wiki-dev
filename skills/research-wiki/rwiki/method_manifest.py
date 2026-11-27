@@ -92,13 +92,16 @@ def candidate_method_manifest_errors(
     planned_code_paths: set[str] | None = None,
 ) -> list[str]:
     """Validate existing workflow `method-manifest.yaml` or workspace candidate against planned archival scripts."""
-    wf_manifest = config.wiki_root / "methods" / workflow_id / METHOD_MANIFEST_FILENAME
+    wf_dir = config.wiki_root / "methods" / workflow_id
+    wf_manifest = wf_dir / METHOD_MANIFEST_FILENAME
     if wf_manifest.is_file():
         return method_manifest_errors(config, workflow_id)
+    found_candidate = False
     errors: list[str] = []
     for cand in (pdir / "review" / METHOD_MANIFEST_FILENAME, pdir / "src" / METHOD_MANIFEST_FILENAME):
         if not cand.is_file():
             continue
+        found_candidate = True
         try:
             data = yaml.safe_load(cand.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
@@ -127,6 +130,14 @@ def candidate_method_manifest_errors(
             if planned_code_paths is not None:
                 errors.extend(method_script_coverage_errors(declared_step_scripts, planned_code_paths))
         break
+    if not found_candidate:
+        if _panel_manifest_requires_method_manifest(wf_dir):
+            return method_manifest_errors(config, workflow_id)
+        if any(_panel_manifest_requires_method_manifest(d) for d in (pdir / "review", pdir / "src")):
+            return [
+                f"panel-manifest.yaml 为 schema_version >= 2，必须同时提供 {METHOD_MANIFEST_FILENAME}"
+                "（逐计算步骤声明方法入库处置 method_disposition）"
+            ]
     return errors
 
 

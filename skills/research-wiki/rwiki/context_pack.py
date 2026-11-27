@@ -365,6 +365,7 @@ def build_context_pack(
         inferred_scenario: str | None = explicit_scenario
         scenario_is_explicit = explicit_scenario is not None
         scenario_preconditions: list[dict[str, Any]] = []
+        omitted_scenario_steps: list[str] = []
         warnings: list[str] = []
 
         # Collect candidate sections with priority metadata for budget-aware assembly (M4)
@@ -843,10 +844,15 @@ def build_context_pack(
                         if sec["mandatory"] and _rem() > sep_len + len(heading) + 8:
                             # Fit partial mandatory first record so explicit requested target is ALWAYS visible!
                             first_rec = recs[0]
-                            avail = _rem() - needed_hdr - 1
+                            extra_note = ""
+                            if sid == "scenario" and len(recs) > 1:
+                                short_note = f"- （省略其余 {len(recs) - 1} 步）"
+                                if _rem() - needed_hdr - 1 - (1 + len(short_note)) >= 12:
+                                    extra_note = short_note
+                            avail = _rem() - needed_hdr - 1 - ((1 + len(extra_note)) if extra_note else 0)
                             snippet = first_rec["text"][:avail].rstrip()
                             if snippet:
-                                block_str = heading + "\n" + snippet
+                                block_str = heading + "\n" + snippet + (("\n" + extra_note) if extra_note else "")
                                 parts.append(block_str)
                                 used += sep_len + len(block_str)
                                 if sid == "methods":
@@ -856,11 +862,14 @@ def build_context_pack(
                                             included["templates"].append(tid)
                                 elif sid == "scenario":
                                     included["scenario"] = sec["meta"]["scenario"]
+                                    omitted_scenario_steps = [r["step_id"] for r in recs[1:]]
                                     if first_rec.get("precondition_entry") and "前置红线" in snippet:
                                         scenario_preconditions.append(first_rec["precondition_entry"])
                                 elif sid == "local_project" and first_rec["kind"] == "lesson":
                                     visible_local_lessons += 1
                                 continue
+                        if sid == "scenario":
+                            omitted_scenario_steps = [r["step_id"] for r in recs]
                         omitted_sections.append(sid)
                         continue
 
@@ -911,11 +920,11 @@ def build_context_pack(
                                         elif sid == "local_project" and rec["kind"] == "lesson":
                                             visible_local_lessons += 1
                             break
-                    # When a scenario section had to omit steps due to budget, add an explicit omission notice
+                    # When a scenario section had to omit steps due to budget, reserve room for an explicit omission notice
                     if sid == "scenario" and added_any and len(kept_scenario_recs) < len(recs):
                         sc_slug = sec["meta"]["scenario"]
                         omitted_steps = len(recs) - len(kept_scenario_recs)
-                        note = f"- （因字符预算受限，省略其余 {omitted_steps} 个步骤；完整步骤请用 rwiki show {sc_slug}）"
+                        note = f"- （因字符预算受限，省略其余 {omitted_steps} 步；完整见 rwiki show {sc_slug}）"
                         while sec_used + 1 + len(note) > _rem() and len(kept_scenario_recs) > 1:
                             dropped = kept_scenario_recs.pop()
                             popped_line = sec_lines.pop()
@@ -923,10 +932,36 @@ def build_context_pack(
                             if dropped.get("precondition_entry") and dropped["precondition_entry"] in scenario_preconditions:
                                 scenario_preconditions.remove(dropped["precondition_entry"])
                             omitted_steps = len(recs) - len(kept_scenario_recs)
-                            note = f"- （因字符预算受限，省略其余 {omitted_steps} 个步骤；完整步骤请用 rwiki show {sc_slug}）"
+                            note = f"- （因字符预算受限，省略其余 {omitted_steps} 步；完整见 rwiki show {sc_slug}）"
+                        if sec_used + 1 + len(note) > _rem() and len(kept_scenario_recs) == 1:
+                            avail_step = _rem() - needed_hdr - 1 - (1 + len(note))
+                            if avail_step < 16:
+                                note = f"- （省略其余 {omitted_steps} 步）"
+                                avail_step = _rem() - needed_hdr - 1 - (1 + len(note))
+                            if avail_step >= 12:
+                                raw_first = sec_lines[-1]
+                                kept_lns: list[str] = []
+                                cur_l = 0
+                                for ln in raw_first.splitlines():
+                                    add_l = len(ln) + (1 if kept_lns else 0)
+                                    if cur_l + add_l <= avail_step:
+                                        kept_lns.append(ln)
+                                        cur_l += add_l
+                                    else:
+                                        break
+                                trimmed = "\n".join(kept_lns).rstrip() if kept_lns else raw_first[:avail_step].rstrip()
+                                sec_used -= 1 + len(sec_lines[-1])
+                                sec_lines[-1] = trimmed
+                                sec_used += 1 + len(trimmed)
+                                first_entry = kept_scenario_recs[0].get("precondition_entry")
+                                if first_entry and "前置红线" not in trimmed and first_entry in scenario_preconditions:
+                                    scenario_preconditions.remove(first_entry)
                         if sec_used + 1 + len(note) <= _rem():
                             sec_lines.append(note)
                             sec_used += 1 + len(note)
+                        omitted_scenario_steps = [r["step_id"] for r in recs[len(kept_scenario_recs):]]
+                    elif sid == "scenario" and not added_any:
+                        omitted_scenario_steps = [r["step_id"] for r in recs]
                     # Drop orphan lessons heading if zero lessons fit
                     if sid == "local_project" and sec_lines and sec_lines[-1] == "### 已确认经验（accepted lessons）":
                         sec_lines.pop()
@@ -1006,7 +1041,7 @@ def build_context_pack(
         omitted_templates = sorted(set(all_matched_templates) - set(included["templates"]))
         omitted_interfaces = sorted(set(all_matched_interfaces) - set(included["interfaces"]))
         omitted_local_lessons = max(0, total_local_lessons - visible_local_lessons)
-        if omitted_methods or omitted_templates or omitted_interfaces or omitted_local_lessons > 0 or omitted_sections:
+        if omitted_methods or omitted_templates or omitted_interfaces or omitted_local_lessons > 0 or omitted_scenario_steps or omitted_sections:
             truncated = True
 
         clean_warnings = [_sanitize_text(w) for w in warnings]
@@ -1030,11 +1065,15 @@ def build_context_pack(
             "warnings": clean_warnings,
             "included": included,
             "scenario_preconditions": scenario_preconditions,
+            "omitted_scenario_steps": omitted_scenario_steps,
+            "omitted_scenario_step_count": len(omitted_scenario_steps),
             "omitted": {
                 "methods": omitted_methods,
                 "templates": omitted_templates,
                 "interfaces": omitted_interfaces,
                 "local_lessons_count": omitted_local_lessons,
+                "scenario_steps": omitted_scenario_steps,
+                "scenario_step_count": len(omitted_scenario_steps),
                 "sections": omitted_sections,
             },
             "markdown": markdown,

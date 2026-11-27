@@ -822,3 +822,118 @@ def test_lint_validates_scenario_step_interfaces_not_requires(wiki_repo):
     ], id="iface-check", title="接口检查场景"), BODY)
     errors_after = [line for line in lint(config) if line.startswith("ERROR ")]
     assert not any("iface-check.md" in e and ("interface" in e or "outputs" in e) for e in errors_after)
+
+
+def test_check_publish_readiness_requires_method_manifest_for_v2_panel_manifest(wiki_repo, tmp_path):
+    """BLOCKER: both first-publish candidate and existing target v2 panel-manifest require method-manifest.yaml."""
+    from dataclasses import replace
+    from rwiki.paper import _ensure_paper_scaffold, _paper_dir, _save_paper, check_publish_readiness
+
+    config, _, _ = wiki_repo
+    config = replace(config, sources_root=tmp_path / "sources")
+    _seed_gallery(config, entry="demo-entry")
+
+    # Case 1: First-publish candidate v2 panel-manifest WITHOUT method-manifest.yaml
+    pdir1 = _paper_dir(config, "demo-v2-cand")
+    _ensure_paper_scaffold(pdir1)
+    _save_paper(pdir1, {
+        "schema_version": 2, "paper_id": "demo-v2-cand", "title": "Demo V2 Candidate",
+        "stage": "S7_WIKI_PUBLISH", "gallery_entry": "demo-entry",
+    })
+    (pdir1 / "src" / "panels").mkdir(parents=True, exist_ok=True)
+    (pdir1 / "src" / "panels" / "fig01_a.R").write_text("# panel A\n", encoding="utf-8")
+    _panel_manifest(pdir1 / "review", [_computed_panel("code/panels/fig01_a.R")], gallery_entry="demo-entry")
+
+    rep1 = check_publish_readiness(
+        config, "demo-v2-cand", workflow_id="demo-v2-cand-wf", title="首发候选缺方法清单测试",
+    )
+    assert any("panel-manifest.yaml 为 schema_version >= 2" in e and "method-manifest.yaml" in e for e in rep1["errors"])
+
+    # Case 2: Existing target workflow has v2 panel-manifest WITHOUT method-manifest.yaml
+    pdir2 = _paper_dir(config, "demo-v2-existing")
+    _ensure_paper_scaffold(pdir2)
+    _save_paper(pdir2, {
+        "schema_version": 2, "paper_id": "demo-v2-existing", "title": "Demo V2 Existing",
+        "stage": "S7_WIKI_PUBLISH", "gallery_entry": "demo-entry",
+    })
+    wf_dir = config.wiki_root / "methods" / "demo-v2-existing-wf"
+    _touch(wf_dir, "code/panels/fig01_a.R")
+    _panel_manifest(wf_dir, [_computed_panel("code/panels/fig01_a.R")], gallery_entry="demo-entry")
+
+    rep2 = check_publish_readiness(
+        config, "demo-v2-existing", workflow_id="demo-v2-existing-wf", title="已有目标缺方法清单测试",
+    )
+    assert any("panel-manifest.yaml 为 schema_version >= 2" in e and "method-manifest.yaml" in e for e in rep2["errors"])
+
+    # Case 3: Providing a v1 method-manifest.yaml satisfies the requirement cleanly
+    _method_manifest(pdir1 / "review", "demo-v2-cand-wf", [_step("s01", "code/01_step.R")], schema_version=1)
+    rep1_v1 = check_publish_readiness(
+        config, "demo-v2-cand", workflow_id="demo-v2-cand-wf", title="首发候选兼容v1方法清单",
+    )
+    assert not any("必须同时提供 method-manifest.yaml" in e for e in rep1_v1["errors"])
+
+
+def test_pack_explicit_scenario_ultra_tight_700_and_400_budgets(wiki_repo):
+    """MAJOR: ultra-tight budgets (700 & 400 chars) on a realistic 4-step scenario always preserve
+    the omission notice in Markdown and expose consistent omitted step IDs/count in JSON."""
+    config, _, _ = wiki_repo
+    root = config.wiki_root
+    _write_method(root, mid="survival-prognosis-analysis", title="生存分析与临床预后建模")
+    (root / "scenarios").mkdir(exist_ok=True)
+    steps = [
+        {
+            "step": 1, "id": "km-stratification", "title": "生存分层与 Kaplan-Meier 曲线检验",
+            "method_id": "survival-prognosis-analysis",
+            "when": "已有个体随访时间、事件结局与分组变量，需比较两组或多组生存差异并展示风险表时",
+            "preconditions": [
+                "结局编码（0=删失/1=事件）与随访时间单位（天/月/年）必须先核对一致，禁止混用不同单位队列",
+                "检查有效事件数（建议 EPV >= 10）与分组完全分离",
+                "≥3 组两两 log-rank 比较必须做多重检验校正（BH/Holm）并校验比例风险假设",
+            ],
+            "templates": ["methods/survival-prognosis-analysis", "templates/km-survival-curve"],
+            "next_steps": ["cox-feature-selection", "nonlinear-rcs-risk"],
+        },
+        {
+            "step": 2, "id": "cox-feature-selection", "title": "LASSO/Cox 预后变量筛选与亚组风险森林图",
+            "method_id": "survival-prognosis-analysis",
+            "when": "需要从候选特征中筛选预后基因构建风险评分，或汇报多因素/亚组 HR 置信区间时",
+            "preconditions": ["LASSO 变量筛选与最佳截断值仅允许在训练折内拟合，严禁窥视测试集"],
+        },
+        {
+            "step": 3, "id": "nonlinear-rcs-risk", "title": "连续暴露非线性风险（RCS 限制性立方样条）",
+            "method_id": "survival-prognosis-analysis",
+            "when": "评估连续型标志物或临床指标与结局风险之间是否存在非线性剂量-反应关系时",
+            "preconditions": ["节点数（通常 3–5）须事前设定并报告非线性检验 P 值"],
+        },
+        {
+            "step": 4, "id": "model-discrimination-calibration", "title": "模型区分度（ROC/timeROC）、校准与 DCA 临床净获益评估",
+            "method_id": "survival-prognosis-analysis",
+            "when": "冻结临床预后或诊断模型后，综合评价列线图、时间依赖 AUC、校准度与临床净获益时",
+            "preconditions": ["内部验证与独立外部队列性能必须分开报告"],
+        },
+    ]
+    write_page(
+        root / "scenarios" / "clinical-prediction-survival.md",
+        _scenario_meta(
+            steps,
+            id="clinical-prediction-survival",
+            title="临床预测与生存分析",
+            summary="队列随访或二分类结局：生存曲线、HR 森林图、预后模型构建与评价（区分度、校准、临床获益）。",
+        ),
+        BODY,
+    )
+
+    expected_omitted = [
+        "cox-feature-selection",
+        "nonlinear-rcs-risk",
+        "model-discrimination-calibration",
+    ]
+    for budget in (700, 400):
+        pack = build_context_pack(config, scenario_id="clinical-prediction-survival", max_chars=budget)
+        assert pack["truncated"] is True, budget
+        assert len(pack["markdown"]) <= budget, budget
+        assert "省略其余 3 步" in pack["markdown"], (budget, pack["markdown"])
+        assert pack["omitted_scenario_steps"] == expected_omitted, budget
+        assert pack["omitted_scenario_step_count"] == 3, budget
+        assert pack["omitted"]["scenario_steps"] == expected_omitted, budget
+        assert pack["omitted"]["scenario_step_count"] == 3, budget
