@@ -33,9 +33,11 @@ const flow = (stage: string, queue: string | null, label: string, reason = '') =
 const noRun = { url: null, kind: 'none', label: '暂无运行图' };
 
 {
-  const html = renderToStaticMarkup(<Gallery data={dataOf([])} />);
-  assert.ok(html.includes('绘图代码'), 'Gallery must expose reusable native/custom plot code separately from templates');
   const plot = {path: 'methods/plot-code.md', meta: {type: 'method',id:'plot-code',title:'依赖与自定义绘图',method_kind:'technical',status:'draft',tags:[],inputs:[],outputs:[],source:{kind:'written'},license:'none',cite:[],favorite:false,code_roles:['visualization'],implementations:[{id:'native-route',title:'irGSEA 原生热图',language:'R',entrypoint:'code/native.R:plot',dependencies:['irGSEA']}]},implementation_status:[{id:'native-route',state:'not_run',scope:'missing package'}]};
+  const emptyHtml = renderToStaticMarkup(<Gallery data={dataOf([])} />);
+  assert.ok(!emptyHtml.includes('绘图代码 (0)'), 'Gallery must hide empty 绘图代码 (0) button when no plotting code exists');
+  const html = renderToStaticMarkup(<Gallery data={dataOf([plot])} />);
+  assert.ok(html.includes('绘图代码 (1)'), 'Gallery must expose reusable native/custom plot code separately from templates');
   const hidden = { ...plot, path:'methods/archived-plot.md', meta:{...plot.meta,id:'archived-plot',title:'已归档不展示',status:'archived'} };
   const shelf = renderToStaticMarkup(<PlottingCodeShelf data={dataOf([plot,plot,hidden])} query="irGSEA" />);
   assert.equal((shelf.match(/class="source-card method-code-card"/g) || []).length,1,'same code page appears once');

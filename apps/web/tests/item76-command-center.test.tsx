@@ -13,9 +13,11 @@ import { Flow } from '../src/flow';
 import { App } from '../src/App';
 import { Gallery } from '../src/views/Gallery';
 import { LiveOpsView } from '../src/views/LiveOpsView';
+import { MethodsPapersView, scenarioPreconditions } from '../src/views/MethodsPapersView';
 import { TemplateInspectorDrawer } from '../src/views/TemplateInspectorDrawer';
 import { BeforeAfterSlider } from '../src/views/BeforeAfterSlider';
 import { PaperDetailSection } from '../src/views/PapersView';
+import { extractDeltaEffects, mergePagesInPlace } from '../src/liveSync';
 
 const graph = { nodes: [], links: [] };
 const TAXONOMY = { total: 0, domains: [], purposes: [], unclassified: [] };
@@ -337,7 +339,111 @@ async function main() {
     assert.ok(html.includes('aria-valuemin="0"') && html.includes('aria-valuemax="100"'), 'slider bounds');
     assert.ok(html.includes('crop=left'), 'original crop URL');
     assert.ok(html.includes('crop=right'), 'replica crop URL');
-    assert.ok(html.includes('原图 ORIGINAL') && html.includes('复刻 REPLICA'), 'micro labels');
+    assert.ok(html.includes('ba-ruler'), 'external top ruler bar outside canvas');
+    assert.ok(!html.includes('ba-label'), 'no overlapping labels inside image canvas');
+    assert.ok(html.includes('原图 ORIGINAL') && html.includes('50%') && html.includes('复刻 REPLICA'), 'ruler labels and percent');
+  });
+
+  await check('Gallery hides 绘图代码 button when codePages is empty and shows it when non-empty', () => {
+    const gold = tplPage('tpl-gold', '单细胞 UMAP 金标准', { craft_tier: 'gold' });
+    const htmlEmpty = renderToStaticMarkup(<Gallery data={dataOf([gold])} />);
+    assert.ok(!htmlEmpty.includes('绘图代码 (0)'), 'empty code shelf button must be hidden');
+    assert.ok(!htmlEmpty.includes('绘图代码'), 'no code shelf button when count=0');
+
+    const techMethod: PageSummary = {
+      path: 'methods/plot-helper.md',
+      meta: {
+        type: 'method',
+        id: 'plot-helper',
+        title: '配色助手',
+        status: 'ready',
+        method_kind: 'technical',
+        summary: 'helper',
+        tags: [],
+        favorite: false,
+        inputs: [],
+        outputs: [],
+        source: { kind: 'written' },
+        license: 'MIT',
+        cite: [],
+        code_roles: ['visualization'],
+        implementations: [{ id: 'native-route', title: '配色绘制', language: 'R', entrypoint: 'code/plot.R:run', dependencies: ['ggplot2'] }],
+      } as any,
+    };
+    const htmlWithCode = renderToStaticMarkup(<Gallery data={dataOf([gold, techMethod])} />);
+    assert.ok(htmlWithCode.includes('绘图代码 (1)'), 'code shelf button shown when non-empty');
+  });
+
+  await check('scenarioPreconditions scopes strictly to matched method steps (not whole scenario)', () => {
+    const scen: PageSummary = {
+      path: 'scenarios/s-ml.md',
+      preconditions: ['P1', 'P2', 'UNRELATED_1', 'UNRELATED_2'],
+      preconditions_by_method: {
+        'binary-ml-benchmark': ['P1', 'P2'],
+        'other-method': ['UNRELATED_1', 'UNRELATED_2'],
+      },
+      meta: {
+        type: 'scenario',
+        id: 's-ml',
+        title: 'ML 基准场景',
+        picks: ['methods/binary-ml-benchmark', 'methods/other-method'],
+        preconditions: ['P1', 'P2', 'UNRELATED_1', 'UNRELATED_2'],
+      },
+    };
+    const hub = { id: 'binary-ml-benchmark', path: 'methods/binary-ml-benchmark.md' } as any;
+    const redlines = scenarioPreconditions(hub, [scen]);
+    assert.deepEqual(
+      redlines.map((r) => r.text),
+      ['P1', 'P2'],
+      'must only include method-matched step preconditions',
+    );
+  });
+
+  await check('SSE atomic batch_delta merges upserts + deletes and marks methods/scenarios for silent Hub refresh', () => {
+    const m1: PageSummary = {
+      path: 'methods/m-one.md',
+      meta: {
+        type: 'method',
+        id: 'm-one',
+        title: '旧标题',
+        status: 'ready',
+        method_kind: 'analysis',
+        summary: 'old',
+        tags: [],
+        favorite: false,
+        inputs: [],
+        outputs: [],
+        source: { kind: 'written' },
+        license: 'MIT',
+        cite: [],
+        implementations: [],
+      } as any,
+    };
+    const t1 = tplPage('tpl-del', '待删模板');
+    const m1Updated: PageSummary = { ...m1, meta: { ...m1.meta, title: '新标题' } as any };
+
+    const effects = extractDeltaEffects({
+      rev: 8,
+      instance_id: 'a1b2c3d4',
+      kind: 'batch_delta',
+      paths: ['methods/m-one.md', 'templates/tpl-del.md'],
+      pages: [m1Updated],
+      deleted_paths: ['templates/tpl-del.md'],
+    });
+    assert.equal(effects.upsertedPages.length, 1);
+    assert.deepEqual(effects.deletedPaths, ['templates/tpl-del.md']);
+    assert.equal(effects.shouldResync, false);
+
+    const merged = mergePagesInPlace([m1, t1], effects.upsertedPages, effects.deletedPaths);
+    assert.equal(merged.pages.length, 1);
+    assert.equal(merged.pages[0].meta.title, '新标题');
+    assert.equal(merged.affectsMethodsHub, true);
+
+    const resyncEffects = extractDeltaEffects({ rev: 1, instance_id: 'newinst1', kind: 'resync', paths: [] });
+    assert.equal(resyncEffects.shouldResync, true);
+
+    const mpHtml = renderToStaticMarkup(<MethodsPapersView data={dataOf([m1Updated])} section="methods" />);
+    assert.ok(mpHtml.includes('新标题'), 'MethodsPapersView renders updated method title');
   });
 
   await check('PapersView renders notes disclosure strip and keeps receipt & manifest-only honesty', () => {

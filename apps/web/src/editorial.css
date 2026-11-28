@@ -1213,13 +1213,59 @@ body {
 
 /* ============ 1:1 Before/After Split Slider ============ */
 
+.ba-frame {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  border-radius: var(--ed-radius);
+  border: 1px solid var(--ed-border);
+  background: var(--ed-surface);
+  overflow: hidden;
+}
+
+.ba-ruler {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--ed-subtle);
+  border-bottom: 1px solid var(--ed-rule);
+  user-select: none;
+}
+
+.ba-ruler-side {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--ed-ink-2);
+}
+
+.ba-ruler-side.left {
+  text-align: left;
+}
+
+.ba-ruler-side.right {
+  text-align: right;
+}
+
+.ba-ruler-pct {
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ed-border);
+  background: var(--ed-surface);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ed-ink);
+}
+
 .ba-slider {
   position: relative;
   width: 100%;
   overflow: hidden;
-  border-radius: var(--ed-radius);
   background: var(--ed-surface);
-  border: 1px solid var(--ed-border);
   touch-action: none;
   user-select: none;
   cursor: ew-resize;
@@ -1298,23 +1344,6 @@ body {
   border-left: 6px solid var(--ed-ink);
   margin-left: 3px;
 }
-
-.ba-label {
-  position: absolute;
-  top: 10px;
-  padding: 3px 9px;
-  border-radius: 4px;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: var(--ed-surface);
-  background: rgba(20, 21, 23, 0.72);
-  pointer-events: none;
-  z-index: 2;
-}
-
-.ba-label-left { left: 10px; }
-.ba-label-right { right: 10px; }
 
 /* ============ Paper notes disclosure ============ */
 

@@ -4,10 +4,10 @@ import { api, cachePages, LiveOpsDelta, LiveOpsResponse, PageSummary } from './a
 export type LiveSyncStatus = 'live' | 'connecting' | 'offline';
 
 export interface LiveSyncHandlers {
-  /** In-place page patches from `page_upsert` deltas (no filter/search/scroll reset). */
+  /** In-place page patches from `page_upsert`/`batch_delta` deltas (no filter/search/scroll reset). */
   onPageUpsert?: (pages: PageSummary[]) => void;
   onPageDelete?: (paths: string[]) => void;
-  /** `resync` deltas or explicit `refetch_paths`: a quiet full-library resync. */
+  /** `resync` deltas, server restart (`instance_id` change), or explicit `refetch_paths`. */
   onResync?: () => void;
 }
 
@@ -21,6 +21,73 @@ export interface LiveSyncState {
 }
 
 const PULSE_MS = 600;
+
+export function isMethodOrScenarioPath(path: string): boolean {
+  return path.startsWith('methods/') || path.startsWith('scenarios/');
+}
+
+/** O(N) Map-based in-place merge for SSE page upserts and deletes (preserves order). */
+export function mergePagesInPlace(
+  prev: PageSummary[],
+  upserted: PageSummary[],
+  deletedPaths: string[] = [],
+): { pages: PageSummary[]; affectsMethodsHub: boolean } {
+  const gone = new Set(deletedPaths);
+  const fresh = new Map<string, PageSummary>();
+  for (const p of upserted) {
+    if (!gone.has(p.path)) fresh.set(p.path, p);
+  }
+  const merged: PageSummary[] = [];
+  for (const existing of prev) {
+    if (gone.has(existing.path)) continue;
+    const replacement = fresh.get(existing.path);
+    if (replacement) {
+      merged.push(replacement);
+      fresh.delete(existing.path);
+    } else {
+      merged.push(existing);
+    }
+  }
+  for (const added of fresh.values()) merged.push(added);
+
+  const affectsMethodsHub =
+    upserted.some((p) => isMethodOrScenarioPath(p.path)) ||
+    deletedPaths.some((path) => isMethodOrScenarioPath(path));
+
+  return { pages: merged, affectsMethodsHub };
+}
+
+export interface DeltaEffects {
+  pulsePaths: string[];
+  upsertedPages: PageSummary[];
+  deletedPaths: string[];
+  shouldResync: boolean;
+}
+
+/** Pure decoder for one SSE delta frame (supports atomic `batch_delta` with simultaneous upserts + deletes). */
+export function extractDeltaEffects(frame: LiveOpsDelta): DeltaEffects {
+  const paths = Array.isArray(frame.paths) ? frame.paths : [];
+  const deletedPaths = Array.isArray(frame.deleted_paths)
+    ? frame.deleted_paths
+    : frame.kind === 'page_delete'
+      ? paths
+      : [];
+  const upsertedPages = Array.isArray(frame.pages)
+    ? frame.pages.filter(
+        (p): p is PageSummary => Boolean(p && typeof p === 'object' && p.meta && typeof p.meta === 'object'),
+      )
+    : [];
+  const shouldResync =
+    frame.kind === 'resync' ||
+    (Array.isArray(frame.refetch_paths) && frame.refetch_paths.length > 0);
+  const pulseSet = new Set<string>([...paths, ...deletedPaths]);
+  return {
+    pulsePaths: [...pulseSet],
+    upsertedPages,
+    deletedPaths,
+    shouldResync,
+  };
+}
 
 function mergeOps(base: LiveOpsResponse | null, patch: Partial<LiveOpsResponse> | undefined, rev: number): LiveOpsResponse | null {
   if (!patch) return base ? { ...base, rev: Math.max(base.rev, rev) } : base;
@@ -37,7 +104,8 @@ function mergeOps(base: LiveOpsResponse | null, patch: Partial<LiveOpsResponse> 
 
 /**
  * Real-time vault sync: one-shot `/api/live/ops` fetch, then `/api/events` SSE for
- * `hello` and `delta` frames. Offline/test environments (no fetch/EventSource) degrade
+ * `hello` and atomic delta frames (`page_upsert`, `page_delete`, `batch_delta`,
+ * `paper_update`, `health_update`, `resync`). Offline/test environments degrade
  * to `status: 'offline'` without touching the page list.
  */
 export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHandlers): LiveSyncState {
@@ -48,6 +116,7 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
   );
   const [recentPaths, setRecentPaths] = useState<Set<string>>(() => new Set());
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const instanceIdRef = useRef<string | null>(null);
   const handlers = useRef({ onPageUpsert, onPageDelete, onResync });
   handlers.current = { onPageUpsert, onPageDelete, onResync };
   const mounted = useRef(true);
@@ -88,23 +157,22 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
 
   const applyDelta = useCallback((frame: LiveOpsDelta) => {
     if (!frame || typeof frame !== 'object') return;
+    if (typeof frame.instance_id === 'string' && frame.instance_id && !instanceIdRef.current) {
+      instanceIdRef.current = frame.instance_id;
+    }
     if (typeof frame.rev === 'number') setRev(frame.rev);
     if (frame.ops) setOps((prev) => mergeOps(prev, frame.ops, typeof frame.rev === 'number' ? frame.rev : 0));
-    const paths = Array.isArray(frame.paths) ? frame.paths : [];
-    if (paths.length) pulsePaths(paths);
-    if (frame.kind === 'page_upsert' && Array.isArray(frame.pages) && frame.pages.length) {
-      const fullPages = frame.pages.filter(
-        (p): p is PageSummary => Boolean(p && typeof p === 'object' && p.meta && typeof p.meta === 'object'),
-      );
-      if (fullPages.length) {
-        cachePages(fullPages);
-        handlers.current.onPageUpsert?.(fullPages);
-      }
+
+    const effects = extractDeltaEffects(frame);
+    if (effects.pulsePaths.length) pulsePaths(effects.pulsePaths);
+    if (effects.upsertedPages.length) {
+      cachePages(effects.upsertedPages);
+      handlers.current.onPageUpsert?.(effects.upsertedPages);
     }
-    if (frame.kind === 'page_delete' && paths.length) {
-      handlers.current.onPageDelete?.(paths);
+    if (effects.deletedPaths.length) {
+      handlers.current.onPageDelete?.(effects.deletedPaths);
     }
-    if (frame.kind === 'resync' || (Array.isArray(frame.refetch_paths) && frame.refetch_paths.length)) {
+    if (effects.shouldResync) {
       handlers.current.onResync?.();
     }
   }, [pulsePaths]);
@@ -132,8 +200,12 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
           setStatus('live');
           try {
             const frame = JSON.parse((event as MessageEvent).data) as LiveOpsDelta;
+            const nextInstance = typeof frame.instance_id === 'string' && frame.instance_id ? frame.instance_id : null;
+            const restarted = Boolean(nextInstance && instanceIdRef.current && instanceIdRef.current !== nextInstance);
+            if (nextInstance) instanceIdRef.current = nextInstance;
             if (frame.ops) setOps((prev) => mergeOps(prev, frame.ops, frame.rev ?? 0));
             if (typeof frame.rev === 'number') setRev(frame.rev);
+            if (restarted) handlers.current.onResync?.();
           } catch { /* malformed hello frames carry no state */ }
         });
         const onDeltaEvent = (event: Event) => {
@@ -143,7 +215,7 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
             applyDelta(JSON.parse((event as MessageEvent).data) as LiveOpsDelta);
           } catch { /* a malformed delta is skipped, never fatal */ }
         };
-        for (const evName of ['delta', 'page_upsert', 'page_delete', 'paper_update', 'health_update', 'resync']) {
+        for (const evName of ['delta', 'batch_delta', 'page_upsert', 'page_delete', 'paper_update', 'health_update', 'resync']) {
           source.addEventListener(evName, onDeltaEvent);
         }
         source.addEventListener('error', () => {

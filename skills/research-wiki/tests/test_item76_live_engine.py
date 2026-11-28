@@ -3,8 +3,12 @@
 paper notes, ?crop= serving, and resident-launcher plumbing."""
 import io
 import json
+import socket
+import subprocess
+import sys
 import threading
 import time
+import urllib.request
 from dataclasses import replace
 from pathlib import Path
 
@@ -416,3 +420,204 @@ def test_paper_notes(client, live_vault):
     assert c.get(f"/api/papers/{workflow_id}/note?name=..%2Fsecret.md").status_code == 404
     assert c.get(f"/api/papers/{workflow_id}/note?name=fig01.txt").status_code == 404
     assert c.get(f"/api/papers/{workflow_id}/note?name=.hidden.md").status_code == 404
+
+
+# ---------- Round 2/2 QA regressions ----------
+
+def test_sse_atomic_batch_upsert_and_delete(live_vault):
+    idx = _make_index(live_vault)
+    idx._ensure_built()
+    sub = idx.subscribe()
+    idx.apply_changes({"templates/tpl-gold.md"}, {"templates/tpl-std.md"})
+    frames = []
+    while True:
+        try:
+            frames.append(sub.queue.get_nowait())
+        except Exception:
+            break
+    assert len(frames) == 1, f"expected 1 atomic frame, got {len(frames)}"
+    frame = frames[0]
+    assert len(frame) < 4096
+    text = frame.decode("utf-8")
+    assert f"id: {idx.instance_id}:{idx.rev}\n" in text
+    assert "event: batch_delta\n" in text
+    data_line = next(ln[5:].strip() for ln in text.splitlines() if ln.startswith("data:"))
+    payload = json.loads(data_line)
+    assert payload["instance_id"] == idx.instance_id
+    assert payload["deleted_paths"] == ["templates/tpl-std.md"]
+    assert any(p["path"] == "templates/tpl-gold.md" for p in payload.get("pages") or [])
+
+
+def test_sse_restart_resync_on_instance_mismatch_and_future_rev(client):
+    c, app = client
+    idx = app.state.live_index
+    idx.apply_changes({"templates/tpl-std.md"}, set())
+    rev_after = idx.rev
+
+    # 1) Old instance_id (server restarted) -> explicit resync frame
+    with c.stream("GET", "/api/events?once=true",
+                  headers={"Last-Event-ID": f"deadbeef:{rev_after}"}) as resp:
+        body_old_inst = resp.read().decode("utf-8")
+    assert "event: resync" in body_old_inst
+
+    # 2) Client rev > server rev (server restarted with lower rev) -> explicit resync
+    with c.stream("GET", "/api/events?once=true",
+                  headers={"Last-Event-ID": str(rev_after + 50)}) as resp:
+        body_future = resp.read().decode("utf-8")
+    assert "event: resync" in body_future
+
+    # 3) Matching instance_id & prior rev -> exact delta replay, no resync
+    with c.stream("GET", "/api/events?once=true",
+                  headers={"Last-Event-ID": f"{idx.instance_id}:{rev_after - 1}"}) as resp:
+        body_ok = resp.read().decode("utf-8")
+    assert "event: resync" not in body_ok
+    assert "templates/tpl-std.md" in body_ok
+
+
+def test_exact_kpi_counts_exclude_template_projects_and_include_index_galleries(live_vault):
+    root = live_vault.wiki_root
+    # One real project + one _template.md that must NOT be counted
+    write_page(root / "projects" / "real-proj.md",
+               {"type": "project", "id": "real-proj", "title": "真实课题", "status": "ready"}, BODY)
+    write_page(root / "projects" / "_template.md",
+               {"type": "project", "id": "_template", "title": "模板占位", "status": "draft"}, BODY)
+    # One gallery with meta.json + one gallery without meta.json referenced in gallery/index.json
+    g1 = live_vault.gallery_root / "2026-08-01-alpha"
+    g1.mkdir(parents=True, exist_ok=True)
+    (g1 / "meta.json").write_text(json.dumps({"id": "2026-08-01-alpha"}), encoding="utf-8")
+    g2 = live_vault.gallery_root / "2026-10-22-glaucoma-scrna"
+    (g2 / "figures").mkdir(parents=True, exist_ok=True)
+    (live_vault.gallery_root / "index.json").write_text(
+        json.dumps([
+            {"id": "2026-08-01-alpha__fig01"},
+            {"id": "2026-10-22-glaucoma-scrna__fig04-cell-proportion-flow"},
+        ]),
+        encoding="utf-8",
+    )
+
+    idx = _make_index(live_vault)
+    idx._ensure_built()
+    counts = idx.get_ops_snapshot()["counts"]
+    assert counts["projects"] == 1
+    assert counts["galleries"] == 2
+
+
+def test_scenario_preconditions_by_method_step_scoped(live_vault):
+    root = live_vault.wiki_root
+    _write_scenario(
+        root,
+        "s-scoped",
+        picks=["methods/m-one", "methods/m-other"],
+        steps=[
+            {"id": "st1", "title": "步骤1", "method_id": "m-one", "preconditions": ["P1", "P2"]},
+            {"id": "st2", "title": "步骤2", "method_id": "m-other", "preconditions": ["OTHER_1", "OTHER_2"]},
+            {"id": "st3", "title": "步骤3", "templates": ["methods/m-one"], "preconditions": ["P3"]},
+        ],
+    )
+    app = create_app(live_vault)
+    with TestClient(app) as c:
+        records = c.get("/api/pages").json()
+    scen = next(r for r in records if r["path"] == "scenarios/s-scoped.md")
+    by_method = scen["preconditions_by_method"]
+    assert by_method["m-one"] == ["P1", "P2", "P3"]
+    assert by_method["m-other"] == ["OTHER_1", "OTHER_2"]
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="launcher.ps1 is Windows PowerShell")
+def test_launcher_identity_safety_and_port_passthrough(live_vault, tmp_path):
+    repo_root = Path(__file__).resolve().parents[3]
+    launcher = repo_root / "scripts" / "launcher.ps1"
+    log_path = repo_root / ".launcher.log"
+    existed_log = log_path.exists()
+    orig_log = log_path.read_bytes() if existed_log else None
+
+    cfg_path = tmp_path / "launcher_cfg.json"
+    cfg_path.write_text(json.dumps({
+        "wiki_root": str(live_vault.wiki_root),
+        "gallery_root": str(live_vault.gallery_root),
+        "taxonomy": str(live_vault.taxonomy),
+        "python_exe": sys.executable,
+        "rscript_exe": sys.executable,
+        "port": 8765,
+        "sources_root": str(live_vault.sources_root),
+    }, ensure_ascii=False), encoding="utf-8")
+
+    env = dict(**__import__("os").environ)
+    env["RWIKI_CONFIG"] = str(cfg_path)
+    env["RWIKI_PYTHON"] = sys.executable
+
+    def run_launcher(*extra_args: str):
+        return subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher), *extra_args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=75,
+        )
+
+    dummy_port = _free_port()
+    dummy_code = (
+        "import http.server, socketserver; "
+        "h = http.server.BaseHTTPRequestHandler; "
+        "h.do_GET = lambda self: (self.send_response(200), self.end_headers(), self.wfile.write(b'not-wiki')); "
+        "h.log_message = lambda *a: None; "
+        f"s = socketserver.TCPServer(('127.0.0.1', {dummy_port}), h); s.serve_forever()"
+    )
+    dummy = subprocess.Popen([sys.executable, "-c", dummy_code],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    custom_port = _free_port()
+    try:
+        # Wait for dummy TCP listener to bind
+        assert _wait_for(lambda: not _port_closed(dummy_port), timeout=10)
+        # 1) -Stop on unrelated listener MUST refuse (exit != 0) and NOT kill dummy
+        r_stop = run_launcher("-Stop", "-Port", str(dummy_port))
+        assert r_stop.returncode != 0, f"expected non-zero on unrelated listener, got 0: {r_stop.stdout} {r_stop.stderr}"
+        assert dummy.poll() is None, "dummy unrelated process was killed by -Stop!"
+
+        # 2) -Restart on unrelated listener MUST refuse (exit != 0) and NOT kill dummy
+        r_restart = run_launcher("-Restart", "-NoBrowser", "-Port", str(dummy_port))
+        assert r_restart.returncode != 0
+        assert dummy.poll() is None, "dummy unrelated process was killed by -Restart!"
+
+        # 3) Invalid port MUST exit non-zero
+        r_bad = run_launcher("-NoBrowser", "-Port", "-5")
+        assert r_bad.returncode != 0
+
+        # 4) -Port <custom_port> MUST actually start & serve /api/live/ops on custom_port, then -Stop cleanly stops it
+        r_start = run_launcher("-NoBrowser", "-Port", str(custom_port))
+        assert r_start.returncode == 0, f"launcher start failed: {r_start.stdout}\n{r_start.stderr}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{custom_port}/api/live/ops", timeout=5) as resp:
+            assert resp.status == 200
+            ops_data = json.loads(resp.read().decode("utf-8"))
+            assert ops_data["counts"]["templates_gold"] == 1
+
+        r_stop_ok = run_launcher("-Stop", "-Port", str(custom_port))
+        assert r_stop_ok.returncode == 0, f"launcher stop failed: {r_stop_ok.stdout}\n{r_stop_ok.stderr}"
+        assert _wait_for(lambda: _port_closed(custom_port), timeout=5)
+    finally:
+        if dummy.poll() is None:
+            dummy.terminate()
+            try:
+                dummy.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                dummy.kill()
+        try:
+            run_launcher("-Stop", "-Port", str(custom_port))
+        except Exception:
+            pass
+        if existed_log and orig_log is not None:
+            log_path.write_bytes(orig_log)
+        elif log_path.exists():
+            log_path.unlink(missing_ok=True)
+
+
+def _port_closed(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+            return False
+    except OSError:
+        return True

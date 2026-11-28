@@ -5,7 +5,7 @@ import { Flow } from './flow';
 import { singlePanelKnowledge } from './figureModels';
 import { RenderEnv } from './markdown';
 import { useRoute } from './route';
-import { useLiveSync } from './liveSync';
+import { isMethodOrScenarioPath, mergePagesInPlace, useLiveSync } from './liveSync';
 import { Gallery } from './views/Gallery';
 import { LiveOpsView } from './views/LiveOpsView';
 import { MethodsPapersView } from './views/MethodsPapersView';
@@ -167,36 +167,31 @@ export function App() {
     void syncLibrary(hydratedRef.current || wasHydrating, true);
   }, [syncLibrary]);
 
-  /** SSE `page_upsert` deltas merge into the listing in place — filters, search and scroll stay put. */
+  /** SSE `page_upsert`/`batch_delta` deltas merge in place via Map — filters, search and scroll stay put. */
   const handlePageUpsert = useCallback((upserted: PageSummary[]) => {
     cachePages(upserted);
-    setPages((prev) => {
-      if (!prev) return prev;
-      const fresh = new Map(upserted.map((p) => [p.path, p]));
-      const merged = prev.map((p) => fresh.get(p.path) ?? p);
-      const known = new Set(prev.map((p) => p.path));
-      for (const p of upserted) if (!known.has(p.path)) merged.push(p);
-      return merged;
-    });
-    setGraph((prev) => {
-      const fresh = new Map(upserted.map((p) => [p.path, p]));
-      return {
-        nodes: prev.nodes.map((n) => {
-          const page = fresh.get(n.id);
-          return page ? { ...n, title: page.meta.title, type: page.meta.type } : n;
-        }),
-        links: prev.links,
-      };
-    });
+    const fresh = new Map(upserted.map((p) => [p.path, p]));
+    setPages((prev) => (prev ? mergePagesInPlace(prev, upserted).pages : prev));
+    setGraph((prev) => ({
+      nodes: prev.nodes.map((n) => {
+        const page = fresh.get(n.id);
+        return page ? { ...n, title: page.meta.title, type: page.meta.type } : n;
+      }),
+      links: prev.links,
+    }));
+    if (upserted.some((p) => isMethodOrScenarioPath(p.path))) {
+      setMutationRevision((value) => value + 1);
+    }
   }, []);
 
   const handlePageDelete = useCallback((paths: string[]) => {
     const gone = new Set(paths);
+    const existingByPath = new Map((pagesRef.current ?? []).map((p) => [p.path, p]));
     for (const path of paths) {
-      const removed = pagesRef.current?.find((p) => p.path === path);
+      const removed = existingByPath.get(path);
       evictCachedPage(path, removed?.meta);
     }
-    setPages((prev) => (prev ? prev.filter((p) => !gone.has(p.path)) : prev));
+    setPages((prev) => (prev ? mergePagesInPlace(prev, [], paths).pages : prev));
     setGraph((prev) => ({
       nodes: prev.nodes.filter((n) => !gone.has(n.id)),
       links: prev.links.filter((l) => !gone.has(l.source) && !gone.has(l.target)),
@@ -204,10 +199,15 @@ export function App() {
     setMutationRevision((value) => value + 1);
   }, []);
 
+  const handleResync = useCallback(() => {
+    void syncLibrary(hydratedRef.current || hydratingRef.current !== 0, true);
+    setMutationRevision((value) => value + 1);
+  }, [syncLibrary]);
+
   const { ops, rev, status, recentPaths } = useLiveSync({
     onPageUpsert: handlePageUpsert,
     onPageDelete: handlePageDelete,
-    onResync: () => void syncLibrary(hydratedRef.current || hydratingRef.current !== 0, true),
+    onResync: handleResync,
   });
 
   useEffect(() => {

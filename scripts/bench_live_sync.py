@@ -260,7 +260,7 @@ def bench_temp_vault(rounds: int) -> dict:
                     except (StopIteration, TimeoutError):
                         break
                     kind, data = _parse_frame(frame)
-                    if kind in ("page_upsert", "page_delete", "paper_update") \
+                    if kind in ("page_upsert", "page_delete", "batch_delta", "paper_update") \
                             and rel in (data.get("paths") or []):
                         out["latency_ms"].append((time.perf_counter() - t0) * 1000.0)
                         out["frames"].append({"kind": kind, "bytes": len(frame), "rev": data.get("rev")})
@@ -285,7 +285,7 @@ def bench_temp_vault(rounds: int) -> dict:
                 except (StopIteration, TimeoutError):
                     break
                 kind, data = _parse_frame(frame)
-                if kind in ("page_upsert", "page_delete", "paper_update") \
+                if kind in ("page_upsert", "page_delete", "batch_delta", "paper_update") \
                         and burst_rel in (data.get("paths") or []):
                     burst_frames.append(len(frame))
                     # keep draining briefly to catch a possible second frame

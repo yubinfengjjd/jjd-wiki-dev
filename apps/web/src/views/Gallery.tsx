@@ -253,15 +253,17 @@ export function Gallery({ data }: { data: AppData }) {
           </div>
         )}
 
-        <button
-          type="button"
-          className={`ed-seg${shelf === 'code' ? ' active' : ''}`}
-          aria-pressed={shelf === 'code'}
-          onClick={pickCodeShelf}
-        >
-          {shelf === 'code' && <motion.span className="ed-seg-pill" layoutId="ed-gallery-shelf" transition={TIER_SPRING} />}
-          绘图代码 ({codePages.length})
-        </button>
+        {codePages.length > 0 && (
+          <button
+            type="button"
+            className={`ed-seg${shelf === 'code' ? ' active' : ''}`}
+            aria-pressed={shelf === 'code'}
+            onClick={pickCodeShelf}
+          >
+            {shelf === 'code' && <motion.span className="ed-seg-pill" layoutId="ed-gallery-shelf" transition={TIER_SPRING} />}
+            绘图代码 ({codePages.length})
+          </button>
+        )}
 
         <input
           className="ed-search"

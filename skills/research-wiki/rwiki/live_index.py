@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import secrets
 import subprocess
 import sys
 import threading
@@ -117,6 +118,7 @@ class WikiLiveIndex:
         self.poll_interval_s = max(0.01, poll_interval_s)
 
         self.rev = 0
+        self.instance_id = secrets.token_hex(4)
         self.lock = threading.RLock()
         self.pages_by_path: dict[str, dict] = {}
         self.pages_json_bytes: bytes = b"[]"
@@ -566,14 +568,30 @@ class WikiLiveIndex:
             self.rev += 1
             self._rebuild_pages_json_locked()
             self._set_ops_snapshot_locked(self.build_ops_snapshot())
-            if upserted:
-                uniq = sorted(set(upserted), key=_page_order_key)
-                self._emit_locked("page_upsert", uniq,
-                                  pages=[self.pages_by_path[p] for p in uniq if p in self.pages_by_path])
-            if removed:
-                self._emit_locked("page_delete", sorted(set(removed)))
-            if papers:
-                self._emit_locked("paper_update", sorted(set(papers)))
+            uniq_up = sorted(set(upserted), key=_page_order_key)
+            uniq_del = sorted(set(removed))
+            uniq_papers = sorted(set(papers))
+            if uniq_up or uniq_del or uniq_papers:
+                pages_payload = [self.pages_by_path[p] for p in uniq_up if p in self.pages_by_path] if uniq_up else None
+                if uniq_up and not uniq_del and not uniq_papers:
+                    kind = "page_upsert"
+                    paths = uniq_up
+                elif uniq_del and not uniq_up and not uniq_papers:
+                    kind = "page_delete"
+                    paths = uniq_del
+                elif uniq_papers and not uniq_up and not uniq_del:
+                    kind = "paper_update"
+                    paths = uniq_papers
+                else:
+                    kind = "batch_delta"
+                    paths = uniq_up + uniq_del + uniq_papers
+                self._emit_locked(
+                    kind,
+                    paths,
+                    pages=pages_payload,
+                    deleted_paths=uniq_del or None,
+                    paper_ids=uniq_papers or None,
+                )
         self._health_event.set()
 
     def _refresh_hidden_locked(self) -> None:
@@ -680,7 +698,8 @@ class WikiLiveIndex:
             elif ptype == "interface":
                 counts["interfaces"] += 1
             elif ptype == "project":
-                counts["projects"] += 1
+                if not Path(rel).name.startswith("_"):
+                    counts["projects"] += 1
             elif ptype == "recipe":
                 counts["recipes_active"] += 1
             elif ptype == "method" and meta.get("method_kind") == "analysis":
@@ -702,6 +721,7 @@ class WikiLiveIndex:
 
     def _scan_galleries(self) -> list[tuple[str, dict]]:
         out: list[tuple[str, dict]] = []
+        seen: set[str] = set()
         root = getattr(self.config, "gallery_root", None)
         if not root:
             return out
@@ -712,6 +732,7 @@ class WikiLiveIndex:
             entries = sorted(p for p in gpath.iterdir() if p.is_dir() and not p.name.startswith("."))
         except OSError:
             return out
+        dir_names = {p.name for p in entries}
         for entry_dir in entries:
             meta_path = entry_dir / "meta.json"
             if not meta_path.is_file():
@@ -722,6 +743,26 @@ class WikiLiveIndex:
                 continue
             if isinstance(meta, dict):
                 out.append((entry_dir.name, meta))
+                seen.add(entry_dir.name)
+        # Also include real gallery subdirectories referenced by gallery/index.json
+        # even when they lack a root meta.json (e.g., figure-level gallery bundles).
+        index_path = gpath / "index.json"
+        if index_path.is_file():
+            try:
+                rows = json.loads(index_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                rows = []
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    rid = str(row.get("id") or "").strip()
+                    if not rid:
+                        continue
+                    dir_name = rid.split("__", 1)[0]
+                    if dir_name in dir_names and dir_name not in seen:
+                        out.append((dir_name, {"id": dir_name, "from_index": True}))
+                        seen.add(dir_name)
         return out
 
     # ---------- live papers ----------
@@ -958,14 +999,21 @@ class WikiLiveIndex:
                 "health": ops.get("health")}
 
     def _frame(self, kind: str, payload: dict) -> bytes:
-        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        return f"id: {payload['rev']}\nevent: {kind}\ndata: {data}\n\n".encode("utf-8")
+        out = {"instance_id": self.instance_id, **payload}
+        data = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        return f"id: {self.instance_id}:{out['rev']}\nevent: {kind}\ndata: {data}\n\n".encode("utf-8")
 
     def format_delta_event(self, event: dict) -> bytes:
-        """Serialize one delta; strictly < 4096 bytes via staged trimming."""
+        """Serialize one atomic delta; strictly < 4096 bytes via staged trimming."""
         kind = event["kind"]
         paths = list(event.get("paths") or [])[:50]
+        deleted_paths = list(event.get("deleted_paths") or [])[:50]
+        paper_ids = list(event.get("paper_ids") or [])[:50]
         payload: dict[str, Any] = {"rev": event["rev"], "kind": kind, "paths": paths}
+        if deleted_paths:
+            payload["deleted_paths"] = deleted_paths
+        if paper_ids:
+            payload["paper_ids"] = paper_ids
         if event.get("ops"):
             payload["ops"] = self._ops_payload(event["ops"])
         if event.get("pages") is not None:
@@ -991,13 +1039,30 @@ class WikiLiveIndex:
                               "live_papers": [self._compact_paper(p) for p in event["ops"]["live_papers"]]}
             raw = self._frame(kind, payload)
         if len(raw) > _SSE_HARD_LIMIT:
-            payload = {"rev": event["rev"], "kind": "resync", "paths": paths}
-            raw = self._frame("resync", payload)
+            resync_payload: dict[str, Any] = {"rev": event["rev"], "kind": "resync", "paths": paths}
+            if deleted_paths:
+                resync_payload["deleted_paths"] = deleted_paths
+            raw = self._frame("resync", resync_payload)
         return raw
 
-    def _emit_locked(self, kind: str, paths: list[str], pages: list[dict] | None = None) -> None:
-        event = {"rev": self.rev, "kind": kind, "paths": paths,
-                 "pages": pages, "ops": self._ops_snapshot}
+    def _emit_locked(
+        self,
+        kind: str,
+        paths: list[str],
+        pages: list[dict] | None = None,
+        *,
+        deleted_paths: list[str] | None = None,
+        paper_ids: list[str] | None = None,
+    ) -> None:
+        event = {
+            "rev": self.rev,
+            "kind": kind,
+            "paths": paths,
+            "pages": pages,
+            "deleted_paths": deleted_paths,
+            "paper_ids": paper_ids,
+            "ops": self._ops_snapshot,
+        }
         self.event_ring.append(event)
         frame = self.format_delta_event(event)
         for sub in list(self.subscribers):
@@ -1021,17 +1086,46 @@ class WikiLiveIndex:
             payload = {"rev": self.rev, "kind": "hello", "ops": self._ops_payload(self._ops_snapshot)}
             return self._frame("hello", payload)
 
-    def replay_frames(self, last_id: int, upto_rev: int | None = None) -> list[bytes]:
-        """Return missed frames after `last_id`, or a single `resync` frame."""
+    def replay_frames(self, last_id: int | str | None, upto_rev: int | None = None) -> list[bytes]:
+        """Return missed frames after `last_id`, or a single `resync` frame on restart/gap."""
         with self.lock:
+            if last_id is None:
+                return []
+            resync_frame = self._frame("resync", {"rev": self.rev, "kind": "resync", "paths": []})
+            if isinstance(last_id, str):
+                raw = last_id.strip()
+                if not raw:
+                    return []
+                if ":" in raw:
+                    inst, rev_str = raw.split(":", 1)
+                    if inst != self.instance_id:
+                        return [resync_frame]
+                    try:
+                        parsed_rev = int(rev_str)
+                    except ValueError:
+                        return [resync_frame]
+                else:
+                    try:
+                        parsed_rev = int(raw)
+                    except ValueError:
+                        return [resync_frame]
+            else:
+                parsed_rev = int(last_id)
+
             upto = self.rev if upto_rev is None else min(upto_rev, self.rev)
+            if parsed_rev < 0 or parsed_rev > self.rev:
+                return [resync_frame]
+            if parsed_rev == upto:
+                return []
             ring = list(self.event_ring)
-            if ring and last_id > 0 and last_id < ring[0]["rev"] - 1:
-                return [self._frame("resync", {"rev": self.rev, "kind": "resync", "paths": []})]
-            if ring and last_id <= 0 and self.rev - ring[0]["rev"] >= _EVENT_RING:
-                return [self._frame("resync", {"rev": self.rev, "kind": "resync", "paths": []})]
+            if not ring:
+                return [resync_frame] if parsed_rev > 0 else []
+            if parsed_rev > 0 and parsed_rev < ring[0]["rev"] - 1:
+                return [resync_frame]
+            if parsed_rev == 0 and self.rev - ring[0]["rev"] >= _EVENT_RING:
+                return [resync_frame]
             return [self.format_delta_event(ev) for ev in ring
-                    if last_id < ev["rev"] <= upto and ev["kind"] != "resync"]
+                    if parsed_rev < ev["rev"] <= upto and ev["kind"] != "resync"]
 
     # ---------- health snapshot ----------
 

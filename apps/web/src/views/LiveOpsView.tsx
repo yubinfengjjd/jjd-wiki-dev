@@ -30,7 +30,7 @@ function fallbackCounts(pages: PageSummary[]): LiveOpsCounts {
     methods_verified_impls: verified.length,
     interfaces: live.filter((p) => p.meta.type === 'interface').length,
     scenarios: live.filter((p) => p.meta.type === 'scenario').length,
-    projects: live.filter((p) => p.meta.type === 'project').length,
+    projects: live.filter((p) => p.meta.type === 'project' && !(p.path.split('/').pop() ?? '').startsWith('_')).length,
     galleries: live.filter((p) => p.meta.type === 'layout').length,
     papers_replicated: 0,
   };

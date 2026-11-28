@@ -564,14 +564,50 @@ def create_app(config: Config) -> FastAPI:
             if origins:
                 entry["paper_origins"] = origins
         elif meta.get("type") == "scenario":
-            preconditions = list(meta.get("preconditions") or [])
-            for step in meta.get("steps") or []:
-                if isinstance(step, dict):
-                    for item in step.get("preconditions") or []:
-                        if item not in preconditions:
-                            preconditions.append(item)
+            top_preconditions = [
+                item for item in (meta.get("preconditions") or [])
+                if isinstance(item, str) and item.strip()
+            ]
+            preconditions = list(top_preconditions)
+            by_method: dict[str, list[str]] = {}
+            steps = [s for s in (meta.get("steps") or []) if isinstance(s, dict)]
+            for step in steps:
+                step_pre = [
+                    item for item in (step.get("preconditions") or [])
+                    if isinstance(item, str) and item.strip()
+                ]
+                for item in step_pre:
+                    if item not in preconditions:
+                        preconditions.append(item)
+                if not step_pre:
+                    continue
+                mids: set[str] = set()
+                raw_mid = step.get("method_id")
+                if isinstance(raw_mid, str) and raw_mid.strip():
+                    mids.add(raw_mid.strip().removeprefix("methods/").removesuffix(".md"))
+                for raw_m in step.get("methods") or []:
+                    if isinstance(raw_m, str) and raw_m.strip():
+                        mids.add(raw_m.strip().removeprefix("methods/").removesuffix(".md"))
+                for raw_t in step.get("templates") or []:
+                    if isinstance(raw_t, str) and raw_t.strip().startswith("methods/"):
+                        mids.add(raw_t.strip().removeprefix("methods/").removesuffix(".md"))
+                for mid in sorted(mids):
+                    bucket = by_method.setdefault(mid, [])
+                    for item in step_pre:
+                        if item not in bucket:
+                            bucket.append(item)
+            if not steps and top_preconditions:
+                for pick in meta.get("picks") or []:
+                    pid = pick if isinstance(pick, str) else (pick.get("id") if isinstance(pick, dict) else "")
+                    if isinstance(pid, str) and pid.strip().startswith("methods/"):
+                        mid = pid.strip().removeprefix("methods/").removesuffix(".md")
+                        bucket = by_method.setdefault(mid, [])
+                        for item in top_preconditions:
+                            if item not in bucket:
+                                bucket.append(item)
             meta["preconditions"] = preconditions
             entry["preconditions"] = preconditions
+            entry["preconditions_by_method"] = by_method
         return entry
 
     def _list_pages_records(light: bool) -> list[dict]:
@@ -640,15 +676,11 @@ def create_app(config: Config) -> FastAPI:
         return Response(content=raw, media_type="application/json", headers=headers)
 
     @app.get("/api/events")
-    async def live_events(request: Request, once: bool = False, last_event_id: int | None = None):
+    async def live_events(request: Request, once: bool = False, last_event_id: str | None = None):
         idx = getattr(app.state, "live_index", None)
         if idx is None:
             raise HTTPException(503, "live index unavailable")
         raw_last = last_event_id if last_event_id is not None else request.headers.get("last-event-id")
-        try:
-            last = int(raw_last) if raw_last not in (None, "") else 0
-        except (TypeError, ValueError):
-            last = 0
 
         async def stream():
             loop = asyncio.get_running_loop()
@@ -657,7 +689,7 @@ def create_app(config: Config) -> FastAPI:
                 on_frame=lambda f: loop.call_soon_threadsafe(_put_nowait, frames, f))
             try:
                 yield idx.hello_frame()
-                for frame in idx.replay_frames(last, sub.start_rev):
+                for frame in idx.replay_frames(raw_last, sub.start_rev):
                     yield frame
                 if once:
                     return

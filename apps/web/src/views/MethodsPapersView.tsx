@@ -27,17 +27,45 @@ import { PapersView } from './PapersView';
 
 const MP_SPRING = { type: 'spring', stiffness: 440, damping: 34, mass: 0.75 } as const;
 
-/** A scenario redline applies when its picks reference this method page or bare method id. */
-function scenarioPreconditions(hub: MethodHubCard, pages: PageSummary[]): { title: string; text: string }[] {
-  const refs = new Set([`methods/${hub.id}`, `methods/${hub.id}.md`, hub.id, hub.path]);
+/** Step-scoped scientific redlines for one method: match strictly by step method_id / methods / templates. */
+export function scenarioPreconditions(hub: MethodHubCard, pages: PageSummary[]): { title: string; text: string }[] {
   const out: { title: string; text: string }[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (title: string, text: string) => {
+    const key = `${title}::${text}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ title, text });
+  };
+  const norm = (raw: string) => raw.trim().replace(/^methods\//, '').replace(/\.md$/, '');
   for (const page of pages) {
     if (page.meta.type !== 'scenario') continue;
     const meta = page.meta as ScenarioMeta;
-    const hits = (meta.picks ?? []).some((pick) => refs.has(typeof pick === 'string' ? pick : pick.id));
-    if (!hits) continue;
-    const lines = page.preconditions ?? meta.preconditions ?? [];
-    for (const text of lines) out.push({ title: meta.title, text });
+    if (page.preconditions_by_method) {
+      const matched = page.preconditions_by_method[hub.id] ?? [];
+      for (const text of matched) pushUnique(meta.title, text);
+      continue;
+    }
+    const steps = Array.isArray(meta.steps) ? meta.steps : [];
+    if (steps.length > 0) {
+      for (const step of steps) {
+        const stepPre = Array.isArray(step.preconditions) ? step.preconditions : [];
+        if (!stepPre.length) continue;
+        const hit =
+          (typeof step.method_id === 'string' && norm(step.method_id) === hub.id) ||
+          (Array.isArray(step.methods) && step.methods.some((m) => norm(m) === hub.id)) ||
+          (Array.isArray(step.templates) && step.templates.some((t) => t.startsWith('methods/') && norm(t) === hub.id));
+        if (hit) {
+          for (const text of stepPre) pushUnique(meta.title, text);
+        }
+      }
+    } else {
+      const refs = new Set([`methods/${hub.id}`, `methods/${hub.id}.md`, hub.id, hub.path]);
+      const hits = (meta.picks ?? []).some((pick) => refs.has(typeof pick === 'string' ? pick : pick.id));
+      if (hits) {
+        for (const text of (page.preconditions ?? meta.preconditions ?? [])) pushUnique(meta.title, text);
+      }
+    }
   }
   return out;
 }
@@ -184,7 +212,7 @@ function MethodsLibrary({ data, query }: { data: AppData; query: string }) {
       })
       .catch((err: Error) => {
         if (!ctrl.signal.aborted) {
-          setHubsState(null);
+          setHubsState((prev) => (prev?.key === key ? prev : null));
           setHubsError(err.message);
         }
       });

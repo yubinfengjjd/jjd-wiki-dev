@@ -225,6 +225,14 @@ export interface ScenarioMeta {
   summary?: string;
   /** Declared scientific redlines a matching method must respect before use. */
   preconditions?: string[];
+  steps?: {
+    id?: string;
+    title?: string;
+    method_id?: string;
+    methods?: string[];
+    templates?: string[];
+    preconditions?: string[];
+  }[];
 }
 
 export type MethodKind = 'analysis' | 'workflow' | 'technical';
@@ -1030,8 +1038,11 @@ export interface LiveOpsResponse {
 /** One `/api/events` `delta` frame: rev bumps, hot paths, and optionally a partial ops patch. */
 export interface LiveOpsDelta {
   rev: number;
-  kind: 'page_upsert' | 'page_delete' | 'paper_update' | 'health_update' | 'resync' | 'hello' | string;
+  instance_id?: string;
+  kind: 'page_upsert' | 'page_delete' | 'batch_delta' | 'paper_update' | 'health_update' | 'resync' | 'hello' | string;
   paths?: string[];
+  deleted_paths?: string[];
+  paper_ids?: string[];
   ops?: Partial<LiveOpsResponse>;
   pages?: PageSummary[];
   refetch_paths?: string[];
@@ -1048,6 +1059,8 @@ export interface PageSummary<M extends PageMeta = PageMeta> {
   interfaces?: string[];
   /** Scenario pages: declared scientific redlines shown beside matching methods. */
   preconditions?: string[];
+  /** Scenario pages: step-scoped preconditions mapped by method id. */
+  preconditions_by_method?: Record<string, string[]>;
   paper_origins?: PaperOriginRef[];
   /** Explicit outgoing figure links in a method body; general backlinks are not illustrations. */
   figure_refs?: string[];

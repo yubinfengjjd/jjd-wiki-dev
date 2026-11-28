@@ -18,7 +18,7 @@ from .templates import attach_template, mark_ready, pending, render, scaffold_te
 from .usage import record_method_use, record_use
 
 
-def serve(config, no_browser: bool) -> None:
+def serve(config, no_browser: bool, port: int | None = None) -> None:
     import asyncio
     import webbrowser
 
@@ -26,14 +26,18 @@ def serve(config, no_browser: bool) -> None:
 
     from .server import create_app
 
-    server = uvicorn.Server(uvicorn.Config(create_app(config), host="127.0.0.1", port=config.port))
+    effective_port = config.port if port is None else int(port)
+    if effective_port < 1 or effective_port > 65535:
+        raise WikiError(f"无效监听端口：{effective_port}（需为 1..65535 的整数）")
+
+    server = uvicorn.Server(uvicorn.Config(create_app(config), host="127.0.0.1", port=effective_port))
 
     async def run_server():
         task = asyncio.create_task(server.serve())
         while not server.started and not task.done():
             await asyncio.sleep(0.05)
         if server.started and not no_browser:
-            webbrowser.open(f"http://127.0.0.1:{config.port}/")
+            webbrowser.open(f"http://127.0.0.1:{effective_port}/")
         await task
 
     asyncio.run(run_server())
@@ -119,7 +123,9 @@ def parser() -> argparse.ArgumentParser:
     checking = commands.add_parser('check-entry')
     checking.add_argument('entry_id')
     checking.add_argument('--record', action='store_true')
-    commands.add_parser("serve").add_argument("--no-browser", action="store_true")
+    serving = commands.add_parser("serve")
+    serving.add_argument("--no-browser", action="store_true")
+    serving.add_argument("--port", type=int, default=None, help="覆盖配置中的监听端口（1..65535）")
     for name in ("verify-template", "verify-layout"):
         commands.add_parser(name).add_argument("entry_id")
     verify_method_cmd = commands.add_parser("verify-method", help="实跑分析方法实现验证脚本并签发 SHA256 收据")
@@ -852,7 +858,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "save":
             save(config, args.message)
         elif args.command == "serve":
-            serve(config, args.no_browser)
+            serve(config, args.no_browser, port=args.port)
         elif args.command == "pending":
             if args.json:
                 from .workflow import workflow_snapshot

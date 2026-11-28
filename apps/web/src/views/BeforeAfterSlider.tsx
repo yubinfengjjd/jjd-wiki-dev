@@ -69,39 +69,44 @@ export function BeforeAfterSlider({
   const rounded = Math.round(pos);
 
   return (
-    <div
-      ref={trackRef}
-      className="ba-slider"
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
-      onPointerCancel={onPointerUp}
-      onDoubleClick={onOpenLightbox}
-      data-testid="before-after-slider"
-    >
-      <img className="ba-base" src={replicaUrl} alt={alt} draggable={false} />
-      <div className="ba-overlay" style={{ clipPath: `inset(0 ${100 - pos}% 0 0)` }}>
-        <img src={originalUrl} alt="" draggable={false} />
+    <div className="ba-frame" data-testid="before-after-frame">
+      <div className="ba-ruler" aria-hidden="true">
+        <span className="ba-ruler-side left">原图 ORIGINAL</span>
+        <span className="ba-ruler-pct">{rounded}%</span>
+        <span className="ba-ruler-side right">复刻 REPLICA</span>
       </div>
-      <span className="ba-label ba-label-left">原图 ORIGINAL</span>
-      <span className="ba-label ba-label-right">复刻 REPLICA</span>
-      <div className="ba-divider" style={{ left: `${pos}%` }} aria-hidden="true" />
       <div
-        className="ba-handle"
-        role="slider"
-        tabIndex={0}
-        aria-label="拖动分割线对比原图与复刻"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={rounded}
-        aria-valuetext={`${rounded}% 原图`}
-        style={{ left: `${pos}%` }}
-        onKeyDown={onKeyDown}
+        ref={trackRef}
+        className="ba-slider"
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
-      />
+        onDoubleClick={onOpenLightbox}
+        data-testid="before-after-slider"
+      >
+        <img className="ba-base" src={replicaUrl} alt={alt} draggable={false} />
+        <div className="ba-overlay" style={{ clipPath: `inset(0 ${100 - pos}% 0 0)` }}>
+          <img src={originalUrl} alt="" draggable={false} />
+        </div>
+        <div className="ba-divider" style={{ left: `${pos}%` }} aria-hidden="true" />
+        <div
+          className="ba-handle"
+          role="slider"
+          tabIndex={0}
+          aria-label="拖动分割线对比原图与复刻"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={rounded}
+          aria-valuetext={`${rounded}% 原图`}
+          style={{ left: `${pos}%` }}
+          onKeyDown={onKeyDown}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
+        />
+      </div>
     </div>
   );
 }
