@@ -217,8 +217,37 @@ def _atomic_replace(src: Path, dst: Path, *, attempts: int = 8) -> bool:
     return False
 
 
-def _sync_fts5(db_path: Path, documents: list[dict]) -> None:
-    """Atomically build and swap a disposable SQLite FTS5 index (BM25) over tokenized sections."""
+def _entries_fingerprint(entries: dict) -> str:
+    """Stable SHA-256 fingerprint over sorted entry keys, signatures, and doc IDs."""
+    payload = [
+        INDEX_VERSION,
+        [
+            [k, v.get("signature"), ((v.get("document") or {}).get("record") or {}).get("id")]
+            for k, v in sorted(entries.items())
+        ],
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _read_fts5_fingerprint(db_path: Path) -> str | None:
+    """Return the fingerprint stored in `fts_meta`, or None if missing/unreadable."""
+    if not db_path.is_file():
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(db_path, timeout=1.0)) as conn:
+            row = conn.execute("SELECT value FROM fts_meta WHERE key = 'fingerprint'").fetchone()
+            return str(row[0]) if row and row[0] is not None else None
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def _sync_fts5(db_path: Path, documents: list[dict], fingerprint: str = "") -> bool:
+    """Atomically build and swap a disposable SQLite FTS5 index (BM25) over tokenized sections.
+
+    Returns True iff the new fingerprint-stamped SQLite file was atomically installed.
+    """
     db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -233,6 +262,11 @@ def _sync_fts5(db_path: Path, documents: list[dict]) -> None:
         # processes never DROP/CREATE sections_fts on top of one another.
         # contextlib.closing ensures Windows releases the file handle before replace.
         with contextlib.closing(sqlite3.connect(tmp_path, timeout=5.0)) as conn:
+            conn.execute("CREATE TABLE fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute(
+                "INSERT INTO fts_meta (key, value) VALUES ('fingerprint', ?)",
+                (str(fingerprint),),
+            )
             conn.execute(
                 "CREATE VIRTUAL TABLE sections_fts USING fts5("
                 "doc_id UNINDEXED, section_title UNINDEXED, token_stream, tokenize='unicode61')"
@@ -252,17 +286,24 @@ def _sync_fts5(db_path: Path, documents: list[dict]) -> None:
                 rows,
             )
             conn.commit()
-        _atomic_replace(tmp_path, db_path)
+        return _atomic_replace(tmp_path, db_path)
     except (sqlite3.Error, OSError):
         # Disposable derivative cache: callers always have full in-memory documents
         # for rank_export fallback if another process holds the cache file.
-        return
+        return False
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
 
 
-def fts5_bm25_candidates(config: Config, query: str, scope: str = "knowledge", limit: int = 200) -> dict[str, float]:
+def fts5_bm25_candidates(
+    config: Config,
+    query: str,
+    scope: str = "knowledge",
+    limit: int = 200,
+    *,
+    expected_fingerprint: str | None = None,
+) -> dict[str, float]:
     """Query the SQLite FTS5 virtual table using built-in bm25() ranking."""
     db_path = _fts5_path(config, scope)
     if not db_path.is_file():
@@ -277,6 +318,12 @@ def fts5_bm25_candidates(config: Config, query: str, scope: str = "knowledge", l
     scores: dict[str, float] = {}
     try:
         with contextlib.closing(sqlite3.connect(db_path, timeout=2.0)) as conn:
+            if expected_fingerprint is not None:
+                meta_row = conn.execute(
+                    "SELECT value FROM fts_meta WHERE key = 'fingerprint'"
+                ).fetchone()
+                if not meta_row or str(meta_row[0]) != expected_fingerprint:
+                    return {}
             rows = conn.execute(
                 "SELECT doc_id, -bm25(sections_fts) AS score "
                 "FROM sections_fts WHERE sections_fts MATCH ? "
@@ -492,7 +539,7 @@ def _source_entries(config: Config, pages: list, cache: dict, coverage: dict):
     return entries
 
 
-def _index(config: Config, scope: str) -> dict:
+def _build_index(config: Config, scope: str) -> tuple[dict, str, bool]:
     if scope not in ("knowledge","source"):
         raise WikiError("scope 必须是 knowledge 或 source")
     path = _cache_path(config, scope)
@@ -510,24 +557,31 @@ def _index(config: Config, scope: str) -> dict:
         if entries != cache:
             _write_cache(path,config,entries)
     documents=[v["document"] for _,v in sorted(entries.items())]
+    fingerprint = _entries_fingerprint(entries)
     fts_path = _fts5_path(config, scope)
-    if entries != cache or not fts_path.is_file():
+    fts_ready = _read_fts5_fingerprint(fts_path) == fingerprint
+    if entries != cache or not fts_ready:
         try:
-            _sync_fts5(fts_path, documents)
+            fts_ready = bool(_sync_fts5(fts_path, documents, fingerprint))
         except (sqlite3.Error, OSError):
-            pass
+            fts_ready = False
     frequencies=Counter()
     lengths=[]
     for doc in documents:
         for section in doc["sections"]:
             frequencies.update(section["tf"].keys())
             lengths.append(section["length"])
-    return {"schema_version":SCHEMA_VERSION,
+    payload = {"schema_version":SCHEMA_VERSION,
             "tokenizer":{"version":2,"aliases":QUERY_ALIASES,"alias_scope":"query","stopwords":STOPWORDS,"cjk_ngrams":[2],"english_pattern":"[a-z0-9]+"},
             "ranking":RANKING,"documents":documents,
             "statistics":{"document_count":len(lengths),"average_length":sum(lengths)/max(1,len(lengths)),"df":dict(frequencies)},
             "coverage":{**coverage,"scope":scope,"source_search":"downloaded-code-only" if scope=="source" else "explicit-source-scope-required"},
             "index":{"version":INDEX_VERSION,"scope":scope,"engine":"sqlite3-fts5","reused":reused,"updated":updated,"documents":len(documents),"cache":"derivative"}}
+    return payload, fingerprint, fts_ready
+
+
+def _index(config: Config, scope: str) -> dict:
+    return _build_index(config, scope)[0]
 
 
 def _snippet(text: str, tokens: set[str]) -> str:
@@ -732,10 +786,18 @@ def search(config: Config, query: str, kind=None, level=None, runnable=False, li
         raise WikiError("给出关键词，例如：find 差异表达")
     # read_session is request-local: no verification/status survives a new query.
     with read_session():
-        index=_index(config,scope)
-        try:
-            fts_hits = fts5_bm25_candidates(config, query, scope=scope)
-        except (sqlite3.Error, OSError):
+        index, fts_fingerprint, fts_ready = _build_index(config, scope)
+        if fts_ready:
+            try:
+                fts_hits = fts5_bm25_candidates(
+                    config,
+                    query,
+                    scope=scope,
+                    expected_fingerprint=fts_fingerprint,
+                )
+            except (sqlite3.Error, OSError):
+                fts_hits = {}
+        else:
             fts_hits = {}
         if fts_hits:
             filtered_docs = [doc for doc in index["documents"] if str(doc["record"]["id"]) in fts_hits]

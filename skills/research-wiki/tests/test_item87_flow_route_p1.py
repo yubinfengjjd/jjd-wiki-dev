@@ -15,6 +15,7 @@ Synthetic fixture wikis live entirely under tmp_path; the live-vault test is
 read-only against ``E:\\research-wiki\\wiki`` with a disposable work_root.
 """
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -890,3 +891,85 @@ def test_p1_guarded_rollback_never_leaks_ghost_to_sse_sync_and_watcher(wiki_repo
         assert "GHOST_UNCOMMITTED_TITLE" not in json.dumps(list(idx.event_ring), ensure_ascii=False)
     finally:
         idx.stop()
+
+
+def test_p1_fts5_fingerprint_stale_read_lock_fallback_and_auto_rebuild(tmp_path):
+    """Unmocked Windows read-lock probe: holding a real sqlite3 read connection on
+    `knowledge.sqlite3` blocks atomic replace when a higher-scoring `new` method page is
+    added. Search MUST detect fingerprint mismatch / failed swap, fall back to full
+    in-memory `rank_export` (`new` #1, `old` #2) across repeated calls while locked, and
+    automatically rebuild the fingerprint-matched SQLite FTS5 file once the reader closes."""
+    import contextlib
+    from rwiki import search as search_mod
+
+    wiki = _fixture_wiki(tmp_path)
+    config = _config(tmp_path, wiki)
+
+    _write_method(
+        wiki,
+        "old-method",
+        title="旧方法单次命中",
+        keywords=["raretarget"],
+        summary="只提及一次 raretarget。",
+        applicable="单次 raretarget 测试。",
+        purpose="单次测试。",
+    )
+
+    # 1. Warm up the derivative index & SQLite FTS5 with only `old-method`.
+    warm = search_mod.search(config, "raretarget", kind="method", limit=5)
+    assert [r["id"] for r in warm["results"]] == ["old-method"]
+
+    sqlite_path = search_mod._fts5_path(config, "knowledge")
+    assert sqlite_path.is_file()
+    fp_old = search_mod._read_fts5_fingerprint(sqlite_path)
+    assert fp_old
+
+    # 2. Hold a real sqlite3 read connection + active cursor (blocks os.replace on Windows).
+    reader_conn = sqlite3.connect(sqlite_path)
+    reader_cur = reader_conn.execute("SELECT doc_id FROM sections_fts")
+    reader_cur.fetchone()
+    try:
+        # 3. Add a higher-scoring `new-method` page while the old SQLite file is held open.
+        _write_method(
+            wiki,
+            "new-method",
+            title="raretarget raretarget 新方法优先命中",
+            keywords=["raretarget", "raretarget"],
+            summary="核心 raretarget raretarget 专题方法。",
+            applicable="高频 raretarget raretarget 优先匹配。",
+            purpose="高频 raretarget raretarget 用途。",
+        )
+
+        # Compute ground-truth in-memory rank_export ordering (`new-method` #1, `old-method` #2).
+        full_index, fp_new, _ = search_mod._build_index(config, "knowledge")
+        assert fp_new != fp_old
+        expected_ids = [
+            r["id"] for r in search_mod.rank_export(full_index, "raretarget", kind="method", limit=5)
+        ]
+        assert expected_ids == ["new-method", "old-method"]
+
+        # 4. While the read connection is still open, repeated searches MUST return `new-method` #1, `old-method` #2.
+        for _ in range(2):
+            during = search_mod.search(config, "raretarget", kind="method", limit=5)
+            assert [r["id"] for r in during["results"]] == ["new-method", "old-method"]
+
+        # Even direct fts5_bm25_candidates with expected_fingerprint=fp_new rejects a stale DB.
+        if os.name == "nt":
+            assert search_mod._read_fts5_fingerprint(sqlite_path) == fp_old
+        if search_mod._read_fts5_fingerprint(sqlite_path) == fp_old:
+            assert search_mod.fts5_bm25_candidates(
+                config, "raretarget", scope="knowledge", expected_fingerprint=fp_new
+            ) == {}
+    finally:
+        with contextlib.closing(reader_conn):
+            reader_cur.close()
+
+    # 5. Once the read connection closes, the next search MUST auto-rebuild `knowledge.sqlite3`
+    #    with `fp_new` and continue returning `new-method` #1, `old-method` #2 via FTS5.
+    after = search_mod.search(config, "raretarget", kind="method", limit=5)
+    assert [r["id"] for r in after["results"]] == ["new-method", "old-method"]
+    assert search_mod._read_fts5_fingerprint(sqlite_path) == fp_new
+    fts_hits = search_mod.fts5_bm25_candidates(
+        config, "raretarget", scope="knowledge", expected_fingerprint=fp_new
+    )
+    assert {"new-method", "old-method"} <= set(fts_hits)
