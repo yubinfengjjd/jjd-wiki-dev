@@ -621,3 +621,80 @@ def _port_closed(port: int) -> bool:
             return False
     except OSError:
         return True
+
+
+def test_sse_hello_omits_id_so_mid_reconnect_disconnect_replays_batch_delta(live_vault):
+    import http.client
+    import uvicorn
+
+    app = create_app(live_vault)
+    port = _free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        assert _wait_for(lambda: not _port_closed(port), timeout=10)
+        idx = app.state.live_index
+        idx._ensure_built()
+        rev_before = idx.rev
+        cursor = f"{idx.instance_id}:{rev_before}"
+
+        # Create a missed atomic batch (upsert + delete) while client is disconnected
+        idx.apply_changes({"templates/tpl-gold.md"}, {"templates/tpl-std.md"})
+
+        # Reconnect #1 over real TCP: read ONLY the hello frame, then immediately close socket
+        conn1 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn1.request("GET", "/api/events", headers={"Last-Event-ID": cursor})
+        resp1 = conn1.getresponse()
+        assert resp1.status == 200
+        buf = bytearray()
+        while b"\n\n" not in buf:
+            chunk = resp1.read1(1024)
+            assert chunk, "stream ended before hello frame"
+            buf.extend(chunk)
+        hello_raw = bytes(buf[:buf.index(b"\n\n")]).decode("utf-8")
+        conn1.close()
+
+        hello_lines = hello_raw.splitlines()
+        assert "event: hello" in hello_lines
+        assert not any(ln.startswith("id:") for ln in hello_lines), f"hello frame must omit SSE id:, got: {hello_raw!r}"
+        hello_data = json.loads(next(ln[5:].strip() for ln in hello_lines if ln.startswith("data:")))
+        assert hello_data["instance_id"] == idx.instance_id
+        assert hello_data["rev"] == idx.rev
+
+        # Reconnect #2: EventSource kept the original cursor (because hello had no id: line)
+        conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn2.request("GET", "/api/events?once=true", headers={"Last-Event-ID": cursor})
+        resp2 = conn2.getresponse()
+        body2 = resp2.read().decode("utf-8")
+        conn2.close()
+        assert "event: batch_delta" in body2
+        assert f"id: {idx.instance_id}:{idx.rev}\n" in body2
+        assert "templates/tpl-gold.md" in body2
+        assert '"deleted_paths":["templates/tpl-std.md"]' in body2
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+def test_health_update_omits_live_papers_to_prevent_clobbering(live_vault):
+    idx = _make_index(live_vault)
+    idx._ensure_built()
+    sub = idx.subscribe()
+    idx._apply_health({
+        "git": {"available": True, "branch": "main", "local_head": "1234567890ab",
+                "short_head": "1234567890ab", "remote_head": "1234567890ab",
+                "ahead": 0, "behind": 0, "dirty_count": 0, "synced": True},
+        "lint": {"ok": True, "error_count": 0, "warning_count": 0, "sample": []},
+        "computed_at": "2026-11-28T15:00:00+00:00",
+        "rev": idx.rev,
+    })
+    frame = sub.queue.get_nowait()
+    assert len(frame) < 4096
+    text = frame.decode("utf-8")
+    assert "event: health_update\n" in text
+    assert f"id: {idx.instance_id}:{idx.rev}\n" in text
+    data_line = next(ln[5:].strip() for ln in text.splitlines() if ln.startswith("data:"))
+    payload = json.loads(data_line)
+    assert "ops" in payload and "health" in payload["ops"] and "counts" in payload["ops"]
+    assert "live_papers" not in payload["ops"], "pure health_update must omit live_papers"

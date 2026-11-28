@@ -17,7 +17,7 @@ import { MethodsPapersView, scenarioPreconditions } from '../src/views/MethodsPa
 import { TemplateInspectorDrawer } from '../src/views/TemplateInspectorDrawer';
 import { BeforeAfterSlider } from '../src/views/BeforeAfterSlider';
 import { PaperDetailSection } from '../src/views/PapersView';
-import { extractDeltaEffects, mergePagesInPlace } from '../src/liveSync';
+import { extractDeltaEffects, mergeLivePapers, mergeOps, mergePagesInPlace } from '../src/liveSync';
 
 const graph = { nodes: [], links: [] };
 const TAXONOMY = { total: 0, domains: [], purposes: [], unclassified: [] };
@@ -444,6 +444,63 @@ async function main() {
 
     const mpHtml = renderToStaticMarkup(<MethodsPapersView data={dataOf([m1Updated])} section="methods" />);
     assert.ok(mpHtml.includes('新标题'), 'MethodsPapersView renders updated method title');
+  });
+
+  await check('health_update without live_papers and compact paper patch preserve full fields without crashing LiveOpsView', () => {
+    // 1) Pure health_update omits live_papers completely -> existing full papers stay untouched
+    const healthOnly = mergeOps(
+      OPS,
+      {
+        rev: 16,
+        counts: OPS.counts,
+        health: { ...OPS.health, computed_at: '2026-11-28T15:25:00Z' },
+      },
+      16,
+    );
+    assert.equal(healthOnly.needsFullOps, false);
+    assert.equal(healthOnly.ops?.live_papers.length, 1);
+    assert.equal(healthOnly.ops?.live_papers[0].todo_checklist.length, 9);
+    assert.deepEqual(healthOnly.ops?.live_papers[0].stale_reasons, []);
+    const html1 = renderToStaticMarkup(<LiveOpsView data={dataOf([], { ops: healthOnly.ops })} />);
+    assert.ok(html1.includes('PMC13788201') && html1.includes('ed-step-seg'));
+
+    // 2) Compact live_papers patch (missing todo_checklist & stale_reasons) for existing paper preserves rich fields
+    const compactExisting = mergeOps(
+      OPS,
+      {
+        rev: 17,
+        counts: OPS.counts,
+        live_papers: [
+          {
+            paper_id: 'PMC13788201',
+            title: 'Stromal microenvironment reshapes TNBC',
+            stage: 'ready',
+            stage_number: 8,
+            revision: 16,
+            updated_at: '2026-11-28T15:26:00Z',
+          } as any,
+        ],
+      },
+      17,
+    );
+    assert.equal(compactExisting.needsFullOps, false);
+    assert.equal(compactExisting.ops?.live_papers[0].revision, 16);
+    assert.equal(compactExisting.ops?.live_papers[0].todo_checklist.length, 9);
+    assert.deepEqual(compactExisting.ops?.live_papers[0].stale_reasons, []);
+    const html2 = renderToStaticMarkup(<LiveOpsView data={dataOf([], { ops: compactExisting.ops })} />);
+    assert.ok(html2.includes('rev #16') && html2.includes('ed-step-seg'));
+
+    // 3) Compact patch for a brand-new paper missing rich fields triggers needsFullOps & never crashes LiveOpsView
+    const compactNew = mergeLivePapers(OPS.live_papers, [
+      { paper_id: 'PMC999999', title: 'New Paper', stage: 'fetch', stage_number: 2, revision: 1, updated_at: '' },
+    ]);
+    assert.equal(compactNew.needsFullOps, true);
+    assert.deepEqual(compactNew.papers[0].stale_reasons, []);
+    assert.deepEqual(compactNew.papers[0].todo_checklist, []);
+    const html3 = renderToStaticMarkup(
+      <LiveOpsView data={dataOf([], { ops: { ...OPS, live_papers: compactNew.papers } })} />,
+    );
+    assert.ok(html3.includes('PMC999999'));
   });
 
   await check('PapersView renders notes disclosure strip and keeps receipt & manifest-only honesty', () => {

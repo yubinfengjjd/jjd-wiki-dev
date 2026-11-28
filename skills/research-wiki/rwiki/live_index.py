@@ -991,21 +991,38 @@ class WikiLiveIndex:
                 "stage": paper.get("stage"), "stage_number": paper.get("stage_number"),
                 "revision": paper.get("revision"), "updated_at": paper.get("updated_at")}
 
-    def _ops_payload(self, ops: dict, compact_papers: bool = False) -> dict:
-        papers = ops.get("live_papers") or []
-        return {"rev": ops.get("rev"), "counts": ops.get("counts"),
-                "live_papers": [self._compact_paper(p) for p in papers] if compact_papers
-                else [{k: v for k, v in p.items() if not k.startswith("_")} for p in papers],
-                "health": ops.get("health")}
+    def _ops_payload(
+        self,
+        ops: dict,
+        compact_papers: bool = False,
+        *,
+        include_papers: bool = True,
+    ) -> dict:
+        out: dict[str, Any] = {
+            "rev": ops.get("rev"),
+            "counts": ops.get("counts"),
+            "health": ops.get("health"),
+        }
+        if include_papers:
+            papers = ops.get("live_papers") or []
+            out["live_papers"] = (
+                [self._compact_paper(p) for p in papers]
+                if compact_papers
+                else [{k: v for k, v in p.items() if not k.startswith("_")} for p in papers]
+            )
+        return out
 
-    def _frame(self, kind: str, payload: dict) -> bytes:
+    def _frame(self, kind: str, payload: dict, *, include_id: bool = True) -> bytes:
         out = {"instance_id": self.instance_id, **payload}
         data = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
-        return f"id: {self.instance_id}:{out['rev']}\nevent: {kind}\ndata: {data}\n\n".encode("utf-8")
+        if include_id:
+            return f"id: {self.instance_id}:{out['rev']}\nevent: {kind}\ndata: {data}\n\n".encode("utf-8")
+        return f"event: {kind}\ndata: {data}\n\n".encode("utf-8")
 
     def format_delta_event(self, event: dict) -> bytes:
         """Serialize one atomic delta; strictly < 4096 bytes via staged trimming."""
         kind = event["kind"]
+        include_papers = kind != "health_update"
         paths = list(event.get("paths") or [])[:50]
         deleted_paths = list(event.get("deleted_paths") or [])[:50]
         paper_ids = list(event.get("paper_ids") or [])[:50]
@@ -1015,7 +1032,7 @@ class WikiLiveIndex:
         if paper_ids:
             payload["paper_ids"] = paper_ids
         if event.get("ops"):
-            payload["ops"] = self._ops_payload(event["ops"])
+            payload["ops"] = self._ops_payload(event["ops"], include_papers=include_papers)
         if event.get("pages") is not None:
             payload["pages"] = event["pages"]
         raw = self._frame(kind, payload)
@@ -1028,15 +1045,23 @@ class WikiLiveIndex:
             if len(raw) <= _SSE_HARD_LIMIT:
                 return raw
         if payload.get("ops"):
-            payload["ops"] = self._ops_payload(event["ops"], compact_papers=True)
+            payload["ops"] = self._ops_payload(
+                event["ops"], compact_papers=True, include_papers=include_papers,
+            )
             raw = self._frame(kind, payload)
             if len(raw) <= _SSE_HARD_LIMIT:
                 return raw
         payload.pop("pages", None)
         raw = self._frame(kind, payload)
         if len(raw) > _SSE_HARD_LIMIT and payload.get("ops"):
-            payload["ops"] = {"rev": event["ops"]["rev"], "counts": event["ops"]["counts"],
-                              "live_papers": [self._compact_paper(p) for p in event["ops"]["live_papers"]]}
+            slim_ops: dict[str, Any] = {"rev": event["ops"]["rev"], "counts": event["ops"]["counts"]}
+            if include_papers:
+                slim_ops["live_papers"] = [
+                    self._compact_paper(p) for p in event["ops"].get("live_papers") or []
+                ]
+            else:
+                slim_ops["health"] = event["ops"].get("health")
+            payload["ops"] = slim_ops
             raw = self._frame(kind, payload)
         if len(raw) > _SSE_HARD_LIMIT:
             resync_payload: dict[str, Any] = {"rev": event["rev"], "kind": "resync", "paths": paths}
@@ -1084,7 +1109,9 @@ class WikiLiveIndex:
         self._ensure_built()
         with self.lock:
             payload = {"rev": self.rev, "kind": "hello", "ops": self._ops_payload(self._ops_snapshot)}
-            return self._frame("hello", payload)
+            # Per WHATWG EventSource spec, omit SSE `id:` on `hello` so reconnecting clients
+            # that drop before replayed deltas never advance `Last-Event-ID` past missed frames.
+            return self._frame("hello", payload, include_id=False)
 
     def replay_frames(self, last_id: int | str | None, upto_rev: int | None = None) -> list[bytes]:
         """Return missed frames after `last_id`, or a single `resync` frame on restart/gap."""

@@ -52,13 +52,16 @@ function gateLabel(key: string, gate: LivePaperGate | undefined): string {
 }
 
 function stageTone(paper: LivePaperState): 'ready' | 'pending' | 'blocked' {
-  if (paper.stale_reasons.length > 0 || paper.todo_checklist.some((t) => t.status === 'blocked')) return 'blocked';
+  const staleReasons = Array.isArray(paper.stale_reasons) ? paper.stale_reasons : [];
+  const checklist = Array.isArray(paper.todo_checklist) ? paper.todo_checklist : [];
+  if (staleReasons.length > 0 || checklist.some((t) => t.status === 'blocked')) return 'blocked';
   return paper.stage === 'ready' || paper.stage === 'published' ? 'ready' : 'pending';
 }
 
 function LivePaperCard({ paper }: { paper: LivePaperState }) {
   const tone = stageTone(paper);
-  const steps = paper.todo_checklist.slice(0, 9);
+  const staleReasons = Array.isArray(paper.stale_reasons) ? paper.stale_reasons : [];
+  const steps = (Array.isArray(paper.todo_checklist) ? paper.todo_checklist : []).slice(0, 9);
   const current = steps.find((t) => t.status === 'pending') ?? steps.find((t) => t.status === 'blocked');
   const doneCount = steps.filter((t) => t.status === 'done').length;
   const figures = (paper.featured_figures ?? []).slice(0, 3);
@@ -113,9 +116,9 @@ function LivePaperCard({ paper }: { paper: LivePaperState }) {
         </>
       )}
 
-      {paper.stale_reasons.length > 0 && (
+      {staleReasons.length > 0 && (
         <p className="ed-redline" role="alert">
-          <strong>红线提醒：</strong>{paper.stale_reasons.join('；')}
+          <strong>红线提醒：</strong>{staleReasons.join('；')}
         </p>
       )}
 

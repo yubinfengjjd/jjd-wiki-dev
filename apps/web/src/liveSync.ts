@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, cachePages, LiveOpsDelta, LiveOpsResponse, PageSummary } from './api';
+import { api, cachePages, LiveOpsDelta, LiveOpsResponse, LivePaperState, PageSummary } from './api';
 
 export type LiveSyncStatus = 'live' | 'connecting' | 'offline';
 
@@ -89,17 +89,90 @@ export function extractDeltaEffects(frame: LiveOpsDelta): DeltaEffects {
   };
 }
 
-function mergeOps(base: LiveOpsResponse | null, patch: Partial<LiveOpsResponse> | undefined, rev: number): LiveOpsResponse | null {
-  if (!patch) return base ? { ...base, rev: Math.max(base.rev, rev) } : base;
+const EMPTY_GATES: LivePaperState['gates'] = {
+  plan: { passed: false, status: 'pending' },
+  deps: { passed: false, status: 'pending' },
+  visual: { passed: false, status: 'pending' },
+  mark_ready: { passed: false, status: 'pending' },
+};
+
+/**
+ * Merge partial/compact `live_papers` patches by `paper_id` without ever erasing
+ * rich fields (`stale_reasons`, `todo_checklist`, `gates`, `featured_figures`).
+ * If a patch omits `live_papers` (e.g. pure `health_update`), the existing array stays intact.
+ */
+export function mergeLivePapers(
+  base: LivePaperState[],
+  patch: Partial<LivePaperState>[] | undefined,
+): { papers: LivePaperState[]; needsFullOps: boolean } {
+  if (!Array.isArray(patch)) {
+    return { papers: base, needsFullOps: false };
+  }
+  const existingById = new Map(base.map((p) => [p.paper_id, p]));
+  let needsFullOps = false;
+  const merged: LivePaperState[] = [];
+  for (const raw of patch) {
+    if (!raw || typeof raw !== 'object' || !raw.paper_id) continue;
+    const prev = existingById.get(raw.paper_id);
+    const hasRichFields =
+      Array.isArray(raw.todo_checklist) &&
+      Array.isArray(raw.stale_reasons) &&
+      Boolean(raw.gates);
+    if (!prev && !hasRichFields) {
+      needsFullOps = true;
+    }
+    const cleanPatch: Partial<LivePaperState> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (v !== undefined) (cleanPatch as Record<string, unknown>)[k] = v;
+    }
+    merged.push({
+      ...(prev ?? ({} as LivePaperState)),
+      ...cleanPatch,
+      paper_id: raw.paper_id,
+      title: cleanPatch.title ?? prev?.title ?? raw.paper_id,
+      stage: cleanPatch.stage ?? prev?.stage ?? 'fetch',
+      stage_number: cleanPatch.stage_number ?? prev?.stage_number ?? 0,
+      revision: cleanPatch.revision ?? prev?.revision ?? 0,
+      updated_at: cleanPatch.updated_at ?? prev?.updated_at ?? '',
+      gates: cleanPatch.gates ?? prev?.gates ?? EMPTY_GATES,
+      todo_checklist: Array.isArray(cleanPatch.todo_checklist)
+        ? cleanPatch.todo_checklist
+        : (prev?.todo_checklist ?? []),
+      stale_reasons: Array.isArray(cleanPatch.stale_reasons)
+        ? cleanPatch.stale_reasons
+        : (prev?.stale_reasons ?? []),
+      featured_figures: Array.isArray(cleanPatch.featured_figures)
+        ? cleanPatch.featured_figures
+        : (prev?.featured_figures ?? []),
+    });
+  }
+  return { papers: merged, needsFullOps };
+}
+
+export function mergeOps(
+  base: LiveOpsResponse | null,
+  patch: Partial<LiveOpsResponse> | undefined,
+  rev: number,
+): { ops: LiveOpsResponse | null; needsFullOps: boolean } {
+  if (!patch) {
+    return {
+      ops: base ? { ...base, rev: Math.max(base.rev, rev) } : base,
+      needsFullOps: false,
+    };
+  }
+  const { papers, needsFullOps } = mergeLivePapers(
+    base?.live_papers ?? [],
+    patch.live_papers as Partial<LivePaperState>[] | undefined,
+  );
   const merged: LiveOpsResponse = {
     rev,
     generated_at: patch.generated_at ?? base?.generated_at ?? '',
     counts: patch.counts ?? base?.counts ?? ({} as LiveOpsResponse['counts']),
-    live_papers: patch.live_papers ?? base?.live_papers ?? [],
+    live_papers: papers,
     health: patch.health ?? base?.health ?? ({} as LiveOpsResponse['health']),
     wiki_root: patch.wiki_root ?? base?.wiki_root,
   };
-  return merged;
+  return { ops: merged, needsFullOps };
 }
 
 /**
@@ -161,7 +234,15 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
       instanceIdRef.current = frame.instance_id;
     }
     if (typeof frame.rev === 'number') setRev(frame.rev);
-    if (frame.ops) setOps((prev) => mergeOps(prev, frame.ops, typeof frame.rev === 'number' ? frame.rev : 0));
+    if (frame.ops) {
+      let hydrateNeeded = false;
+      setOps((prev) => {
+        const res = mergeOps(prev, frame.ops, typeof frame.rev === 'number' ? frame.rev : 0);
+        hydrateNeeded = res.needsFullOps;
+        return res.ops;
+      });
+      if (hydrateNeeded) refreshOps();
+    }
 
     const effects = extractDeltaEffects(frame);
     if (effects.pulsePaths.length) pulsePaths(effects.pulsePaths);
@@ -175,7 +256,7 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
     if (effects.shouldResync) {
       handlers.current.onResync?.();
     }
-  }, [pulsePaths]);
+  }, [pulsePaths, refreshOps]);
 
   useEffect(() => {
     mounted.current = true;
@@ -203,7 +284,7 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
             const nextInstance = typeof frame.instance_id === 'string' && frame.instance_id ? frame.instance_id : null;
             const restarted = Boolean(nextInstance && instanceIdRef.current && instanceIdRef.current !== nextInstance);
             if (nextInstance) instanceIdRef.current = nextInstance;
-            if (frame.ops) setOps((prev) => mergeOps(prev, frame.ops, frame.rev ?? 0));
+            if (frame.ops) setOps((prev) => mergeOps(prev, frame.ops, frame.rev ?? 0).ops);
             if (typeof frame.rev === 'number') setRev(frame.rev);
             if (restarted) handlers.current.onResync?.();
           } catch { /* malformed hello frames carry no state */ }
