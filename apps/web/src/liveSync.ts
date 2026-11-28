@@ -175,6 +175,39 @@ export function mergeOps(
   return { ops: merged, needsFullOps };
 }
 
+export interface HelloReconnectTracker {
+  onHello: (frame: Pick<LiveOpsDelta, 'instance_id' | 'rev'>) => boolean;
+  onCursorFrame: (lastEventId?: string | null) => void;
+}
+
+/**
+ * Tracks whether this SSE connection has established a server cursor (`id:`).
+ * On the 2nd+ `hello`: resync if `instance_id` changed OR no cursor-bearing delta
+ * was ever received (browser reconnected with no `Last-Event-ID`); if a cursor
+ * already exists on the same instance, let server replay handle it with no extra resync.
+ */
+export function createHelloTracker(): HelloReconnectTracker {
+  let seenHello = false;
+  let instanceId: string | null = null;
+  let hasCursor = false;
+  return {
+    onHello(frame) {
+      const nextInstance = typeof frame.instance_id === 'string' && frame.instance_id ? frame.instance_id : null;
+      const restarted = Boolean(nextInstance && instanceId && instanceId !== nextInstance);
+      const needsResync = restarted || (seenHello && !hasCursor);
+      seenHello = true;
+      if (nextInstance) instanceId = nextInstance;
+      if (restarted) hasCursor = false;
+      return needsResync;
+    },
+    onCursorFrame(lastEventId) {
+      if (typeof lastEventId === 'string' && lastEventId.trim().length > 0) {
+        hasCursor = true;
+      }
+    },
+  };
+}
+
 /**
  * Real-time vault sync: one-shot `/api/live/ops` fetch, then `/api/events` SSE for
  * `hello` and atomic delta frames (`page_upsert`, `page_delete`, `batch_delta`,
@@ -189,7 +222,6 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
   );
   const [recentPaths, setRecentPaths] = useState<Set<string>>(() => new Set());
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  const instanceIdRef = useRef<string | null>(null);
   const handlers = useRef({ onPageUpsert, onPageDelete, onResync });
   handlers.current = { onPageUpsert, onPageDelete, onResync };
   const mounted = useRef(true);
@@ -230,9 +262,6 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
 
   const applyDelta = useCallback((frame: LiveOpsDelta) => {
     if (!frame || typeof frame !== 'object') return;
-    if (typeof frame.instance_id === 'string' && frame.instance_id && !instanceIdRef.current) {
-      instanceIdRef.current = frame.instance_id;
-    }
     if (typeof frame.rev === 'number') setRev(frame.rev);
     if (frame.ops) {
       let hydrateNeeded = false;
@@ -274,6 +303,7 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
     let source: EventSource | null = null;
     if (typeof EventSource === 'function') {
       try {
+        const helloTracker = createHelloTracker();
         source = new EventSource('/api/events');
         source.addEventListener('open', () => { if (mounted.current) setStatus('connecting'); });
         source.addEventListener('hello', (event) => {
@@ -281,19 +311,19 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
           setStatus('live');
           try {
             const frame = JSON.parse((event as MessageEvent).data) as LiveOpsDelta;
-            const nextInstance = typeof frame.instance_id === 'string' && frame.instance_id ? frame.instance_id : null;
-            const restarted = Boolean(nextInstance && instanceIdRef.current && instanceIdRef.current !== nextInstance);
-            if (nextInstance) instanceIdRef.current = nextInstance;
+            const shouldResync = helloTracker.onHello(frame);
             if (frame.ops) setOps((prev) => mergeOps(prev, frame.ops, frame.rev ?? 0).ops);
             if (typeof frame.rev === 'number') setRev(frame.rev);
-            if (restarted) handlers.current.onResync?.();
+            if (shouldResync) handlers.current.onResync?.();
           } catch { /* malformed hello frames carry no state */ }
         });
         const onDeltaEvent = (event: Event) => {
           if (!mounted.current) return;
           setStatus('live');
           try {
-            applyDelta(JSON.parse((event as MessageEvent).data) as LiveOpsDelta);
+            const msg = event as MessageEvent;
+            helloTracker.onCursorFrame(msg.lastEventId);
+            applyDelta(JSON.parse(msg.data) as LiveOpsDelta);
           } catch { /* a malformed delta is skipped, never fatal */ }
         };
         for (const evName of ['delta', 'batch_delta', 'page_upsert', 'page_delete', 'paper_update', 'health_update', 'resync']) {

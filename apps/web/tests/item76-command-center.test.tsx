@@ -17,7 +17,7 @@ import { MethodsPapersView, scenarioPreconditions } from '../src/views/MethodsPa
 import { TemplateInspectorDrawer } from '../src/views/TemplateInspectorDrawer';
 import { BeforeAfterSlider } from '../src/views/BeforeAfterSlider';
 import { PaperDetailSection } from '../src/views/PapersView';
-import { extractDeltaEffects, mergeLivePapers, mergeOps, mergePagesInPlace } from '../src/liveSync';
+import { createHelloTracker, extractDeltaEffects, mergeLivePapers, mergeOps, mergePagesInPlace } from '../src/liveSync';
 
 const graph = { nodes: [], links: [] };
 const TAXONOMY = { total: 0, domains: [], purposes: [], unclassified: [] };
@@ -501,6 +501,19 @@ async function main() {
       <LiveOpsView data={dataOf([], { ops: { ...OPS, live_papers: compactNew.papers } })} />,
     );
     assert.ok(html3.includes('PMC999999'));
+  });
+
+  await check('hello reconnect without prior cursor triggers resync; with cursor on same instance skips duplicate resync', () => {
+    const tracker = createHelloTracker();
+    // 1) Initial hello (rev: 1, no id:) -> no resync
+    assert.equal(tracker.onHello({ instance_id: 'instA', rev: 1 }), false);
+    // 2) Disconnected before receiving any cursor delta; reconnect to same instance (rev: 4) -> must resync
+    assert.equal(tracker.onHello({ instance_id: 'instA', rev: 4 }), true);
+    // 3) Receive cursor-bearing batch_delta -> cursor established; same-instance reconnect hello must NOT duplicate resync
+    tracker.onCursorFrame('instA:5');
+    assert.equal(tracker.onHello({ instance_id: 'instA', rev: 6 }), false);
+    // 4) Server restart (new instance_id) -> must resync again
+    assert.equal(tracker.onHello({ instance_id: 'instB', rev: 1 }), true);
   });
 
   await check('PapersView renders notes disclosure strip and keeps receipt & manifest-only honesty', () => {
