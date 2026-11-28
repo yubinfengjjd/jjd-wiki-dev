@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import os
+import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 from threading import RLock
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 _snapshot = ContextVar("rwiki_read_snapshot", default=None)
 
@@ -90,6 +91,29 @@ def invalidate_page_cache(path: Path) -> None:
         stale = [k for k in _PAGE_CACHE if os.path.normcase(k[0]) == target]
         for k in stale:
             _PAGE_CACHE.pop(k, None)
+
+
+_LIVE_INDEXES: "weakref.WeakSet" = weakref.WeakSet()
+
+
+def register_live_index(index: Any) -> None:
+    """Track a WikiLiveIndex so write_page can hint local mutations without importing live_index."""
+    with _LOCK:
+        _LIVE_INDEXES.add(index)
+
+
+def notify_live_indexes(root: Path, rel_paths: Iterable[str]) -> None:
+    """Hint every live index watching `root` about in-process writes (O(1) per index)."""
+    root_key = os.path.normcase(str(Path(root).resolve()))
+    with _LOCK:
+        indexes = list(_LIVE_INDEXES)
+    for index in indexes:
+        try:
+            if os.path.normcase(str(index.wiki_root)) != root_key:
+                continue
+            index.notify_local_write(rel_paths)
+        except Exception:
+            continue
 
 
 def _scan_tree_mtimes(base: str, out: list[tuple[str, int, int]]) -> None:

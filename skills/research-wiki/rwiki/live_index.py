@@ -29,7 +29,7 @@ from .errors import WikiError
 from .paper import _resolve_main_pdf
 from .paper_workflow import RUBRIC_VERSION, _REQUIRED_PARSE_FILES, _target_figure_entries
 from .pages import read_page
-from .read_cache import invalidate_page_cache, read_session
+from .read_cache import invalidate_page_cache, read_session, register_live_index
 
 _SSE_BUDGET = 3800
 _SSE_HARD_LIMIT = 4096
@@ -161,6 +161,7 @@ class WikiLiveIndex:
         # Stat-only baseline: the full page build is deferred to _ensure_built so
         # constructing the app never runs evidence checks for light listings.
         self._prime_mtimes()
+        register_live_index(self)
         if start_threads:
             self.start()
 
@@ -1165,7 +1166,8 @@ class WikiLiveIndex:
     def _git(self, git_root: Path, *args: str) -> str | None:
         try:
             proc = subprocess.run(["git", "-C", str(git_root), *args],
-                                  capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=_GIT_TIMEOUT_S)
         except (OSError, subprocess.SubprocessError):
             return None
         if proc.returncode != 0:

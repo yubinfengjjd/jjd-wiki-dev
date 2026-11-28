@@ -7,7 +7,7 @@ import yaml
 _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 from .errors import WikiError
-from .read_cache import invalidate_cache, invalidate_page_cache, page_cache_get_or_load, remember
+from .read_cache import invalidate_cache, invalidate_page_cache, notify_live_indexes, page_cache_get_or_load, remember
 
 _PAGE_DIRS = frozenset((
     "layouts", "templates", "methods", "interfaces", "chart-types",
@@ -67,6 +67,7 @@ def write_page(path: Path, meta: dict, body: str) -> None:
     invalidate_page_cache(path)
     if path.parent.name in _PAGE_DIRS:
         invalidate_cache(path.parents[1])
+        notify_live_indexes(path.parents[1], (f"{path.parent.name}/{path.name}",))
 
 
 def block_error(body: str, name: str) -> str | None:

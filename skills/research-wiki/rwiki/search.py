@@ -4,6 +4,7 @@ The index is disposable, outside the vault under config.work_root/search. Only
 agent-written knowledge and explicitly requested downloaded source text enter it.
 """
 from __future__ import annotations
+import contextlib
 import hashlib
 import json
 import math
@@ -201,7 +202,10 @@ def _fts5_path(config: Config, scope: str) -> Path:
 def _sync_fts5(db_path: Path, documents: list[dict]) -> None:
     """Persist a disposable SQLite FTS5 index (BM25) over tokenized sections."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db_path) as conn:
+    # contextlib.closing: sqlite3's own __exit__ only commits/rolls back, never
+    # closes the handle — on Windows a live handle keeps the file locked and
+    # breaks tmpdir cleanup (WinError 32).
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
         conn.execute("DROP TABLE IF EXISTS sections_fts")
         conn.execute(
             "CREATE VIRTUAL TABLE sections_fts USING fts5("
@@ -231,11 +235,13 @@ def fts5_bm25_candidates(config: Config, query: str, scope: str = "knowledge", l
         return {}
     tokens = [tok.replace("@", "alias_") for tok in dict.fromkeys(tokenize(query, QUERY_ALIASES, STOPWORDS))]
     safe_terms = [f'"{t}"' for t in tokens if re.fullmatch(r"[a-z0-9_\u3400-\u9fff]+", t)]
-    if not safe_terms:
+    if not safe_terms or len(safe_terms) > 128:
+        # Over 128 distinct query terms: fall back to full in-memory rank_export
+        # rather than silently dropping late tokens in long bilingual queries.
         return {}
-    match_expr = " OR ".join(safe_terms[:24])
+    match_expr = " OR ".join(safe_terms[:128])
     scores: dict[str, float] = {}
-    with sqlite3.connect(db_path) as conn:
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
         rows = conn.execute(
             "SELECT doc_id, -bm25(sections_fts) AS score "
             "FROM sections_fts WHERE sections_fts MATCH ? "

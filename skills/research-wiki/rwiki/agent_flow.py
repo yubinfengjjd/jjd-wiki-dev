@@ -27,9 +27,10 @@ from .method_verify import (
 )
 from .pages import read_page
 from .project_tracker import get_project
-from .read_cache import read_session
+from .read_cache import read_session, remember
+from .search import search
 from .spec import load_spec
-from .suggest import suggest, suggest_methods
+from .suggest import column_score, suggest, suggest_methods
 from .verification import replay_available
 
 MAX_SNIFF_ROWS = 500
@@ -308,7 +309,7 @@ _SCHEMA_HEADER_TOKENS = frozenset({
     "ratio", "rate", "score", "value", "x", "y", "weight",
     # samples / clinical
     "sample", "sampleid", "samplename", "subject", "subjectid", "patient", "patientid",
-    "patientname", "donor", "donorid", "case", "caseid", "individual", "barcode",
+    "donor", "donorid", "case", "caseid", "individual", "barcode",
     "cell", "cellid", "cellbarcode", "group", "condition", "treatment", "cohort",
     "batch", "replicate", "arm", "class", "cluster", "celltype", "celltypemajor",
     "ident", "seuratclusters", "leiden", "louvain",
@@ -328,13 +329,73 @@ _SCHEMA_HEADER_TOKENS = frozenset({
     "pseudotime", "method", "source",
 })
 
+# Direct-identifier PHI header tokens (same normalization as _NON_ALNUM_RE).
+# A header cell normalizing to one of these is NEVER a trusted schema token and
+# is always degraded to a synthetic col_N name, even under --has-header.
+# De-identified research cohort keys (patient_id/sample_id/donor_id/cell_id)
+# stay allowed — interfaces such as binary-ml-predictions rely on them.
+_PHI_HEADER_TOKENS = frozenset({
+    "patientname", "mrn", "medicalrecordnumber", "medicalrecord", "recordnumber",
+    "phone", "phonenumber", "mobile", "mobilephone", "cellphone", "telephone", "tel",
+    "email", "emailaddress", "mail", "dob", "dateofbirth", "birthdate", "birthday",
+    "born", "hospitalid", "hospitalno", "hospitalnumber", "inpatientid",
+    "outpatientid", "admissionid", "idcard", "nationalid", "ssn",
+    "socialsecuritynumber", "passport", "passportno", "driverlicense", "address",
+    "homeaddress", "streetaddress", "zipcode", "postalcode", "fullname",
+    "firstname", "lastname", "middlename", "surname", "givenname", "wechat",
+    "wechatid", "qq", "ipaddress", "insuranceid", "patientphone", "patientemail",
+    "patientaddress", "patientdob", "patientmrn",
+})
 
-def _schema_token_columns(row: list[str]) -> set[int]:
+
+def _normalize_header_token(cell: str) -> str:
+    return _NON_ALNUM_RE.sub("", (cell or "").strip().lower())
+
+
+def _load_interface_header_tokens(wiki_root: Path | None) -> frozenset[str]:
+    """Trusted column tokens collected from live `interfaces/*.md` pages.
+
+    Missing/unreadable interfaces directories and corrupt pages degrade to an
+    empty allowlist; PHI-looking interface column names are never trusted.
+    """
+    if wiki_root is None:
+        return frozenset()
+
+    def _build() -> frozenset[str]:
+        iface_dir = Path(wiki_root) / "interfaces"
+        try:
+            paths = sorted(iface_dir.glob("*.md"))
+        except OSError:
+            return frozenset()
+        tokens: set[str] = set()
+        for path in paths:
+            try:
+                meta, _ = read_page(path)
+            except (WikiError, OSError, UnicodeDecodeError, ValueError, TypeError):
+                continue
+            if meta.get("type") != "interface" or meta.get("status") == "archived":
+                continue
+            cols = meta.get("columns")
+            if not isinstance(cols, dict):
+                continue
+            for col in cols:
+                if not isinstance(col, str) or not col.strip():
+                    continue
+                token = _normalize_header_token(col)
+                if token and token not in _PHI_HEADER_TOKENS:
+                    tokens.add(token)
+        return frozenset(tokens)
+
+    return remember(("interface-header-tokens", Path(wiki_root).resolve()), _build)
+
+
+def _schema_token_columns(row: list[str], extra_tokens: frozenset[str] | set[str] | None = None) -> set[int]:
     """Column indices whose normalized cell text is a trusted schema header token."""
+    allowed = (_SCHEMA_HEADER_TOKENS | (extra_tokens or frozenset())) - _PHI_HEADER_TOKENS
     return {
         i
         for i, c in enumerate(row)
-        if _NON_ALNUM_RE.sub("", (c or "").strip().lower()) in _SCHEMA_HEADER_TOKENS
+        if _normalize_header_token(c) in allowed
     }
 
 
@@ -347,11 +408,14 @@ def sniff_table_safe(
     max_cols: int = MAX_SNIFF_COLS,
     project_root: Path | None = None,
     has_header: bool | None = None,
+    wiki_root: Path | None = None,
 ) -> dict[str, Any]:
     """Bounded streaming CSV/TSV schema sniffer (<= 64 KB) with ZERO sample values and ZERO absolute paths.
 
     Auto-detects header row by default when `has_header=None`; pass `has_header=False` (`--no-header`)
     for headerless matrices or `has_header=True` (`--has-header`) to explicitly confirm row 1 is a header.
+    When `wiki_root` is given, columns declared by live `interfaces/*.md` pages join the trusted
+    schema allowlist; PHI/identity header tokens are degraded to col_N in every mode.
     """
     if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
         raise WikiError("max_rows 必须为正整数")
@@ -399,10 +463,13 @@ def sniff_table_safe(
             raise WikiError("数据表首条逻辑记录超过安全字节上限，无法安全嗅探")
         raise WikiError(f"数据表缺少可解析的完整记录: {target.name}")
 
+    iface_tokens = _load_interface_header_tokens(wiki_root)
+
     header_warnings: list[str] = []
     first_row = records[0]
     auto_cols: set[int] = set()
     auto_degraded: set[int] = set()
+    phi_degraded: set[int] = set()
     if has_header is False:
         treated_headerless = True
         header_warnings.append("已按 --no-header 无表头模式处理：使用合成列名 col_1..col_N，绝不透出首行文本")
@@ -413,7 +480,7 @@ def sniff_table_safe(
     else:
         # Auto mode: only the per-column trusted-schema allowlist decides — typed data below
         # (e.g. `62` under `NA`) can NEVER promote an unrecognized row-1 string into a header.
-        auto_cols = _schema_token_columns(first_row)
+        auto_cols = _schema_token_columns(first_row, extra_tokens=iface_tokens)
         treated_headerless = _looks_headerless(first_row, explicit_header=False) or not auto_cols
         if treated_headerless:
             header_warnings.append("首行疑似无表头数据或样本标识，已自动使用合成列名 col_1..col_N（绝不透出首行样本）")
@@ -425,11 +492,20 @@ def sniff_table_safe(
             rows_truncated = True
     else:
         raw_header = list(first_row)
+        phi_degraded = {
+            i for i, cell in enumerate(raw_header)
+            if _normalize_header_token(cell) in _PHI_HEADER_TOKENS
+        }
         if has_header is None:
             for i in range(len(raw_header)):
                 if i not in auto_cols:
                     raw_header[i] = f"col_{i + 1}"
                     auto_degraded.add(i)
+        else:
+            # Even an explicitly confirmed header row must never leak PHI column names.
+            for i in sorted(phi_degraded):
+                raw_header[i] = f"col_{i + 1}"
+                auto_degraded.add(i)
         data_rows = records[1 : max_rows + 1]
         if len(records) > max_rows + 1:
             rows_truncated = True
@@ -469,7 +545,11 @@ def sniff_table_safe(
             col_names.append(cleaned)
             if treated_headerless or idx in auto_degraded:
                 ambiguous_columns.add(cleaned)
-                if idx in auto_degraded:
+                if idx in phi_degraded:
+                    header_warnings.append(
+                        f"第 {idx + 1} 列表头疑似隐私/身份标识字段（PHI），已脱敏为 {cleaned}（禁止自动绑定）"
+                    )
+                elif idx in auto_degraded:
                     header_warnings.append(
                         f"第 {idx + 1} 列表头不在受信 schema 词表中，已脱敏为 {cleaned}（禁止自动绑定）"
                     )
@@ -560,13 +640,50 @@ def _classify_intent(intent: str) -> tuple[str | None, dict[str, list[str]]]:
     return active_modes[0], hits
 
 
+# Flow-router chart rules layered on top of adapters.CHART_RULES (kept intact).
+_FLOW_CHART_RULES = (
+    ("spatial-map", r"spatial|visium|空转|空间转录|空间热点|空间分布|空间图|hotspot"),
+    ("beeswarm", r"beeswarm|蜂群"),
+)
+# Explicit density analysis terms that justify keeping "density" alongside spatial-map.
+_DENSITY_INTENT_RE = re.compile(
+    r"\bkde\b|nearest|最近邻|ridge|山脊|density.?scatter|密度散点", re.I
+)
+
+
 def _infer_chart_types_from_intent(intent: str) -> list[str]:
     low = (intent or "").casefold()
     matched: list[str] = []
     for slug, pattern in CHART_RULES:
         if re.search(pattern, low, re.I):
             matched.append(slug)
+    for slug, pattern in _FLOW_CHART_RULES:
+        if slug not in matched and re.search(pattern, low, re.I):
+            matched.append(slug)
+    # Anti-hijack: in spatial hotspot intents, 密度/"density" usually describes the
+    # hotspot itself — generic density charts must not outrank spatial-map unless
+    # the user explicitly asks for KDE/nearest-neighbor/ridge/density-scatter work.
+    if "spatial-map" in matched:
+        matched.remove("spatial-map")
+        matched.insert(0, "spatial-map")
+        if not _DENSITY_INTENT_RE.search(low):
+            matched = [slug for slug in matched if slug != "density"]
     return matched
+
+
+def _bm25_scores_by_id(config: Config, intent: str, *, kind: str, limit: int) -> dict[str, dict[str, Any]]:
+    """Reuse the `rwiki find` BM25 index so flow routing shares the same retrieval engine.
+
+    Empty intents and any index/search failure degrade to an empty pool so the
+    legacy suggest-based ranking still applies.
+    """
+    if not (intent or "").strip():
+        return {}
+    try:
+        resp = search(config, intent, kind=kind, limit=limit)
+    except (WikiError, OSError, ValueError):
+        return {}
+    return {str(r["id"]): r for r in resp.get("results") or [] if r.get("id")}
 
 
 def _exact_bindings_draft(spec: dict[str, Any], sniffed: dict[str, Any]) -> dict[str, Any]:
@@ -735,8 +852,10 @@ def _route_analyze(
     prof: str,
 ) -> dict[str, Any]:
     col_csv = ",".join(c["name"] for c in sniffed["columns"] if c.get("bindable", True)) if sniffed else None
-    verified_raw = suggest_methods(config, query=intent, columns=col_csv or None, limit=limit)
-    disc_raw = discover_methods(config, query=intent, limit=max(limit * 2, 6))
+    # Score the full ready-method pool before slicing so BM25 re-ranking sees every hit.
+    verified_raw = suggest_methods(config, query=intent, columns=col_csv or None, limit=max(limit * 10, 100))
+    disc_raw = discover_methods(config, query=intent, limit=max(limit * 10, 100))
+    bm25_by_id = _bm25_scores_by_id(config, intent, kind="method", limit=max(limit * 10, 100))
 
     verified_candidates: list[dict[str, Any]] = []
     verified_ids: set[str] = set()
@@ -746,13 +865,31 @@ def _route_analyze(
         mpage = config.wiki_root / str(item.get("page") or f"methods/{mid}.md")
         impls = item.get("implementations") or []
         ev_state = _evidence_state_for_page(config, mpage, prof, verified_ok=bool(impls))
+        score = item.get("score")
+        reasons = list(item.get("reasons") or [])
+        bm25_rec = bm25_by_id.get(mid)
+        bm25_score = float(bm25_rec.get("score") or 0.0) if bm25_rec else 0.0
+        if bm25_score > 0:
+            col_points = 0.0
+            if col_csv:
+                try:
+                    col_points = float(column_score(item.get("input_requirements") or {}, col_csv)[0])
+                except (WikiError, TypeError, KeyError, AttributeError):
+                    col_points = 0.0
+            score = round(bm25_score + col_points, 4)
+            merged: list[str] = []
+            for why in (bm25_rec.get("why") or []) + reasons:
+                if why not in merged:
+                    merged.append(why)
+            reasons = merged
         verified_candidates.append({
             "id": mid,
             "title": item.get("title"),
             "page": item.get("page"),
             "status": item.get("status"),
-            "score": item.get("score"),
-            "reasons": item.get("reasons") or [],
+            "score": score,
+            "reasons": reasons,
+            "method_kind": item.get("method_kind"),
             "applicable": item.get("applicable") or "",
             "not_applicable": item.get("not_applicable") or "",
             "inputs": item.get("inputs") or [],
@@ -762,17 +899,36 @@ def _route_analyze(
             "executable": ev_state == "verified" or (prof == "full" and item.get("status") == "ready"),
         })
 
+    # Analysis families outrank workflow/technical context pages at equal relevance.
+    verified_candidates.sort(key=lambda cand: (
+        cand.get("method_kind") in ("workflow", "technical"),
+        -float(cand.get("score") or 0.0),
+        str(cand.get("title") or ""),
+        str(cand.get("id") or ""),
+    ))
+    verified_candidates = verified_candidates[:limit]
+
     candidate_ids = [c["id"] for c in verified_candidates] + ([method_id] if method_id else [])
     by_method, matched_entries = _collect_scenario_preconditions(config, candidate_ids, intent)
     for cand in verified_candidates:
         cand["preconditions"] = by_method.get(cand["id"], [])
 
-    opportunity_candidates: list[dict[str, Any]] = []
+    scored_opportunity: list[tuple[float, dict[str, Any]]] = []
     for cand in disc_raw.get("candidates") or []:
         cid = str(cand.get("id") or "")
         if cid in verified_ids and cand.get("executable"):
             continue
-        opportunity_candidates.append({
+        reasons = list(cand.get("reasons") or [])
+        bm25_rec = bm25_by_id.get(cid)
+        bm25_score = float(bm25_rec.get("score") or 0.0) if bm25_rec else 0.0
+        if bm25_score > 0:
+            merged = []
+            for why in (bm25_rec.get("why") or []) + reasons:
+                if why not in merged:
+                    merged.append(why)
+            reasons = merged
+        score = bm25_score if bm25_score > 0 else float(cand.get("score") or 0.0)
+        scored_opportunity.append((score, {
             "id": cid,
             "title": cand.get("title"),
             "page": cand.get("page"),
@@ -780,10 +936,11 @@ def _route_analyze(
             "executable": False,
             "evidence_state": "not_checked_in_light_checkout" if prof == "light" else "opportunity_only",
             "gaps": cand.get("gaps") or [],
-            "reasons": cand.get("reasons") or [],
-        })
-        if len(opportunity_candidates) >= limit:
-            break
+            "reasons": reasons,
+        }))
+    scored_opportunity.sort(key=lambda pair: (
+        -pair[0], str(pair[1].get("title") or ""), str(pair[1].get("id") or "")))
+    opportunity_candidates = [cand for _, cand in scored_opportunity[:limit]]
 
     context_pack_summary = None
     pack_methods = [method_id] if method_id else ([verified_candidates[0]["id"]] if verified_candidates else None)
@@ -847,8 +1004,9 @@ def _route_plot(
     col_csv = ",".join(col_names) if col_names else None
     chart_types = _infer_chart_types_from_intent(intent)
 
-    raw_hits = suggest(config, chart_types, col_csv, intent, max(limit * 3, 9))
+    raw_hits = suggest(config, chart_types, col_csv, intent, max(limit * 5, 25))
     hit_by_id = {str(h.get("id") or ""): h for h in raw_hits if h.get("kind") == "template"}
+    bm25_by_id = _bm25_scores_by_id(config, intent, kind="template", limit=max(limit * 10, 60))
 
     slot_members: dict[tuple[str, str], list[dict[str, Any]]] = {}
     tpl_meta_by_id: dict[str, tuple[Path, dict[str, Any]]] = {}
@@ -890,18 +1048,99 @@ def _route_plot(
         mpage = resolve_page_ref(config.wiki_root, method_id, expected_type="method")
         canonical_method = mpage.stem if mpage is not None else method_id
 
-    slots: list[dict[str, Any]] = []
-    seen_slots: set[str] = set()
-    actions: list[dict[str, Any]] = []
-
+    # Unified candidate pool: suggest template hits UNION bm25 template hits.
+    candidate_ids: list[str] = []
+    seen_tid: set[str] = set()
     for hit in raw_hits:
         if hit.get("kind") != "template":
             continue
         tid = str(hit.get("id") or "")
-        info = tpl_meta_by_id.get(tid)
-        if info is None:
+        if tid and tid not in seen_tid and tid in tpl_meta_by_id:
+            seen_tid.add(tid)
+            candidate_ids.append(tid)
+    for tid in bm25_by_id:
+        if tid in seen_tid or tid not in tpl_meta_by_id:
             continue
-        tpage, tmeta = info
+        bpath, bmeta = tpl_meta_by_id[tid]
+        try:
+            if not ready_for_use(config, bpath, bmeta):
+                continue
+        except (WikiError, OSError):
+            continue
+        seen_tid.add(tid)
+        candidate_ids.append(tid)
+
+    def _tables_for(tid: str, tpage: Path, suggest_hit: dict[str, Any] | None) -> dict[str, Any] | None:
+        tables = suggest_hit.get("tables") if isinstance(suggest_hit, dict) else None
+        if isinstance(tables, dict):
+            return tables
+        try:
+            return load_spec(tpage.with_suffix(""))["tables"]
+        except WikiError:
+            return None
+
+    scored_candidates: list[dict[str, Any]] = []
+    for tid in candidate_ids:
+        tpage, tmeta = tpl_meta_by_id[tid]
+        suggest_hit = hit_by_id.get(tid)
+        bm25_rec = bm25_by_id.get(tid)
+        bm25_score = float(bm25_rec.get("score") or 0.0) if bm25_rec else 0.0
+        t_chart = tmeta.get("chart_types") if isinstance(tmeta.get("chart_types"), list) else []
+        matched_cts = [ct for ct in dict.fromkeys(t_chart) if ct in set(chart_types)]
+        chart_bonus = min(4.5, 3.0 * len(matched_cts))
+        col_bonus = 0.0
+        col_reasons: list[str] = []
+        if col_csv:
+            tables = _tables_for(tid, tpage, suggest_hit)
+            if isinstance(tables, dict):
+                try:
+                    points, col_reasons = column_score(tables, col_csv)
+                    col_bonus = float(points) * 1.5
+                except WikiError:
+                    col_bonus, col_reasons = 0.0, []
+        if bm25_score > 0:
+            base_relevance = bm25_score + chart_bonus + col_bonus
+        else:
+            # Empty-intent/data-only routing and monkeypatched-suggest tests keep legacy scores.
+            base_relevance = float(suggest_hit.get("score") or 0.0) if suggest_hit else 0.0
+        craft_tier = str(tmeta.get("craft_tier") or "standard").strip()
+        style_tier = str(tmeta.get("style_tier") or "default")
+        final_score = float(base_relevance)
+        if base_relevance > 0:
+            craft_mult = {"gold": 1.12, "standard": 1.0, "legacy": 0.90}.get(craft_tier, 1.0)
+            style_mult = 1.03 if style_tier == "default" else 1.0
+            final_score = round(base_relevance * craft_mult * style_mult, 4)
+        reasons: list[str] = []
+        if bm25_rec:
+            reasons.extend(bm25_rec.get("why") or [])
+        reasons.extend(f"图型匹配：{ct}" for ct in matched_cts)
+        if suggest_hit:
+            reasons.extend(suggest_hit.get("reasons") or [])
+        reasons.extend(col_reasons)
+        if craft_tier == "gold":
+            reasons.append(f"工艺分级：{craft_tier}")
+        reasons = list(dict.fromkeys(reasons))
+        scored_candidates.append({
+            "id": tid, "page": tpage, "meta": tmeta,
+            "final_score": final_score, "reasons": reasons,
+        })
+
+    scored_candidates.sort(key=lambda cand: (
+        -cand["final_score"],
+        str(cand["meta"].get("status") or "") != "ready",
+        str(cand["meta"].get("style_tier") or "default") != "default",
+        craft_tier_rank(cand["meta"].get("craft_tier")),
+        cand["id"],
+    ))
+    cand_by_id = {cand["id"]: cand for cand in scored_candidates}
+
+    slots: list[dict[str, Any]] = []
+    seen_slots: set[str] = set()
+    actions: list[dict[str, Any]] = []
+
+    for cand in scored_candidates:
+        tid = cand["id"]
+        tpage, tmeta = cand["page"], cand["meta"]
         pm = str(tmeta.get("primary_method") or "").strip()
         if canonical_method and pm and pm != canonical_method:
             continue
@@ -920,7 +1159,14 @@ def _route_plot(
         )
         lead_id = eligible_default["id"] if eligible_default else tid
         lead_page, lead_meta = tpl_meta_by_id.get(lead_id, (tpage, tmeta))
-        lead_hit = hit_by_id.get(lead_id, hit)
+        lead_cand = cand_by_id.get(lead_id)
+        if lead_cand is not None:
+            lead_score, lead_reasons = lead_cand["final_score"], lead_cand["reasons"]
+        elif hit_by_id.get(lead_id) is not None:
+            lead_suggest = hit_by_id[lead_id]
+            lead_score, lead_reasons = lead_suggest.get("score"), lead_suggest.get("reasons") or []
+        else:
+            lead_score, lead_reasons = cand["final_score"], cand["reasons"]
         variants = sorted(
             (m for m in members if m["id"] != lead_id),
             key=lambda m: (not m["ready_for_use"], craft_tier_rank(m.get("craft_tier")), m["id"]),
@@ -951,8 +1197,8 @@ def _route_plot(
                 "style_tier": str(lead_meta.get("style_tier") or "default"),
                 "craft_tier": str(lead_meta.get("craft_tier") or "standard"),
                 "evidence_state": lead_ev,
-                "score": lead_hit.get("score"),
-                "reasons": lead_hit.get("reasons") or [],
+                "score": lead_score,
+                "reasons": lead_reasons,
             },
             "variants_count": len(variants),
             "variants": variants,
@@ -1111,17 +1357,18 @@ def route_flow(
                 "actions": [],
             }
 
-    sniffed: dict[str, Any] | None = None
-    if data_path is not None:
-        sniffed = sniff_table_safe(
-            Path(data_path),
-            encoding=encoding,
-            project_root=project_root,
-            has_header=has_header,
-        )
-
     prof = checkout_profile(config)
     with read_session():
+        sniffed: dict[str, Any] | None = None
+        if data_path is not None:
+            sniffed = sniff_table_safe(
+                Path(data_path),
+                encoding=encoding,
+                project_root=project_root,
+                has_header=has_header,
+                wiki_root=config.wiki_root,
+            )
+
         if resolved_mode == "analyze":
             payload = _route_analyze(
                 config,
