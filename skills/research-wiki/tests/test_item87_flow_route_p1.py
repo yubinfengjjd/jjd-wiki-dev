@@ -16,7 +16,12 @@ read-only against ``E:\\research-wiki\\wiki`` with a disposable work_root.
 """
 import json
 import shutil
+import sqlite3
+import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -641,3 +646,247 @@ def test_live_vault_counterexamples(tmp_path):
     assert len(set(scores)) > 1 and not all(s in (0.0, 1.0) for s in scores)
     assert res_an["scenario_preconditions"]
     assert all(c["executable"] is False for c in res_an["opportunity_candidates"])
+
+
+# ---------- Round 2/2 QA Regression Tests: FTS5 Concurrency & LiveIndex Lock/Rollback ----------
+
+def test_p1_fts5_operational_error_degrades_gracefully(tmp_path, evidence_gates, monkeypatch):
+    """P1 #1: Transient sqlite3.OperationalError (`already exists` / `no such table` /
+    `database is locked`) during FTS5 sync or query must NEVER crash `flow route`;
+    search seamlessly falls back to full in-memory `rank_export`."""
+    import rwiki.search as search_mod
+
+    wiki = _cellchat_wiki(tmp_path)
+    config = _config(tmp_path, wiki)
+
+    # (a) _sync_fts5 raises "table sections_fts already exists" -> in-memory rank_export still ranks #1
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            search_mod,
+            "_sync_fts5",
+            lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("table sections_fts already exists")),
+        )
+        res_a = route_flow(config, mode="plot", intent="CellChat ligand-receptor network", limit=3)
+        assert res_a["slots"][0]["default_template"]["id"] == "cellchat-zero-collision-circle"
+        assert float(res_a["slots"][0]["default_template"]["score"]) > 1.0
+
+    # (b) fts5_bm25_candidates raises "no such table: sections_fts" -> in-memory rank_export still ranks #1
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            search_mod,
+            "fts5_bm25_candidates",
+            lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("no such table: sections_fts")),
+        )
+        res_b = route_flow(config, mode="plot", intent="CellChat ligand-receptor network", limit=3)
+        assert res_b["slots"][0]["default_template"]["id"] == "cellchat-zero-collision-circle"
+        assert float(res_b["slots"][0]["default_template"]["score"]) > 1.0
+
+    # (c) agent_flow.search itself raises OperationalError -> _bm25_scores_by_id catches sqlite3.Error cleanly
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            agent_flow_mod,
+            "search",
+            lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+        )
+        res_c = route_flow(config, mode="plot", intent="CellChat ligand-receptor network", limit=3)
+        assert res_c["resolved_mode"] == "plot"
+        assert isinstance(res_c["slots"], list)
+        assert res_c["slots"][0]["default_template"]["id"] == "cellchat-zero-collision-circle"
+
+
+def test_p1_cold_cache_multiprocess_concurrency_zero_failures(tmp_path):
+    """P1 #1: 8 concurrent CLI processes sharing a brand-new cold `work_root` running
+    32 `flow route` invocations must suffer ZERO FTS5 OperationalError crashes."""
+    wiki = _cellchat_wiki(tmp_path)
+    _write_method(wiki, "cell-proportion-composition", title="细胞亚群组成比例与流向分析",
+                  keywords=["roe", "proportion"])
+    taxonomy = tmp_path / "taxonomy.json"
+    taxonomy.write_text(json.dumps({
+        "scenarios": {"single-cell": "单细胞", "transcriptomics": "转录组"},
+    }, ensure_ascii=False), encoding="utf-8")
+    cold_work = tmp_path / "shared_cold_work"
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({
+        "wiki_root": str(wiki),
+        "gallery_root": str(tmp_path / "gallery"),
+        "taxonomy": str(taxonomy),
+        "python_exe": sys.executable,
+        "rscript_exe": str(tmp_path / "Rscript.exe"),
+        "port": 8765,
+        "work_root": str(cold_work),
+    }, ensure_ascii=False), encoding="utf-8")
+
+    wiki_py = SKILL_ROOT / "wiki.py"
+    queries = [
+        ["--mode", "plot", "--intent", "CellChat ligand-receptor network", "--limit", "3"],
+        ["--mode", "analyze", "--intent", "CellChat 细胞通讯与 Ro/e 组织富集偏好分析", "--limit", "5"],
+        ["--mode", "plot", "--intent", "CellChat circle network", "--limit", "3"],
+        ["--mode", "analyze", "--intent", "配受体互作与细胞亚群组成比例分析", "--limit", "5"],
+    ]
+
+    def _run_one(idx: int):
+        cmd = [sys.executable, str(wiki_py), "--config", str(cfg_path),
+               "flow", "route", *queries[idx % len(queries)], "--json"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=60)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    # 8 concurrent workers x 4 rounds = 32 calls hitting the same cold work_root.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(_run_one, range(32)))
+
+    failures = [(i, rc, err) for i, (rc, _, err) in enumerate(outcomes) if rc != 0]
+    assert failures == [], f"concurrent cold-cache CLI failures: {failures}"
+    for rc, out, err in outcomes:
+        assert "OperationalError" not in err
+        payload = json.loads(out)
+        assert payload["read_only"] is True
+        assert payload["resolved_mode"] in ("plot", "analyze")
+
+
+def test_p1_live_index_cold_read_vs_write_no_lock_inversion_deadlock(wiki_repo, monkeypatch):
+    """P1 #2a: Holding `vault_write_lock` during `write_page()` / `notify_local_write()`
+    must NEVER synchronously acquire `_build_lock`, eliminating AB-BA deadlock with a
+    concurrent cold reader (`_build_lock` -> `vault_write_lock`)."""
+    from rwiki.live_index import WikiLiveIndex
+    from rwiki.store import vault_write_lock
+
+    config, _, _ = wiki_repo
+    root = config.wiki_root
+    page_path = root / "projects" / "demo-lock.md"
+    write_page(page_path, {"type": "project", "id": "demo-lock", "title": "Init"}, "# Init\n")
+
+    def page_builder(path, meta):
+        return {"path": path.resolve().relative_to(root).as_posix(), "meta": meta}
+
+    def all_pages():
+        from rwiki.catalog import readable_pages
+        return [page_builder(p, m) for p, m in readable_pages(root)]
+
+    idx = WikiLiveIndex(config, page_builder, all_pages, start_threads=False)
+    assert idx._built is False
+
+    # Force exact AB-BA interleaving:
+    # Writer holds vault_write_lock; Reader holds _build_lock and is about to enter _initial_build().
+    writer_holds_lock = threading.Event()
+    reader_holds_build = threading.Event()
+    orig_initial = idx._initial_build
+
+    def synced_initial():
+        reader_holds_build.set()
+        assert writer_holds_lock.wait(timeout=0.5), "writer did not acquire vault_write_lock"
+        return orig_initial()
+
+    monkeypatch.setattr(idx, "_initial_build", synced_initial)
+
+    errors: list[BaseException] = []
+    read_payload: list[bytes] = []
+
+    def reader():
+        try:
+            read_payload.append(idx.get_pages_json())
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def writer():
+        try:
+            with vault_write_lock(root):
+                writer_holds_lock.set()
+                assert reader_holds_build.wait(timeout=0.5), "reader did not enter _build_lock"
+                write_page(page_path, {"type": "project", "id": "demo-lock", "title": "After Write"}, "# After\n")
+                idx.notify_local_write(["projects/demo-lock.md"])
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t_read = threading.Thread(target=reader)
+    t_write = threading.Thread(target=writer)
+    t_read.start()
+    t_write.start()
+    t_read.join(timeout=0.5)
+    t_write.join(timeout=0.5)
+
+    assert not t_read.is_alive(), "cold reader deadlocked on _build_lock <-> vault_write_lock"
+    assert not t_write.is_alive(), "writer deadlocked on vault_write_lock <-> _build_lock"
+    assert errors == []
+    records = json.loads(idx.get_pages_json().decode("utf-8"))
+    assert next(r for r in records if r["path"] == "projects/demo-lock.md")["meta"]["title"] == "After Write"
+
+
+@pytest.mark.parametrize("start_threads", [False, True])
+def test_p1_guarded_rollback_never_leaks_ghost_to_sse_sync_and_watcher(wiki_repo, start_threads):
+    """P1 #2b: On `guarded()` rollback, draft titles written before the exception must
+    NEVER enter `LiveIndex.event_ring` or subscriber SSE frames in either sync or watcher
+    mode; a subsequent committed `guarded()` write still emits its delta normally."""
+    from rwiki.live_index import WikiLiveIndex
+    from rwiki.store import guarded
+
+    config, _, _ = wiki_repo
+    root = config.wiki_root
+    page_path = root / "projects" / "demo-guard.md"
+    write_page(page_path, {"type": "project", "id": "demo-guard", "title": "Original Safe Title"}, "# Orig\n")
+
+    def page_builder(path, meta):
+        return {"path": path.resolve().relative_to(root).as_posix(), "meta": meta}
+
+    def all_pages():
+        from rwiki.catalog import readable_pages
+        return [page_builder(p, m) for p, m in readable_pages(root)]
+
+    idx = WikiLiveIndex(config, page_builder, all_pages,
+                        poll_interval_s=0.01, debounce_ms=20,
+                        start_threads=start_threads)
+    try:
+        idx._ensure_built()
+        sub = idx.subscribe()
+        ring_len_before = len(idx.event_ring)
+
+        with pytest.raises(RuntimeError, match="abort-rollback"):
+            with guarded(config, page_path):
+                write_page(page_path, {"type": "project", "id": "demo-guard",
+                                       "title": "GHOST_UNCOMMITTED_TITLE"}, "# Ghost\n")
+                if start_threads:
+                    # Deliberately let the background watcher poll during the open guarded tx.
+                    time.sleep(0.06)
+                raise RuntimeError("abort-rollback")
+
+        if start_threads:
+            time.sleep(0.08)
+
+        # Disk & live index must reflect Original Safe Title; ghost must NEVER appear in SSE ring/frames.
+        assert "GHOST_UNCOMMITTED_TITLE" not in page_path.read_text(encoding="utf-8")
+        assert idx.pages_by_path["projects/demo-guard.md"]["meta"]["title"] == "Original Safe Title"
+        ring_blob = json.dumps(list(idx.event_ring), ensure_ascii=False)
+        assert "GHOST_UNCOMMITTED_TITLE" not in ring_blob
+        if not start_threads:
+            assert len(idx.event_ring) == ring_len_before
+
+        frames = []
+        while True:
+            try:
+                frames.append(sub.queue.get_nowait())
+            except Exception:
+                break
+        assert b"GHOST_UNCOMMITTED_TITLE" not in b"".join(frames)
+
+        # Now perform a committed guarded write -> delta MUST publish normally in both modes.
+        with guarded(config, page_path):
+            write_page(page_path, {"type": "project", "id": "demo-guard",
+                                   "title": "Committed Final Title"}, "# Final\n")
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            cur = idx.pages_by_path.get("projects/demo-guard.md", {}).get("meta", {}).get("title")
+            if cur == "Committed Final Title" and any(
+                "Committed Final Title" in json.dumps(ev, ensure_ascii=False)
+                for ev in idx.event_ring
+            ):
+                break
+            time.sleep(0.02)
+
+        assert idx.pages_by_path["projects/demo-guard.md"]["meta"]["title"] == "Committed Final Title"
+        assert any(
+            ev["kind"] == "page_upsert" and "Committed Final Title" in json.dumps(ev, ensure_ascii=False)
+            for ev in idx.event_ring
+        )
+        assert "GHOST_UNCOMMITTED_TITLE" not in json.dumps(list(idx.event_ring), ensure_ascii=False)
+    finally:
+        idx.stop()

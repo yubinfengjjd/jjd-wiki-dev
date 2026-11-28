@@ -66,8 +66,12 @@ def write_page(path: Path, meta: dict, body: str) -> None:
     path.write_text(f"---\n{header}---\n{body}", encoding="utf-8", newline="\n")
     invalidate_page_cache(path)
     if path.parent.name in _PAGE_DIRS:
-        invalidate_cache(path.parents[1])
-        notify_live_indexes(path.parents[1], (f"{path.parent.name}/{path.name}",))
+        root = path.parents[1]
+        rel = f"{path.parent.name}/{path.name}"
+        invalidate_cache(root)
+        from .store import defer_live_write
+        if not defer_live_write(root, (rel,)):
+            notify_live_indexes(root, (rel,))
 
 
 def block_error(body: str, name: str) -> str | None:

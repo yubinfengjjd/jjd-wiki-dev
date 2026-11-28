@@ -5,6 +5,7 @@ import csv
 import io
 import os
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -681,7 +682,7 @@ def _bm25_scores_by_id(config: Config, intent: str, *, kind: str, limit: int) ->
         return {}
     try:
         resp = search(config, intent, kind=kind, limit=limit)
-    except (WikiError, OSError, ValueError):
+    except (WikiError, OSError, ValueError, sqlite3.Error):
         return {}
     return {str(r["id"]): r for r in resp.get("results") or [] if r.get("id")}
 

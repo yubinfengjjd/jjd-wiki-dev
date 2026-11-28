@@ -472,24 +472,38 @@ class WikiLiveIndex:
             pass
 
     def notify_local_write(self, paths: Iterable[str] = ()) -> None:
-        """Immediate in-process hint after a local mutation; O(1), never blocks."""
+        """Immediate in-process hint after a local mutation; O(1), never blocks.
+
+        Never acquires `_build_lock` or publishes SSE while `vault_write_lock`
+        is held by the current thread — paths are deferred onto the lock and
+        flushed only after the outermost lock exits (and discarded on
+        `guarded()` rollback). Never forces an eager initial build on a cold
+        sync index (`not self._built` and no watcher thread).
+        """
         keys = [p.replace("\\", "/").strip("/") for p in paths if isinstance(p, str) and p.strip()]
+        if not keys:
+            return
+        from .store import defer_live_write
+        if defer_live_write(self.wiki_root, keys):
+            return
+        running = self.threads_running()
         with self.lock:
-            for key in keys:
-                self._pending_changed.add(key)
-            if keys:
+            built = self._built
+            if built or running:
+                for key in keys:
+                    self._pending_changed.add(key)
                 now = time.monotonic()
                 if self._first_seen is None:
                     self._first_seen = now
                 self._deadline = min(now + self.debounce_s,
                                      self._first_seen + _MAX_FLUSH_DELAY_S)
-        if not self.threads_running():
+        if running:
+            self._watch_event.set()
+        elif built:
             with self.lock:
                 if self._deadline is not None:
                     self._deadline = time.monotonic()
             self._drain_pending()
-        else:
-            self._watch_event.set()
 
     # ---------- incremental apply ----------
 

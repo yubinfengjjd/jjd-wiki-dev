@@ -3,18 +3,20 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock, RLock
+from typing import Iterable
 
 from .catalog import ARCHIVE_INDEX, build_archive_index, build_index
 from .config import Config
 from .errors import WikiError
 from .process import run
-from .read_cache import invalidate_cache
+from .read_cache import invalidate_cache, invalidate_page_cache, notify_live_indexes
 
 
 _WRITE_LOCKS: dict[str, "_VaultWriteLock"] = {}
@@ -96,7 +98,23 @@ class _VaultWriteLock:
         self._root = Path(root)
         self._rlock = RLock()
         self._owner_depth = 0
+        self._owner_thread: int | None = None
+        self._deferred_live_paths: set[str] = set()
         self._fh = None
+
+    def is_held_by_current_thread(self) -> bool:
+        return self._owner_depth > 0 and self._owner_thread == threading.get_ident()
+
+    def defer_live_paths(self, rel_paths: Iterable[str]) -> None:
+        for rel in rel_paths:
+            if isinstance(rel, str) and rel.strip():
+                self._deferred_live_paths.add(rel.replace("\\", "/").strip("/"))
+
+    def snapshot_deferred_live_paths(self) -> set[str]:
+        return set(self._deferred_live_paths)
+
+    def restore_deferred_live_paths(self, snapshot: set[str]) -> None:
+        self._deferred_live_paths = set(snapshot)
 
     def acquire(self, timeout_sec: float = _LOCK_WAIT_TIMEOUT_SEC, *, create_if_missing: bool = True) -> bool:
         """Acquire in-process RLock and OS file lock under one monotonic deadline.
@@ -117,6 +135,7 @@ class _VaultWriteLock:
                         fd = os.open(str(lock_path), os.O_RDWR)
                     except OSError:
                         self._owner_depth += 1
+                        self._owner_thread = threading.get_ident()
                         return False
                     fh = os.fdopen(fd, "r+b")
                     try:
@@ -124,6 +143,7 @@ class _VaultWriteLock:
                         if fh.tell() == 0:
                             fh.close()
                             self._owner_depth += 1
+                            self._owner_thread = threading.get_ident()
                             return False
                         _acquire_os_lock(fh, deadline)
                         self._fh = fh
@@ -151,11 +171,17 @@ class _VaultWriteLock:
             self._rlock.release()
             raise
         self._owner_depth += 1
+        self._owner_thread = threading.get_ident()
         return os_locked
 
     def release(self) -> None:
+        deferred: tuple[str, ...] = ()
         self._owner_depth -= 1
         if self._owner_depth == 0:
+            self._owner_thread = None
+            if self._deferred_live_paths:
+                deferred = tuple(sorted(self._deferred_live_paths))
+                self._deferred_live_paths.clear()
             fh = self._fh
             self._fh = None
             if fh is not None:
@@ -164,6 +190,10 @@ class _VaultWriteLock:
                 finally:
                     fh.close()
         self._rlock.release()
+        # Flush deferred LiveIndex notifications strictly AFTER releasing both
+        # the OS lock and in-process RLock so LiveIndex never inverts lock order.
+        if deferred:
+            notify_live_indexes(self._root, deferred)
 
     def __enter__(self) -> "_VaultWriteLock":
         self.acquire()
@@ -195,6 +225,17 @@ def vault_write_lock(root: Path) -> _VaultWriteLock:
         if lock is None:
             lock = _WRITE_LOCKS[key] = _VaultWriteLock(Path(root))
         return lock
+
+
+def defer_live_write(root: Path, rel_paths: Iterable[str]) -> bool:
+    """If the current thread holds `vault_write_lock(root)`, queue `rel_paths` for post-release flush."""
+    key = os.path.normcase(os.path.abspath(str(Path(root).resolve())))
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.get(key)
+    if lock is not None and lock.is_held_by_current_thread():
+        lock.defer_live_paths(rel_paths)
+        return True
+    return False
 
 
 def _git_scope_info(wiki_root: Path) -> tuple[str, str] | None:
@@ -276,7 +317,8 @@ def guarded(config: Config, *paths: Path, restore_index: bool = True, is_committ
     """
     root = config.wiki_root
     watched = {Path(p) for p in paths} | {root / "index.md", root / ARCHIVE_INDEX, root / "log.md", root / "catalog.jsonl"}
-    with vault_write_lock(root):
+    with vault_write_lock(root) as lock:
+        deferred_before = lock.snapshot_deferred_live_paths()
         saved = {p: p.read_bytes() if p.is_file() else None for p in watched}
         in_git = (root / ".git").exists() or _in_git(root)
         staged_before = staged_paths(root) if (in_git and restore_index) else None
@@ -292,8 +334,12 @@ def guarded(config: Config, *paths: Path, restore_index: bool = True, is_committ
                     else:
                         path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_bytes(data)
+                    invalidate_page_cache(path)
                 if restore_index:
                     unstage_new(root, staged_before)
+                # Discard deferred LiveIndex notifications from this rolled-back
+                # transaction so uncommitted draft content never enters the SSE ring.
+                lock.restore_deferred_live_paths(deferred_before)
             invalidate_cache(root)
             raise
 

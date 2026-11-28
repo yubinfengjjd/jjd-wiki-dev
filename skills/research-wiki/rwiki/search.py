@@ -11,6 +11,7 @@ import math
 import re
 import sqlite3
 import tempfile
+import time
 import os
 import subprocess
 from collections import Counter
@@ -199,33 +200,66 @@ def _fts5_path(config: Config, scope: str) -> Path:
     return _cache_path(config, scope).with_suffix(".sqlite3")
 
 
+def _atomic_replace(src: Path, dst: Path, *, attempts: int = 8) -> bool:
+    """Best-effort atomic replace tolerant of transient Windows reader locks."""
+    delay = 0.01
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return True
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                return False
+            time.sleep(delay)
+            delay = min(delay * 1.6, 0.1)
+        except OSError:
+            return False
+    return False
+
+
 def _sync_fts5(db_path: Path, documents: list[dict]) -> None:
-    """Persist a disposable SQLite FTS5 index (BM25) over tokenized sections."""
+    """Atomically build and swap a disposable SQLite FTS5 index (BM25) over tokenized sections."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    # contextlib.closing: sqlite3's own __exit__ only commits/rolls back, never
-    # closes the handle — on Windows a live handle keeps the file locked and
-    # breaks tmpdir cleanup (WinError 32).
-    with contextlib.closing(sqlite3.connect(db_path)) as conn:
-        conn.execute("DROP TABLE IF EXISTS sections_fts")
-        conn.execute(
-            "CREATE VIRTUAL TABLE sections_fts USING fts5("
-            "doc_id UNINDEXED, section_title UNINDEXED, token_stream, tokenize='unicode61')"
-        )
-        rows = []
-        for doc in documents:
-            doc_id = str(doc["record"]["id"])
-            for sec in doc.get("sections", []):
-                # Expand weighted token counts into FTS5 stream (capped for compact size).
-                words = []
-                for tok, freq in sec.get("tf", {}).items():
-                    safe_tok = tok.replace("@", "alias_")
-                    words.extend([safe_tok] * min(int(freq), 8))
-                rows.append((doc_id, sec.get("title", ""), " ".join(words)))
-        conn.executemany(
-            "INSERT INTO sections_fts (doc_id, section_title, token_stream) VALUES (?, ?, ?)",
-            rows,
-        )
-        conn.commit()
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=db_path.parent,
+            prefix=f"{db_path.stem}-{os.getpid()}-",
+            suffix=".sqlite3.tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+        # Build into an isolated per-process temp DB so concurrent cold-cache
+        # processes never DROP/CREATE sections_fts on top of one another.
+        # contextlib.closing ensures Windows releases the file handle before replace.
+        with contextlib.closing(sqlite3.connect(tmp_path, timeout=5.0)) as conn:
+            conn.execute(
+                "CREATE VIRTUAL TABLE sections_fts USING fts5("
+                "doc_id UNINDEXED, section_title UNINDEXED, token_stream, tokenize='unicode61')"
+            )
+            rows = []
+            for doc in documents:
+                doc_id = str(doc["record"]["id"])
+                for sec in doc.get("sections", []):
+                    # Expand weighted token counts into FTS5 stream (capped for compact size).
+                    words = []
+                    for tok, freq in sec.get("tf", {}).items():
+                        safe_tok = tok.replace("@", "alias_")
+                        words.extend([safe_tok] * min(int(freq), 8))
+                    rows.append((doc_id, sec.get("title", ""), " ".join(words)))
+            conn.executemany(
+                "INSERT INTO sections_fts (doc_id, section_title, token_stream) VALUES (?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        _atomic_replace(tmp_path, db_path)
+    except (sqlite3.Error, OSError):
+        # Disposable derivative cache: callers always have full in-memory documents
+        # for rank_export fallback if another process holds the cache file.
+        return
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def fts5_bm25_candidates(config: Config, query: str, scope: str = "knowledge", limit: int = 200) -> dict[str, float]:
@@ -241,19 +275,22 @@ def fts5_bm25_candidates(config: Config, query: str, scope: str = "knowledge", l
         return {}
     match_expr = " OR ".join(safe_terms[:128])
     scores: dict[str, float] = {}
-    with contextlib.closing(sqlite3.connect(db_path)) as conn:
-        rows = conn.execute(
-            "SELECT doc_id, -bm25(sections_fts) AS score "
-            "FROM sections_fts WHERE sections_fts MATCH ? "
-            "ORDER BY bm25(sections_fts) LIMIT ?",
-            (match_expr, max(1000, int(limit) * 5)),
-        ).fetchall()
-        for doc_id, score in rows:
-            val = float(score)
-            if doc_id not in scores or val > scores[doc_id]:
-                scores[doc_id] = val
-                if len(scores) >= max(1, int(limit)):
-                    break
+    try:
+        with contextlib.closing(sqlite3.connect(db_path, timeout=2.0)) as conn:
+            rows = conn.execute(
+                "SELECT doc_id, -bm25(sections_fts) AS score "
+                "FROM sections_fts WHERE sections_fts MATCH ? "
+                "ORDER BY bm25(sections_fts) LIMIT ?",
+                (match_expr, max(1000, int(limit) * 5)),
+            ).fetchall()
+            for doc_id, score in rows:
+                val = float(score)
+                if doc_id not in scores or val > scores[doc_id]:
+                    scores[doc_id] = val
+                    if len(scores) >= max(1, int(limit)):
+                        break
+    except (sqlite3.Error, OSError):
+        return {}
     return scores
 
 
@@ -280,7 +317,7 @@ def _write_cache(path: Path, config: Config, entries: dict):
         temporary = Path(stream.name)
         json.dump(value, stream, ensure_ascii=False, separators=(",", ":"))
     try:
-        os.replace(temporary, path)
+        _atomic_replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -475,7 +512,10 @@ def _index(config: Config, scope: str) -> dict:
     documents=[v["document"] for _,v in sorted(entries.items())]
     fts_path = _fts5_path(config, scope)
     if entries != cache or not fts_path.is_file():
-        _sync_fts5(fts_path, documents)
+        try:
+            _sync_fts5(fts_path, documents)
+        except (sqlite3.Error, OSError):
+            pass
     frequencies=Counter()
     lengths=[]
     for doc in documents:
@@ -693,7 +733,10 @@ def search(config: Config, query: str, kind=None, level=None, runnable=False, li
     # read_session is request-local: no verification/status survives a new query.
     with read_session():
         index=_index(config,scope)
-        fts_hits = fts5_bm25_candidates(config, query, scope=scope)
+        try:
+            fts_hits = fts5_bm25_candidates(config, query, scope=scope)
+        except (sqlite3.Error, OSError):
+            fts_hits = {}
         if fts_hits:
             filtered_docs = [doc for doc in index["documents"] if str(doc["record"]["id"]) in fts_hits]
             candidate_index = {**index, "documents": filtered_docs}
