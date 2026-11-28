@@ -20,22 +20,31 @@ export function buildSpotlightItems(
 ): SpotlightItem[] {
   const items: SpotlightItem[] = [
     {
-      id: 'action-gallery',
+      id: 'action-ops',
       group: '快速操作',
-      title: '浏览生物信息绘图图库',
-      subtitle: '按输出槽位与顶刊画风切换可复用模版',
-      href: '#/gallery',
-      badge: '图库',
-      searchText: 'gallery 绘图图库 模板 template slot 风格',
+      title: '打开今日指挥台',
+      subtitle: '实时指标、复刻流水线状态机与知识库健康',
+      href: '#/ops',
+      badge: '指挥台',
+      searchText: 'ops 指挥台 今日 live 实时 健康 git lint',
     },
     {
-      id: 'action-papers',
+      id: 'action-gallery',
       group: '快速操作',
-      title: '进入论文 1:1 复刻展示栏',
-      subtitle: '检阅完整主/附图原图对照与逐 Panel 独立脚本',
-      href: '#/papers',
-      badge: '1:1',
-      searchText: 'papers 论文复刻 cai nirmal cancer discovery npj',
+      title: '浏览精品图库',
+      subtitle: '按输出槽位、铁律 7 Gold 与顶刊画风切换可复用模版',
+      href: '#/gallery',
+      badge: '图库',
+      searchText: 'gallery 绘图图库 模板 template slot 风格 gold',
+    },
+    {
+      id: 'action-methods',
+      group: '快速操作',
+      title: '检索方法与论文库',
+      subtitle: '25 个方法家族、40 份标准接口与论文复刻画册',
+      href: '#/methods',
+      badge: '方法',
+      searchText: 'methods 方法 接口 interface papers 论文复刻 cai nirmal cancer discovery npj',
     },
     {
       id: 'action-studio',
@@ -45,15 +54,6 @@ export function buildSpotlightItems(
       href: '#/studio',
       badge: 'Studio',
       searchText: 'studio 工作台 作图 调参 csv tsv',
-    },
-    {
-      id: 'action-playbooks',
-      group: '快速操作',
-      title: '多路决策沙盘（Playbooks）',
-      subtitle: '按科研问题与阶段步进查找分析思路分支树',
-      href: '#/next',
-      badge: '思路',
-      searchText: 'playbooks next 多路决策沙盘 思路 分支树',
     },
   ];
 
@@ -132,7 +132,7 @@ export function buildSpotlightItems(
         group: '课题与决策树',
         title: meta.title,
         subtitle: summary || p.path,
-        href: meta.type === 'project' ? '#/projects' : '#/next',
+        href: pageHref(p.path),
         badge: meta.type === 'project' ? '课题' : '决策树',
         searchText: `${meta.title} ${summary} ${p.path} ${'tags' in meta && Array.isArray(meta.tags) ? meta.tags.join(' ') : ''}`,
       });

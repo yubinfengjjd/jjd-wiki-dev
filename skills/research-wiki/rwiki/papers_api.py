@@ -646,6 +646,101 @@ def get_paper_detail(config: Config, workflow_id: str) -> dict[str, Any] | None:
         },
         "runtime": runtime_data,
         "figures": figures_out,
+        "notes": _list_paper_notes(wiki_root, rec["path"]),
+    }
+
+
+def _list_paper_notes(wiki_root: Path, method_page: Path) -> list[dict[str, Any]]:
+    """List `methods/<workflow_id>/notes/*.md` reviewer notes (name/title/figure_slug/size)."""
+    workflow_dir = _workflow_dir_confined(wiki_root, method_page)
+    if workflow_dir is None:
+        return []
+    notes_dir = workflow_dir / "notes"
+    try:
+        if not notes_dir.is_dir():
+            return []
+    except OSError:
+        return []
+    if _link(notes_dir) and not _restricted_link(notes_dir, wiki_root):
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        candidates = sorted(p for p in notes_dir.glob("*.md") if p.is_file())
+    except OSError:
+        return []
+    for note_path in candidates:
+        if _link(note_path) and not _restricted_link(note_path, wiki_root):
+            continue
+        if not confined(note_path, notes_dir, wiki_root):
+            continue
+        try:
+            stat = note_path.stat()
+            text = note_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        title = ""
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                title = stripped.lstrip("#").strip()
+                break
+        stem = note_path.stem
+        figure_slug = stem[:-6] if stem.endswith("_notes") else ""
+        out.append({
+            "name": note_path.name,
+            "title": title or stem,
+            "figure_slug": figure_slug,
+            "size": stat.st_size,
+        })
+    return out
+
+
+def read_paper_note(config: Config, workflow_id: str, name: str) -> dict[str, Any]:
+    """Read one reviewer note confined inside `methods/<workflow_id>/notes/`."""
+    if not _relative(workflow_id) or not _relative(name):
+        raise WikiError("非法的论文或笔记名")
+    if not isinstance(name, str) or not name.endswith(".md") or "/" in name or "\\" in name \
+            or ".." in name or name.startswith(".") or "\x00" in name or name != name.strip():
+        raise WikiError("非法笔记文件名")
+    wiki_root = config.wiki_root.resolve()
+    method_page = resolve_page_ref(wiki_root, workflow_id, expected_type="method")
+    if (
+        method_page is None
+        or not _safe_existing(method_page, wiki_root)
+        or not confined(method_page, wiki_root, wiki_root)
+    ):
+        raise WikiError("工作流页面不存在")
+    meta, _ = read_page(method_page)
+    if meta.get("type") != "method" or meta.get("status") == "archived":
+        raise WikiError("工作流不可用")
+    workflow_dir = _workflow_dir_confined(wiki_root, method_page)
+    if workflow_dir is None:
+        raise WikiError("工作流目录不可用")
+    notes_dir = workflow_dir / "notes"
+    if _link(notes_dir) and not _restricted_link(notes_dir, wiki_root):
+        raise WikiError("笔记目录不可用")
+    target = notes_dir / name
+    if not confined(target, notes_dir, wiki_root):
+        raise WikiError("笔记不存在")
+    if _link(target) and not _restricted_link(target, wiki_root):
+        raise WikiError("笔记不存在")
+    if not target.is_file():
+        raise WikiError("笔记不存在")
+    text = target.read_text(encoding="utf-8")
+    title = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            title = stripped.lstrip("#").strip()
+            break
+    stem = target.stem
+    return {
+        "workflow_id": str(meta.get("id") or workflow_id),
+        "name": target.name,
+        "title": title or stem,
+        "figure_slug": stem[:-6] if stem.endswith("_notes") else "",
+        "size": target.stat().st_size,
+        "text": text,
     }
 
 

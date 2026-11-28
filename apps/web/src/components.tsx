@@ -60,18 +60,34 @@ interface CardShell {
   styleCount?: number;
   slotSwitcher?: ReactNode;
   onRequestDelete?: (meta: TemplateMeta, path: string) => void;
+  /** When set, a plain click on the card face opens the inspector instead of navigating. */
+  onInspect?: () => void;
+  /** SSE hot-patch pulse: soft-gold border flash for ~600ms after a live update. */
+  pulse?: boolean;
 }
 
 /** Card stock with a figure plate on the front and a summary on the back. */
-function Card({ path, meta, number, label, plate, back, note, sourceLinks, execution, badges, paperOrigins, styleCount, slotSwitcher, onRequestDelete }: CardShell) {
+function Card({ path, meta, number, label, plate, back, note, sourceLinks, execution, badges, paperOrigins, styleCount, slotSwitcher, onRequestDelete, onInspect, pulse }: CardShell) {
   const [flipped, setFlipped] = useState(false);
   const plateRef = useRef<HTMLDivElement>(null);
   const link = pageLink(path, () => plateRef.current);
 
   return (
-    <article className={flipped ? 'plate-card flipped' : 'plate-card'}>
+    <article className={`plate-card${flipped ? ' flipped' : ''}${pulse ? ' live-updated-pulse' : ''}`}>
       <div className="plate-turn">
-        <a className="face front" {...link} aria-hidden={flipped} tabIndex={flipped ? -1 : 0}>
+        <a
+          className="face front"
+          {...link}
+          aria-hidden={flipped}
+          tabIndex={flipped ? -1 : 0}
+          onClick={onInspect
+            ? (e) => {
+                if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+                e.preventDefault();
+                onInspect();
+              }
+            : link.onClick}
+        >
           <div className={`plate ${meta.type}`} ref={plateRef}>
             {plate}
             {meta.favorite && <span className="fav" aria-label="已收藏">★</span>}
@@ -180,6 +196,11 @@ interface FigureProps {
   styleCount?: number;
   slotSwitcher?: ReactNode;
   onRequestDelete?: (meta: TemplateMeta, path: string) => void;
+  onInspect?: () => void;
+  pulse?: boolean;
+  /** Grid thumbnails default to `?w=600`; lighter shelves pass 360. */
+  thumbWidth?: number;
+  badges?: ReactNode;
 }
 
 export function FigureImage({ meta, thumbWidth }: { meta: PageMeta; thumbWidth?: number | null }) {
@@ -195,7 +216,7 @@ export function FigureImage({ meta, thumbWidth }: { meta: PageMeta; thumbWidth?:
   </>;
 }
 
-export function PlateCard({ path, meta, number, note, asStyle = false, sourceLinks, paperOrigins, styleCount, slotSwitcher, onRequestDelete }: FigureProps) {
+export function PlateCard({ path, meta, number, note, asStyle = false, sourceLinks, paperOrigins, styleCount, slotSwitcher, onRequestDelete, onInspect, pulse, thumbWidth = 600, badges }: FigureProps) {
   return (
     <Card
       path={path}
@@ -208,7 +229,10 @@ export function PlateCard({ path, meta, number, note, asStyle = false, sourceLin
       styleCount={styleCount}
       slotSwitcher={slotSwitcher}
       onRequestDelete={onRequestDelete}
-      plate={<FigureImage key={imageOf(meta)} meta={meta} thumbWidth={600} />}
+      onInspect={onInspect}
+      pulse={pulse}
+      badges={badges}
+      plate={<FigureImage key={imageOf(meta)} meta={meta} thumbWidth={thumbWidth} />}
       back={
         <>
           <dt>图型</dt>

@@ -205,6 +205,16 @@ export function templateSourceNote(meta: TemplateMeta, pages: PageSummary[], hid
   if (sources.some((path) => hiddenSources.has(path))) return '历史单 panel 模板 · 整图来源已归档';
   const recipes = (meta.sources ?? []).filter((s) => s.startsWith('recipes/')).map((s) => (s.endsWith('.md') ? s : `${s}.md`));
   if (recipes.some((path) => pages.some((p) => p.path === path && p.meta.type === 'recipe'))) return '来源：历史归档模板';
+  const methodPaths = (meta.sources ?? []).filter((s) => s.startsWith('methods/')).map((s) => (s.endsWith('.md') ? s : `${s}.md`));
+  for (const mpath of methodPaths) {
+    const methodPage = pages.find((p) => p.path === mpath);
+    if (methodPage) return `源自：${methodPage.meta.title}`;
+  }
+  if (meta.primary_method) {
+    const pm = pages.find((p) => p.path === `methods/${meta.primary_method}.md`);
+    if (pm) return `源自：${pm.meta.title}`;
+  }
+  if (meta.journal_style) return `画风：${meta.journal_style}`;
   return '来源记录待核查';
 }
 

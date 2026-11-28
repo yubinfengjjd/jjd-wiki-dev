@@ -168,7 +168,13 @@ export interface TemplateMeta extends ItemBase {
   journal_style?: string;
   aliases?: string[];
   data_domains?: string[];
+  /** Iron Law 7 craft tier: `gold` = flagship atelier-grade, `legacy` = older archived craft. */
+  craft_tier?: CraftTier;
+  /** Bound standard data-interface slugs the template consumes. */
+  interfaces?: string[];
 }
+
+export type CraftTier = 'gold' | 'standard' | 'legacy';
 
 /** Legacy read-only recipe archive: whole upstream module kept byte-for-byte. */
 export interface RecipeMeta extends ItemBase {
@@ -217,6 +223,8 @@ export interface ScenarioMeta {
   tags?: string[];
   keywords?: string[];
   summary?: string;
+  /** Declared scientific redlines a matching method must respect before use. */
+  preconditions?: string[];
 }
 
 export type MethodKind = 'analysis' | 'workflow' | 'technical';
@@ -872,6 +880,21 @@ export interface PaperFigureDetail {
   panels: PaperPanelItem[];
 }
 
+export interface PaperFigureNote {
+  name: string;
+  title: string;
+  figure_slug: string;
+  size: number;
+}
+
+export interface PaperNoteResponse {
+  workflow_id: string;
+  name: string;
+  title: string;
+  text: string;
+  size: number;
+}
+
 export interface PaperDetail {
   workflow_id: string;
   title: string;
@@ -894,6 +917,8 @@ export interface PaperDetail {
   manifest_only_figure_count?: number;
   runtime: Record<string, unknown> | null;
   figures: PaperFigureDetail[];
+  /** Iron Law 7 per-figure disclosure notes (`notes/fig01_notes.md` …). */
+  notes?: PaperFigureNote[];
 }
 
 export interface PaperPanelCodeResponse {
@@ -907,11 +932,122 @@ export interface PaperPanelCodeResponse {
   note: string;
 }
 
+/* ---- Live Ops (`GET /api/live/ops`, `GET /api/events` SSE) ---- */
+
+export interface LiveOpsCounts {
+  templates_total: number;
+  templates_gold: number;
+  templates_standard: number;
+  templates_legacy: number;
+  templates_defaults: number;
+  methods_families: number;
+  methods_impls: number;
+  methods_verified_impls: number;
+  interfaces: number;
+  scenarios: number;
+  projects: number;
+  galleries: number;
+  papers_replicated: number;
+}
+
+export interface LivePaperGate {
+  passed: boolean;
+  status: string;
+  passed_count?: number;
+  total_count?: number;
+  reasons?: string[];
+}
+
+export interface LivePaperTodoItem {
+  id: string;
+  stage: number;
+  label: string;
+  status: 'done' | 'blocked' | 'pending' | 'skipped' | string;
+  reason: string;
+}
+
+export interface LivePaperFeaturedFigure {
+  slug: string;
+  label: string;
+  replica_url: string | null;
+  side_by_side_url: string | null;
+}
+
+export interface LivePaperState {
+  paper_id: string;
+  title: string;
+  journal?: string;
+  year?: string | number | null;
+  doi?: string;
+  pmcid?: string;
+  workflow_id?: string | null;
+  stage: string;
+  stage_number: number;
+  revision: number;
+  gates: {
+    plan: LivePaperGate;
+    deps: LivePaperGate;
+    visual: LivePaperGate;
+    mark_ready: LivePaperGate;
+  };
+  todo_checklist: LivePaperTodoItem[];
+  stale_reasons: string[];
+  updated_at: string;
+  featured_figures?: LivePaperFeaturedFigure[];
+}
+
+export interface LiveOpsHealth {
+  git: {
+    available: boolean;
+    branch: string;
+    local_head: string;
+    short_head: string;
+    remote_head: string;
+    ahead: number;
+    behind: number;
+    dirty_count: number;
+    synced: boolean;
+  };
+  lint: {
+    ok: boolean;
+    error_count: number;
+    warning_count: number;
+    sample: string[];
+  };
+  computed_at: string;
+  rev?: number;
+}
+
+export interface LiveOpsResponse {
+  rev: number;
+  generated_at: string;
+  wiki_root?: string;
+  counts: LiveOpsCounts;
+  live_papers: LivePaperState[];
+  health: LiveOpsHealth;
+}
+
+/** One `/api/events` `delta` frame: rev bumps, hot paths, and optionally a partial ops patch. */
+export interface LiveOpsDelta {
+  rev: number;
+  kind: 'page_upsert' | 'page_delete' | 'paper_update' | 'health_update' | 'resync' | 'hello' | string;
+  paths?: string[];
+  ops?: Partial<LiveOpsResponse>;
+  pages?: PageSummary[];
+  refetch_paths?: string[];
+}
+
 export interface PageSummary<M extends PageMeta = PageMeta> {
   path: string;
   meta: M;
   style_tier?: 'default' | 'variant';
   journal_style?: string;
+  /** Hoisted to the summary so list surfaces can badge craft without fetching the page. */
+  craft_tier?: CraftTier;
+  /** Template pages: bound standard interface slugs. */
+  interfaces?: string[];
+  /** Scenario pages: declared scientific redlines shown beside matching methods. */
+  preconditions?: string[];
   paper_origins?: PaperOriginRef[];
   /** Explicit outgoing figure links in a method body; general backlinks are not illustrations. */
   figure_refs?: string[];
@@ -1235,6 +1371,12 @@ export const api = {
       `/api/papers/${encodeURIComponent(workflowId)}/panel-code?${new URLSearchParams({ path })}`,
       { signal },
     ),
+  paperNote: (workflowId: string, name: string, signal?: AbortSignal) =>
+    request<PaperNoteResponse>(
+      `/api/papers/${encodeURIComponent(workflowId)}/note?${new URLSearchParams({ name })}`,
+      { signal },
+    ),
+  liveOps: (signal?: AbortSignal) => request<LiveOpsResponse>('/api/live/ops', { signal }),
 };
 
 const encodePath = (path: string) => path.split('/').map(encodeURIComponent).join('/');
@@ -1251,6 +1393,12 @@ export function withThumbWidth(url: string | null | undefined, width?: number | 
   if (url.includes('?')) return url;
   if (!/\.(png|jpe?g|webp)$/i.test(url)) return url;
   return `${url}?w=${Math.round(width)}`;
+}
+
+/** Pixel-aligned half of a `fig01_side_by_side.png`: `left` = original, `right` = replica. */
+export function withCrop(url: string | null | undefined, side: 'left' | 'right'): string | null {
+  if (!url) return null;
+  return url.includes('?') ? `${url}&crop=${side}` : `${url}?crop=${side}`;
 }
 export const pageHref = (path: string) => `#/page/${encodePath(path)}`;
 export const studioHref = (id: string) => `#/studio?id=${encodeURIComponent(id)}`;

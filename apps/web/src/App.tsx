@@ -1,22 +1,16 @@
 import { Component, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { effectiveStatus, evictCachedPage, GraphData, isItem, loadLibrary, MethodTaxonomy, pageCache, PageSummary } from './api';
+import { AnimatePresence, motion, MotionConfig } from 'motion/react';
+import { cachePages, effectiveStatus, evictCachedPage, GraphData, isItem, loadLibrary, LiveOpsResponse, MethodTaxonomy, pageCache, PageSummary } from './api';
 import { Flow } from './flow';
 import { singlePanelKnowledge } from './figureModels';
 import { RenderEnv } from './markdown';
 import { useRoute } from './route';
-import { FigureYaReview } from './views/FigureYaReview';
+import { useLiveSync } from './liveSync';
 import { Gallery } from './views/Gallery';
-import { LogView } from './views/LogView';
-import { MethodsView } from './views/MethodsView';
+import { LiveOpsView } from './views/LiveOpsView';
+import { MethodsPapersView } from './views/MethodsPapersView';
 import { PageView } from './views/PageView';
-import { PapersView } from './views/PapersView';
-import { PlaybooksView } from './views/PlaybooksView';
-import { ProjectsView } from './views/ProjectsView';
-import { RecipesView } from './views/RecipesView';
-import { ResourcesView } from './views/ResourcesView';
-import { ScenariosView } from './views/ScenariosView';
 import { SearchView } from './views/SearchView';
-import { SourcesView } from './views/SourcesView';
 import { StudioView } from './views/StudioView';
 import { SpotlightPalette } from './SpotlightPalette';
 
@@ -35,6 +29,10 @@ export interface AppData {
   mutationRevision?: number;
   /** Increments after each manual library refresh so open page detail & hub hooks refetch fresh receipts. */
   refreshNonce?: number;
+  /** Latest `/api/live/ops` snapshot (null until the live channel answers). */
+  ops?: LiveOpsResponse | null;
+  /** Paths hot-patched within the last 600ms — cards pulse once with a soft-gold border. */
+  recentPaths?: Set<string>;
 }
 
 /** One broken view must not blank the whole app; the route key resets it. */
@@ -43,7 +41,7 @@ class ViewBoundary extends Component<{ children: ReactNode }, { error: Error | n
   static getDerivedStateFromError(error: Error) { return { error }; }
   render() {
     return this.state.error
-      ? <p className="notice error" role="alert">这个页面显示出错（{this.state.error.message}）。返回 <a href="#/methods">分析方法库</a> 或刷新后重试。</p>
+      ? <p className="notice error" role="alert">这个页面显示出错（{this.state.error.message}）。返回 <a href="#/methods">方法与论文库</a> 或刷新后重试。</p>
       : this.props.children;
   }
 }
@@ -63,25 +61,25 @@ function withEffectiveStatus(graph: GraphData, pages: PageSummary[]): GraphData 
 }
 
 const NAV = [
-  ['methods', '分析方法库'],
-  ['gallery', '绘图图库'],
-  ['papers', '论文复刻'],
-  ['next', '多路决策沙盘'],
-  ['projects', '课题记录'],
-  ['resources', '资料与检索'],
+  { view: 'ops', label: '今日指挥台', href: '#/ops' },
+  { view: 'gallery', label: '精品图库', href: '#/gallery' },
+  { view: 'methods', label: '方法与论文库', href: '#/methods' },
 ] as const;
 
-function isNavActive(navView: (typeof NAV)[number][0], currentView: string): boolean {
-  if (navView === 'methods') return currentView === 'methods';
+/** Retired v5 routes fold into the two library/ops screens — zero dead routes. */
+const LEGACY_METHODS_VIEWS = new Set(['resources', 'recipes', 'sources', 'scenarios', 'projects', 'figureya']);
+const LEGACY_OPS_VIEWS = new Set(['next', 'playbooks', 'log']);
+
+const NAV_SPRING = { type: 'spring', stiffness: 440, damping: 34, mass: 0.75 } as const;
+
+function isNavActive(navView: string, currentView: string): boolean {
+  if (navView === 'ops') return currentView === 'ops' || LEGACY_OPS_VIEWS.has(currentView);
   if (navView === 'gallery') return currentView === 'gallery';
-  if (navView === 'papers') return currentView === 'papers';
-  if (navView === 'next') return currentView === 'next' || currentView === 'playbooks';
-  if (navView === 'projects') return currentView === 'projects';
-  if (navView === 'resources') {
-    return ['resources', 'search', 'recipes', 'sources', 'scenarios', 'figureya', 'log'].includes(currentView);
-  }
+  if (navView === 'methods') return currentView === 'methods' || currentView === 'papers' || LEGACY_METHODS_VIEWS.has(currentView);
   return false;
 }
+
+const SYNC_LABEL = { live: '实时同步', connecting: '连接中', offline: '离线' } as const;
 
 export function App() {
   const route = useRoute();
@@ -169,6 +167,49 @@ export function App() {
     void syncLibrary(hydratedRef.current || wasHydrating, true);
   }, [syncLibrary]);
 
+  /** SSE `page_upsert` deltas merge into the listing in place — filters, search and scroll stay put. */
+  const handlePageUpsert = useCallback((upserted: PageSummary[]) => {
+    cachePages(upserted);
+    setPages((prev) => {
+      if (!prev) return prev;
+      const fresh = new Map(upserted.map((p) => [p.path, p]));
+      const merged = prev.map((p) => fresh.get(p.path) ?? p);
+      const known = new Set(prev.map((p) => p.path));
+      for (const p of upserted) if (!known.has(p.path)) merged.push(p);
+      return merged;
+    });
+    setGraph((prev) => {
+      const fresh = new Map(upserted.map((p) => [p.path, p]));
+      return {
+        nodes: prev.nodes.map((n) => {
+          const page = fresh.get(n.id);
+          return page ? { ...n, title: page.meta.title, type: page.meta.type } : n;
+        }),
+        links: prev.links,
+      };
+    });
+  }, []);
+
+  const handlePageDelete = useCallback((paths: string[]) => {
+    const gone = new Set(paths);
+    for (const path of paths) {
+      const removed = pagesRef.current?.find((p) => p.path === path);
+      evictCachedPage(path, removed?.meta);
+    }
+    setPages((prev) => (prev ? prev.filter((p) => !gone.has(p.path)) : prev));
+    setGraph((prev) => ({
+      nodes: prev.nodes.filter((n) => !gone.has(n.id)),
+      links: prev.links.filter((l) => !gone.has(l.source) && !gone.has(l.target)),
+    }));
+    setMutationRevision((value) => value + 1);
+  }, []);
+
+  const { ops, rev, status, recentPaths } = useLiveSync({
+    onPageUpsert: handlePageUpsert,
+    onPageDelete: handlePageDelete,
+    onResync: () => void syncLibrary(hydratedRef.current || hydratingRef.current !== 0, true),
+  });
+
   useEffect(() => {
     void syncLibrary(initialHydrateRef.current);
     return () => { generation.current++; };
@@ -188,13 +229,15 @@ export function App() {
   }), [visible]);
   const flow = useMemo(() => new Flow(displayedGraph), [displayedGraph]);
 
+  const isOpsRoute = route.view === 'ops' || LEGACY_OPS_VIEWS.has(route.view);
   let content;
-  if (error) content = <p className="notice error">连不上本地服务（{error}）。在终端运行 wiki.py serve 后刷新页面。</p>;
-  else if (!pages) content = <p className="notice" role="status">正在读取目录…</p>;
+  if (error && !(isOpsRoute && ops)) content = <p className="notice error">连不上本地服务（{error}）。在终端运行 wiki.py serve 后刷新页面。</p>;
+  else if (!pages && !(isOpsRoute && ops)) content = <p className="notice" role="status">正在读取目录…</p>;
   else {
+    const safePages = pages ?? [];
     const data: AppData = {
       pages: visible.pages,
-      hiddenPages: pages.filter((page) => visible.hiddenSources.has(page.path)),
+      hiddenPages: safePages.filter((page) => visible.hiddenSources.has(page.path)),
       graph: displayedGraph,
       flow,
       env,
@@ -203,84 +246,100 @@ export function App() {
       removePageLocally,
       mutationRevision,
       refreshNonce,
+      ops,
+      recentPaths,
     };
     if (route.view === 'page') content = <PageView key={route.arg} path={route.arg} query={route.query} data={data} />;
     else if (route.view === 'studio') content = <StudioView data={data} query={route.query} />;
-    else if (route.view === 'papers') content = <PapersView workflowId={route.arg} data={data} />;
-    else if (route.view === 'projects') content = <ProjectsView data={data} />;
     else if (route.view === 'search') content = <SearchView query={route.query} />;
-    else if (route.view === 'next' || route.view === 'playbooks') content = <PlaybooksView data={data} query={route.query} />;
-    else if (route.view === 'resources') content = <ResourcesView data={data} query={route.query} />;
-    else if (route.view === 'recipes') content = <RecipesView data={data} query={route.query} />;
-    else if (route.view === 'sources') content = <SourcesView data={data} query={route.query} />;
-    else if (route.view === 'figureya') content = <FigureYaReview data={data} />;
-    else if (route.view === 'scenarios') content = <ScenariosView data={data} />;
     else if (route.view === 'gallery') content = <Gallery data={data} />;
-    else if (route.view === 'log') content = <LogView />;
-    else content = <MethodsView data={data} query={route.query} />;
+    else if (route.view === 'papers') content = <MethodsPapersView data={data} query={route.query} section="papers" workflowId={route.arg} />;
+    else if (route.view === 'ops' || LEGACY_OPS_VIEWS.has(route.view)) content = <LiveOpsView data={data} />;
+    else content = <MethodsPapersView data={data} query={route.query} section="methods" />;
     content = <ViewBoundary key={`${route.view}/${route.arg}`}>{content}</ViewBoundary>;
   }
 
   return (
-    <div className="shell">
-      <header className="masthead">
-        <a className="brand" href="#/methods">
-          <svg className="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="9" />
-            <ellipse cx="12" cy="12" rx="9" ry="3.4" />
-            <ellipse cx="12" cy="12" rx="3.4" ry="9" />
-            <circle className="hub" cx="17.4" cy="7.6" r="2.2" />
-          </svg>
-          <span>Bio-Template Studio</span>
-        </a>
-        <nav aria-label="主导航">
-          {NAV.map(([view, label]) => (
-            <a key={view} href={`#/${view}`} className={isNavActive(view, route.view) ? 'active' : ''}>
-              {label}
-            </a>
-          ))}
-        </nav>
-        <div className="masthead-actions">
-          <button
-            type="button"
-            className="spotlight-trigger"
-            onClick={() => setSpotlightOpen(true)}
-            aria-label="打开快速搜索 (Ctrl+K)"
-            title="快速搜索方法、模版与论文 (Ctrl+K / ⌘K)"
-          >
-            <svg viewBox="0 0 20 20" aria-hidden="true">
-              <circle cx="9" cy="9" r="5.8" />
-              <path d="M13.4 13.4L17.2 17.2" />
+    <MotionConfig reducedMotion="user">
+      <div className="shell">
+        <header className="masthead">
+          <a className="brand" href="#/ops">
+            <svg className="ed-brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <ellipse cx="12" cy="12" rx="9" ry="3.4" />
+              <ellipse cx="12" cy="12" rx="3.4" ry="9" />
+              <circle className="ed-brand-dot" cx="17.4" cy="7.6" r="2.2" />
             </svg>
-            <span>快速检索…</span>
-            <kbd>⌘K</kbd>
-          </button>
-          <button type="button" className="library-refresh" disabled={checking} onClick={() => void reload()}>
-            {checking && <span className="sync-pulse-dot" aria-hidden="true" />}
-            {checking ? '同步中' : '同步知识库'}
-          </button>
-        </div>
-      </header>
-      <main className={route.view === 'studio' ? 'main full studio-main' : 'main'}>
-        {pages && checking && (
-          <p className="floating-sync-pill" role="status">
-            <span className="sync-pulse-dot" aria-hidden="true" />
-            目录已加载，正在核对运行证据与关联
-          </p>
-        )}
-        {backgroundErrors.length > 0 && (
-          <p className="notice error" role="alert">
-            部分证据或关联未加载完成：{backgroundErrors.join('；')} <button onClick={() => void reload()}>重试</button>
-          </p>
-        )}
-        {content}
-      </main>
-      <SpotlightPalette
-        open={spotlightOpen}
-        onClose={() => setSpotlightOpen(false)}
-        pages={visible.pages}
-        onReload={() => void reload()}
-      />
-    </div>
+            <span>Research-Wiki</span>
+          </a>
+          <nav aria-label="主导航">
+            {NAV.map((item) => {
+              const active = isNavActive(item.view, route.view);
+              return (
+                <a key={item.view} href={item.href} className={active ? 'active' : ''}>
+                  {active && (
+                    <motion.span
+                      className="ed-nav-indicator"
+                      layoutId="ed-nav-indicator"
+                      transition={NAV_SPRING}
+                    />
+                  )}
+                  {item.label}
+                </a>
+              );
+            })}
+          </nav>
+          <div className="masthead-actions">
+            <button
+              type="button"
+              className="spotlight-trigger"
+              onClick={() => setSpotlightOpen(true)}
+              aria-label="打开快速搜索 (Ctrl+K)"
+              title="快速搜索方法、模版与论文 (Ctrl+K / ⌘K)"
+            >
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <circle cx="9" cy="9" r="5.8" />
+                <path d="M13.4 13.4L17.2 17.2" />
+              </svg>
+              <span>快速检索…</span>
+              <kbd>⌘K</kbd>
+            </button>
+            <button
+              type="button"
+              className={`ed-sync-pill ${status}`}
+              onClick={() => void reload()}
+              disabled={checking}
+              title={status === 'offline' ? '实时通道未连接，点击手动同步' : '点击手动重新同步知识库'}
+              role="status"
+            >
+              <span className="ed-sync-dot" aria-hidden="true" />
+              {checking ? '同步中' : SYNC_LABEL[status]} · rev #{rev}
+            </button>
+          </div>
+        </header>
+        <main className={route.view === 'studio' ? 'main full studio-main' : 'main'}>
+          {pages && checking && (
+            <p className="floating-sync-pill" role="status">
+              <span className="sync-pulse-dot" aria-hidden="true" />
+              目录已加载，正在核对运行证据与关联
+            </p>
+          )}
+          {backgroundErrors.length > 0 && (
+            <p className="notice error" role="alert">
+              部分证据或关联未加载完成：{backgroundErrors.join('；')} <button onClick={() => void reload()}>重试</button>
+            </p>
+          )}
+          {content}
+        </main>
+        <AnimatePresence>
+          <SpotlightPalette
+            open={spotlightOpen}
+            onClose={() => setSpotlightOpen(false)}
+            pages={visible.pages}
+            onReload={() => void reload()}
+          />
+        </AnimatePresence>
+      </div>
+    </MotionConfig>
   );
 }

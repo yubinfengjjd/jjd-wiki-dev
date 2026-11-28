@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote
@@ -18,6 +19,18 @@ from .links import resolve
 from .pages import get_block, parse_page, write_page
 from .read_cache import invalidate_cache
 from .store import head_revision, incremental_save_scope, save, staged_paths, unstage_new, vault_write_lock
+
+
+def _fs_mutation_retry(op, attempts: int = 10, delay_s: float = 0.05):
+    """Tolerate brief reader locks on Windows: unlink/rmtree fail with WinError 32
+    while another thread holds the file open (live index, thumbnailer, AV scan)."""
+    for attempt in range(attempts):
+        try:
+            return op()
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(delay_s)
 
 
 def _parse_bytes(path: Path, data: bytes) -> tuple[dict, str]:
@@ -420,12 +433,12 @@ def _apply_deletion(config, root, page, plan, changes, assets, asset_edits, snap
                 write_page(p, meta, body)
             for p, content in asset_edits:
                 if content is None:
-                    p.unlink()
+                    _fs_mutation_retry(p.unlink)
                 else:
                     p.write_bytes(content)
-            page.unlink()
+            _fs_mutation_retry(page.unlink)
             if assets.exists():
-                shutil.rmtree(assets)
+                _fs_mutation_retry(lambda: shutil.rmtree(assets))
             audit.parent.mkdir(exist_ok=True)
             audit.write_text(json.dumps({**plan, 'deleted_at': stamp,
                 'changed_pages': [{'path': p.relative_to(root).as_posix(),
@@ -466,7 +479,7 @@ def _rollback(root, page, assets, backup, page_originals, originals, asset_origi
         p.write_bytes(content)
     for p, content in derived_originals.items():
         if content is None:
-            p.unlink(missing_ok=True)
+            _fs_mutation_retry(lambda: p.unlink(missing_ok=True))
         else:
             p.write_bytes(content)
-    audit.unlink(missing_ok=True)
+    _fs_mutation_retry(lambda: audit.unlink(missing_ok=True))

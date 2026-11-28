@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   api,
   PaperDetail,
   PaperFigureDetail,
+  PaperFigureNote,
   PaperPanelCodeResponse,
   PaperPanelItem,
   PaperSummary,
@@ -11,10 +13,16 @@ import {
   ReceiptCounts,
   safeUrl,
   studioHref,
+  withCrop,
 } from '../api';
 import type { AppData } from '../App';
 import { CodeTextView } from '../CodeViewer';
 import { pageLink } from '../nav';
+import { BeforeAfterSlider } from './BeforeAfterSlider';
+import { PaperNotesDrawer } from './PaperNotesDrawer';
+
+type FigureViewMode = 'slider' | 'replica' | 'side_by_side';
+const OVERLAY_SPRING = { type: 'spring', stiffness: 380, damping: 38, mass: 0.9 } as const;
 
 const EVIDENCE_BADGE: Record<string, { label: string; className: string }> = {
   local_recompute: { label: '本地重算', className: 'evidence-tier-badge tier-local-recompute' },
@@ -245,14 +253,27 @@ function PanelCodeDrawer({
   };
 
   return (
-    <div
+    <motion.div
       className="inline-studio-backdrop"
       role="presentation"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.18 }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <aside className="panel-code-drawer sheet" role="dialog" aria-modal="true" aria-label={`Panel ${panel.panel_key || panel.panel} 独立脚本`}>
+      <motion.aside
+        className="panel-code-drawer sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Panel ${panel.panel_key || panel.panel} 独立脚本`}
+        initial={{ x: '100%' }}
+        animate={{ x: 0 }}
+        exit={{ x: '100%' }}
+        transition={OVERLAY_SPRING}
+      >
         <header className="panel-drawer-head">
           <div>
             <div className="panel-drawer-badges">
@@ -366,8 +387,8 @@ function PanelCodeDrawer({
             )}
           </section>
         </div>
-      </aside>
-    </div>
+      </motion.aside>
+    </motion.div>
   );
 }
 
@@ -378,8 +399,8 @@ function FigureLightbox({
   onClose,
 }: {
   figure: PaperFigureDetail;
-  viewMode: 'replica' | 'side_by_side';
-  onChangeMode: (next: 'replica' | 'side_by_side') => void;
+  viewMode: FigureViewMode;
+  onChangeMode: (next: FigureViewMode) => void;
   onClose: () => void;
 }) {
   useEffect(() => {
@@ -394,24 +415,44 @@ function FigureLightbox({
   }, [onClose]);
 
   const activeUrl = viewMode === 'side_by_side' && figure.side_by_side_url ? figure.side_by_side_url : figure.replica_url;
+  const sliderOriginal = withCrop(figure.side_by_side_url, 'left');
+  const sliderReplica = withCrop(figure.side_by_side_url, 'right');
 
   return (
-    <div
+    <motion.div
       className="paper-lightbox-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label={`${figure.label} 高清检阅灯箱`}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.18 }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="paper-lightbox-sheet sheet">
+      <motion.div
+        className="paper-lightbox-sheet sheet"
+        initial={{ scale: 0.94, opacity: 0 }}
+        animate={{ scale: 1, opacity: 1 }}
+        exit={{ scale: 0.96, opacity: 0 }}
+        transition={OVERLAY_SPRING}
+      >
         <header className="paper-lightbox-head">
           <div>
             <strong>{figure.label}</strong>
             {figure.caption && <span className="small muted"> — {figure.caption}</span>}
           </div>
           <div className="paper-lightbox-controls">
+            <button
+              type="button"
+              className={viewMode === 'slider' ? 'button primary small' : 'button small'}
+              disabled={!figure.side_by_side_url}
+              onClick={() => onChangeMode('slider')}
+            >
+              拖拽对比
+            </button>
             <button
               type="button"
               className={viewMode === 'replica' ? 'button primary small' : 'button small'}
@@ -434,19 +475,26 @@ function FigureLightbox({
           </div>
         </header>
         <div className="paper-lightbox-stage">
-          {activeUrl ? <img src={activeUrl} alt={figure.label} /> : <span className="preview-empty">暂无图片</span>}
+          {viewMode === 'slider' && sliderOriginal && sliderReplica ? (
+            <BeforeAfterSlider originalUrl={sliderOriginal} replicaUrl={sliderReplica} alt={figure.label} />
+          ) : activeUrl ? (
+            <img src={activeUrl} alt={figure.label} />
+          ) : (
+            <span className="preview-empty">暂无图片</span>
+          )}
         </div>
-      </div>
-    </div>
+      </motion.div>
+    </motion.div>
   );
 }
 
 export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
   const [figScope, setFigScope] = useState<'all' | 'main' | 'supp'>('all');
   const [selectedSlug, setSelectedSlug] = useState<string>(detail.figures[0]?.slug ?? '');
-  const [viewMode, setViewMode] = useState<'replica' | 'side_by_side'>('replica');
+  const [viewMode, setViewMode] = useState<FigureViewMode>('slider');
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [activePanel, setActivePanel] = useState<PaperPanelItem | null>(null);
+  const [activeNote, setActiveNote] = useState<PaperFigureNote | null>(null);
 
   const visibleFigures = useMemo(() => {
     if (figScope === 'main') return detail.figures.filter((f) => !f.is_supplementary);
@@ -463,15 +511,30 @@ export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
     }
   }, [currentFigure, selectedSlug]);
 
+  // The interactive split slider is the default when a pixel-aligned side-by-side exists;
+  // figures without one fall back to the plain replica image.
+  const effectiveMode: FigureViewMode =
+    viewMode === 'slider' && !currentFigure?.side_by_side_url
+      ? 'replica'
+      : viewMode;
+
   const activeImageUrl =
-    viewMode === 'side_by_side' && currentFigure?.side_by_side_url
+    effectiveMode === 'side_by_side' && currentFigure?.side_by_side_url
       ? currentFigure.side_by_side_url
       : currentFigure?.replica_url ?? null;
 
+  const sliderOriginal = withCrop(currentFigure?.side_by_side_url, 'left');
+  const sliderReplica = withCrop(currentFigure?.side_by_side_url, 'right');
+
   const activePx =
-    viewMode === 'side_by_side' && currentFigure?.side_by_side_px?.length === 2
-      ? currentFigure.side_by_side_px
-      : currentFigure?.replica_px ?? [];
+    effectiveMode === 'slider'
+      ? currentFigure?.side_by_side_px ?? []
+      : effectiveMode === 'side_by_side' && currentFigure?.side_by_side_px?.length === 2
+        ? currentFigure.side_by_side_px
+        : currentFigure?.replica_px ?? [];
+
+  const notes = detail.notes ?? [];
+  const currentNote = notes.find((n) => n.figure_slug === currentFigure?.slug) ?? null;
 
   const mainCount = detail.figures.filter((f) => !f.is_supplementary).length;
   const suppCount = detail.figures.filter((f) => f.is_supplementary).length;
@@ -580,6 +643,32 @@ export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
         </div>
       </div>
 
+      {notes.length > 0 && (
+        <div className="sheet paper-notes-strip" aria-label="铁律 7 披露笔记">
+          <span className="small muted">披露笔记（{notes.length}）：</span>
+          <div className="ed-note-pills">
+            {notes.map((note) => {
+              const label = note.figure_slug
+                ? note.figure_slug.replace(/^sfig0?/i, 'Supp. Fig. ').replace(/^fig0?/i, 'Fig. ')
+                : note.name === 'README.md'
+                  ? '全图总览'
+                  : note.name.replace(/\.md$/i, '');
+              return (
+                <button
+                  key={note.name}
+                  type="button"
+                  className="ed-note-pill"
+                  onClick={() => setActiveNote(note)}
+                  title={`${note.title || note.name} (${note.name})`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {currentFigure && (
         <div className="paper-workbench-grid">
           <section className="sheet paper-figure-inspector" aria-label="1:1 完整 Figure 检阅区">
@@ -596,7 +685,15 @@ export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
               <div className="paper-inspector-controls">
                 <button
                   type="button"
-                  className={viewMode === 'replica' ? 'button primary small' : 'button small'}
+                  className={effectiveMode === 'slider' ? 'button primary small' : 'button small'}
+                  disabled={!currentFigure.side_by_side_url}
+                  onClick={() => setViewMode('slider')}
+                >
+                  拖拽对比
+                </button>
+                <button
+                  type="button"
+                  className={effectiveMode === 'replica' ? 'button primary small' : 'button small'}
                   disabled={!currentFigure.replica_url}
                   onClick={() => setViewMode('replica')}
                 >
@@ -604,16 +701,26 @@ export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
                 </button>
                 <button
                   type="button"
-                  className={viewMode === 'side_by_side' ? 'button primary small' : 'button small'}
+                  className={effectiveMode === 'side_by_side' ? 'button primary small' : 'button small'}
                   disabled={!currentFigure.side_by_side_url}
                   onClick={() => setViewMode('side_by_side')}
                 >
                   原图并排对照
                 </button>
+                {currentNote && (
+                  <button
+                    type="button"
+                    className="button small"
+                    onClick={() => setActiveNote(currentNote)}
+                    title={`打开 ${currentNote.name}`}
+                  >
+                    本图披露笔记
+                  </button>
+                )}
                 <button
                   type="button"
                   className="button small"
-                  disabled={!activeImageUrl}
+                  disabled={!activeImageUrl && !(effectiveMode === 'slider' && sliderOriginal)}
                   onClick={() => setLightboxOpen(true)}
                 >
                   放大检阅
@@ -627,7 +734,15 @@ export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
             </div>
 
             <div className="paper-figure-stage">
-              {activeImageUrl ? (
+              {effectiveMode === 'slider' && sliderOriginal && sliderReplica ? (
+                <BeforeAfterSlider
+                  key={currentFigure.slug}
+                  originalUrl={sliderOriginal}
+                  replicaUrl={sliderReplica}
+                  alt={`${currentFigure.label} 原图与复刻 1:1 对照`}
+                  onOpenLightbox={() => setLightboxOpen(true)}
+                />
+              ) : activeImageUrl ? (
                 <button
                   type="button"
                   className="paper-figure-zoom-trigger"
@@ -637,7 +752,7 @@ export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
                   <img
                     key={activeImageUrl}
                     src={activeImageUrl}
-                    alt={`${currentFigure.label} (${viewMode})`}
+                    alt={`${currentFigure.label} (${effectiveMode})`}
                     loading="lazy"
                   />
                 </button>
@@ -717,27 +832,33 @@ export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
         </div>
       )}
 
-      {activePanel &&
-        typeof document !== 'undefined' &&
+      {typeof document !== 'undefined' &&
         createPortal(
-          <PanelCodeDrawer
-            workflowId={detail.workflow_id}
-            panel={activePanel}
-            onClose={() => setActivePanel(null)}
-          />,
-          document.body,
-        )}
-
-      {lightboxOpen &&
-        currentFigure &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <FigureLightbox
-            figure={currentFigure}
-            viewMode={viewMode}
-            onChangeMode={setViewMode}
-            onClose={() => setLightboxOpen(false)}
-          />,
+          <AnimatePresence>
+            {activePanel && (
+              <PanelCodeDrawer
+                workflowId={detail.workflow_id}
+                panel={activePanel}
+                onClose={() => setActivePanel(null)}
+              />
+            )}
+            {lightboxOpen && currentFigure && (
+              <FigureLightbox
+                figure={currentFigure}
+                viewMode={effectiveMode}
+                onChangeMode={setViewMode}
+                onClose={() => setLightboxOpen(false)}
+              />
+            )}
+            {activeNote && (
+              <PaperNotesDrawer
+                workflowId={detail.workflow_id}
+                note={activeNote}
+                figureLabel={currentFigure?.label}
+                onClose={() => setActiveNote(null)}
+              />
+            )}
+          </AnimatePresence>,
           document.body,
         )}
     </section>

@@ -138,8 +138,8 @@ async function main() {
     // Multi-style slot renders Apple frosted capsule badge; single-style slot does not
     assert.ok(galleryHtml.includes('class="slot-count-badge">3 种画风</span>'));
     assert.ok(!galleryHtml.includes('1 种画风'));
-    // Card PlateCard uses ?w=600 thumbnails
-    assert.ok(galleryHtml.includes('/files/wiki/templates/scrna-celltype-umap/preview.png?w=600'));
+    // Gallery plates use lightweight ?w=360 thumbnails (PlateCard default stays ?w=600)
+    assert.ok(galleryHtml.includes('/files/wiki/templates/scrna-celltype-umap/preview.png?w=360'));
     // Template PlateCard exposes safe delete button
     assert.ok(galleryHtml.includes('删除模版'));
   });

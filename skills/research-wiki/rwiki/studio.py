@@ -96,6 +96,7 @@ def _synthesize_steps(meta: dict) -> list[dict[str, Any]]:
                 "requires": list(item.get("requires") or []),
                 "subtree": str(item.get("subtree") or ""),
                 "next": list(raw_next or []),
+                "preconditions": list(item.get("preconditions") or []),
                 "_has_explicit_next": has_explicit_next,
             })
         return steps
@@ -117,6 +118,7 @@ def _synthesize_steps(meta: dict) -> list[dict[str, Any]]:
             "requires": [],
             "subtree": "",
             "next": [],
+            "preconditions": [],
             "_has_explicit_next": False,
         })
     return steps
@@ -149,6 +151,7 @@ def _build_playbooks(config: Config) -> dict[str, Any]:
             "tags": list(meta.get("tags") or []),
             "picks": list(meta.get("picks") or []),
             "steps": _synthesize_steps(meta),
+            "preconditions": list(meta.get("preconditions") or []),
         }
         scenarios.append(item)
         if "playbook" in item["id"].lower() or meta.get("steps"):

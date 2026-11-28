@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -5,14 +6,15 @@ import re
 import stat
 import tempfile
 import threading
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 from .aliases import resolve_asset_subpath, resolve_page_ref
@@ -113,6 +115,21 @@ _THUMB_MAX_BYTES = 150 * 1024 * 1024
 _THUMB_SEMAPHORE = threading.Semaphore(4)
 _THUMB_LOCKS_GUARD = threading.Lock()
 _THUMB_KEY_LOCKS: dict[str, threading.Lock] = {}
+_THUMB_MEM_CACHE: OrderedDict[str, bytes] = OrderedDict()
+
+
+def _put_nowait(q: "asyncio.Queue[bytes]", frame: bytes) -> None:
+    try:
+        q.put_nowait(frame)
+    except asyncio.QueueFull:
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        try:
+            q.put_nowait(frame)
+        except asyncio.QueueFull:
+            pass
 
 
 def _host_name(value: str) -> str:
@@ -141,7 +158,18 @@ def safe_file(root: Path, value: str) -> Path:
 
 
 def create_app(config: Config) -> FastAPI:
-    app = FastAPI()
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        idx = getattr(_app.state, "live_index", None)
+        if idx is not None:
+            idx.start()
+        try:
+            yield
+        finally:
+            if idx is not None:
+                idx.stop()
+
+    app = FastAPI(lifespan=_lifespan)
     root = config.wiki_root.resolve()
 
     # Any web page can send requests to localhost: reject foreign Host (DNS rebinding)
@@ -413,6 +441,7 @@ def create_app(config: Config) -> FastAPI:
             write_page(path, meta, body)
             save(config, message)
         invalidate_cache(root)
+        _notify_live(path.relative_to(root).as_posix())
         return response(path)
 
     def update_gallery(meta: dict, status: str) -> None:
@@ -465,75 +494,185 @@ def create_app(config: Config) -> FastAPI:
         except WikiError as error:
             raise HTTPException(404, str(error)) from error
 
-    @app.get("/api/pages")
-    def list_pages(light: bool = False):
-        from .asset_checkout import profile
-        from .method_implementations import implementation_status
+    def _pages_context(light: bool) -> dict:
         from .papers_api import paper_origins_by_template
+
+        workflow = {} if light else workflow_snapshot(config)
+        relations = [] if light else all_relations(config)
+        relations_by_page: dict[str, list[dict]] = {}
+        if not light:
+            for rel in relations:
+                relations_by_page.setdefault(rel["method"], []).append(rel)
+                if rel["figure"] != rel["method"]:
+                    relations_by_page.setdefault(rel["figure"], []).append(rel)
+        return {
+            "workflow": workflow,
+            "relations_by_page": relations_by_page,
+            "origins_map": paper_origins_by_template(config),
+            "hidden": curation.excluded_paths(config),
+        }
+
+    def _template_interfaces(path: Path) -> list[str]:
+        spec_path = path.with_suffix("") / "spec.json"
+        if not spec_path.is_file():
+            return []
+        try:
+            spec = read_json(spec_path)
+        except (WikiError, OSError, ValueError):
+            return []
+        interfaces = set()
+        for table in (spec.get("tables") or {}).values():
+            if isinstance(table, dict) and isinstance(table.get("interface"), str) and table["interface"]:
+                interfaces.add(table["interface"])
+        return sorted(interfaces)
+
+    def _page_entry(path: Path, page: str, meta: dict, body: str, ctx: dict, light: bool) -> dict:
+        from .method_implementations import implementation_status
         from .runtime_contract import runtime_facts
 
-        effective_light = light or profile(config) == 'light'
+        meta = curation.visible_meta(config, meta)
+        if light:
+            pending = ({"stage": "archived", "queue": None, "label": "已归档", "reason": "已归档。", "templates": []}
+                       if meta.get("status") == "archived" else
+                       {"stage": "checking", "queue": None, "label": "正在核对证据",
+                        "reason": "运行与验收证据尚未核对完成，不能据此推荐执行。", "templates": []})
+            image = None
+            if meta["type"] in ("template", "recipe", "layout"):
+                name = "thumb.png" if meta["type"] == "layout" else "preview.png"
+                saved = path.with_suffix("") / name
+                image = {"url": "/files/wiki/" + quote(saved.relative_to(root).as_posix()) if saved.is_file() else None,
+                         "kind": "pending", "label": "已保存预览 · 当前证据核对中"}
+        entry = {
+            "path": page,
+            "meta": meta,
+            "implementation_status": [] if light else (implementation_status(path, meta) if meta['type'] == 'method' else []),
+            "runtime": None if light else (runtime_facts(path.with_suffix(''), meta['id'], 'template') if meta['type'] == 'template' else None),
+            "figure_refs": [] if light else figure_refs(meta, body),
+            "preview": image if light else preview(meta),
+            "workflow": (pending if meta["type"] in ("layout", "template", "method", "recipe") else None) if light else ctx["workflow"].get(page),
+            "relations": [] if light else ctx["relations_by_page"].get(page, []),
+        }
+        if meta.get("type") == "template":
+            meta["craft_tier"] = meta.get("craft_tier") or "standard"
+            entry["craft_tier"] = meta["craft_tier"]
+            entry["interfaces"] = _template_interfaces(path)
+            if meta.get("style_tier"):
+                entry["style_tier"] = meta["style_tier"]
+            if meta.get("journal_style"):
+                entry["journal_style"] = meta["journal_style"]
+            origins = ctx["origins_map"].get(meta.get("id", ""), [])
+            if origins:
+                entry["paper_origins"] = origins
+        elif meta.get("type") == "scenario":
+            preconditions = list(meta.get("preconditions") or [])
+            for step in meta.get("steps") or []:
+                if isinstance(step, dict):
+                    for item in step.get("preconditions") or []:
+                        if item not in preconditions:
+                            preconditions.append(item)
+            meta["preconditions"] = preconditions
+            entry["preconditions"] = preconditions
+        return entry
 
-        def build():
-            with read_session():
-                records = []
-                workflow = {} if effective_light else workflow_snapshot(config)
-                relations = [] if effective_light else all_relations(config)
-                relations_by_page: dict[str, list[dict]] = {}
-                if not effective_light:
-                    for rel in relations:
-                        relations_by_page.setdefault(rel["method"], []).append(rel)
-                        if rel["figure"] != rel["method"]:
-                            relations_by_page.setdefault(rel["figure"], []).append(rel)
-                origins_map = paper_origins_by_template(config)
-                hidden = curation.excluded_paths(config)
-                for path in pages():
-                    page = path.relative_to(root).as_posix()
-                    if page in hidden:
-                        continue
-                    meta, body = read_page(path)
-                    meta = curation.visible_meta(config, meta)
-                    if effective_light:
-                        pending = ({"stage": "archived", "queue": None, "label": "已归档", "reason": "已归档。", "templates": []}
-                                   if meta.get("status") == "archived" else
-                                   {"stage": "checking", "queue": None, "label": "正在核对证据",
-                                    "reason": "运行与验收证据尚未核对完成，不能据此推荐执行。", "templates": []})
-                        image = None
-                        if meta["type"] in ("template", "recipe", "layout"):
-                            name = "thumb.png" if meta["type"] == "layout" else "preview.png"
-                            saved = path.with_suffix("") / name
-                            image = {"url": "/files/wiki/" + quote(saved.relative_to(root).as_posix()) if saved.is_file() else None,
-                                     "kind": "pending", "label": "已保存预览 · 当前证据核对中"}
-                    entry = {
-                        "path": page,
-                        "meta": meta,
-                        "implementation_status": [] if effective_light else (implementation_status(path, meta) if meta['type'] == 'method' else []),
-                        "runtime": None if effective_light else (runtime_facts(path.with_suffix(''), meta['id'], 'template') if meta['type'] == 'template' else None),
-                        "figure_refs": [] if effective_light else figure_refs(meta, body),
-                        "preview": image if effective_light else preview(meta),
-                        "workflow": (pending if meta["type"] in ("layout", "template", "method", "recipe") else None) if effective_light else workflow.get(page),
-                        "relations": [] if effective_light else relations_by_page.get(page, []),
-                    }
-                    if meta.get("type") == "template":
-                        if meta.get("style_tier"):
-                            entry["style_tier"] = meta["style_tier"]
-                        if meta.get("journal_style"):
-                            entry["journal_style"] = meta["journal_style"]
-                        origins = origins_map.get(meta.get("id", ""), [])
-                        if origins:
-                            entry["paper_origins"] = origins
-                    records.append(entry)
-                return records
+    def _list_pages_records(light: bool) -> list[dict]:
+        with read_session():
+            ctx = _pages_context(light)
+            records = []
+            for path in pages():
+                page = path.relative_to(root).as_posix()
+                if page in ctx["hidden"]:
+                    continue
+                meta, body = read_page(path)
+                records.append(_page_entry(path, page, meta, body, ctx, light))
+            return records
+
+    def _notify_live(*paths: str) -> None:
+        idx = getattr(app.state, "live_index", None)
+        if idx is not None:
+            try:
+                idx.notify_local_write(list(paths))
+            except Exception:
+                pass
+
+    @app.get("/api/pages")
+    async def list_pages(request: Request, light: bool = False):
+        idx = getattr(app.state, "live_index", None)
+        if not light and idx is not None and idx.is_hot() and not idx.is_light_profile():
+            etag = idx.pages_etag()
+            headers = {"ETag": etag, "Cache-Control": "no-cache"}
+            if _etag_matches(request.headers.get("if-none-match"), etag):
+                return Response(status_code=304, headers=headers)
+            return Response(content=idx.get_pages_json(), media_type="application/json", headers=headers)
+
+        from .asset_checkout import profile
+
+        effective_light = light or profile(config) == 'light'
+        if not effective_light and idx is not None:
+            if not idx.is_hot():
+                idx.sync_once()
+            etag = idx.pages_etag()
+            headers = {"ETag": etag, "Cache-Control": "no-cache"}
+            if _etag_matches(request.headers.get("if-none-match"), etag):
+                return Response(status_code=304, headers=headers)
+            return Response(content=idx.get_pages_json(), media_type="application/json", headers=headers)
 
         raw = cached_vault_value(
             root,
             "api_pages_json",
-            lambda: json.dumps(build(), ensure_ascii=False).encode("utf-8"),
+            lambda: json.dumps(_list_pages_records(effective_light), ensure_ascii=False).encode("utf-8"),
             extra_key=effective_light,
             gallery_root=config.gallery_root,
             copy_result=False,
         )
         return Response(content=raw, media_type="application/json")
+
+    @app.get("/api/live/ops")
+    async def live_ops(request: Request):
+        idx = getattr(app.state, "live_index", None)
+        if idx is None:
+            raise HTTPException(503, "live index unavailable")
+        if not idx.is_hot():
+            idx.sync_once()
+        raw, etag = idx.get_ops_json()
+        headers = {"ETag": etag, "Cache-Control": "no-cache"}
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=headers)
+        return Response(content=raw, media_type="application/json", headers=headers)
+
+    @app.get("/api/events")
+    async def live_events(request: Request, once: bool = False, last_event_id: int | None = None):
+        idx = getattr(app.state, "live_index", None)
+        if idx is None:
+            raise HTTPException(503, "live index unavailable")
+        raw_last = last_event_id if last_event_id is not None else request.headers.get("last-event-id")
+        try:
+            last = int(raw_last) if raw_last not in (None, "") else 0
+        except (TypeError, ValueError):
+            last = 0
+
+        async def stream():
+            loop = asyncio.get_running_loop()
+            frames: asyncio.Queue[bytes] = asyncio.Queue(maxsize=256)
+            sub = idx.subscribe(
+                on_frame=lambda f: loop.call_soon_threadsafe(_put_nowait, frames, f))
+            try:
+                yield idx.hello_frame()
+                for frame in idx.replay_frames(last, sub.start_rev):
+                    yield frame
+                if once:
+                    return
+                while True:
+                    try:
+                        frame = await asyncio.wait_for(frames.get(), timeout=15.0)
+                    except TimeoutError:
+                        yield b": keepalive\n\n"
+                        continue
+                    yield frame
+            finally:
+                idx.unsubscribe(sub)
+
+        return StreamingResponse(stream(), media_type="text/event-stream", headers={
+            "Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"})
 
     @app.get("/api/source-items")
     def source_items():
@@ -569,7 +708,9 @@ def create_app(config: Config) -> FastAPI:
     @app.post("/api/figureya/curation")
     def figureya_decision(request: CurationBody):
         try:
-            return curation.update(config, request.ids, request.decision, request.revision)
+            result = curation.update(config, request.ids, request.decision, request.revision)
+            _notify_live("sources/figureya-curation.json")
+            return result
         except curation.StaleDecision as error:
             raise HTTPException(409, str(error)) from error
         except WikiError as error:
@@ -731,6 +872,7 @@ def create_app(config: Config) -> FastAPI:
                 raise HTTPException(409, str(error)) from error
             save(config, f"confirm {meta['id']}")
         invalidate_cache(root)
+        _notify_live(path.relative_to(root).as_posix())
         return response(path)
 
     @app.post("/api/recipes/{entry_id}/confirm")
@@ -742,6 +884,7 @@ def create_app(config: Config) -> FastAPI:
         from .templates import mark_ready
         mark_ready(config, meta["id"])
         invalidate_cache(root)
+        _notify_live(path.relative_to(root).as_posix())
         return response(path)
 
     @app.post("/api/templates/{entry_id}/confirm")
@@ -756,6 +899,7 @@ def create_app(config: Config) -> FastAPI:
         except WikiError as error:
             raise HTTPException(409, str(error)) from error
         invalidate_cache(root)
+        _notify_live(path.relative_to(root).as_posix())
         return response(path)
 
     @app.post("/api/templates/batch-confirm")
@@ -785,6 +929,7 @@ def create_app(config: Config) -> FastAPI:
         except WikiError as error:
             raise HTTPException(409, str(error)) from error
         invalidate_cache(root)
+        _notify_live(*(p.resolve().relative_to(root).as_posix() for p in seen_paths))
         return {"confirmed": confirmed_ids, "count": len(confirmed_ids)}
 
     @app.post("/api/methods/{entry_id}/return")
@@ -850,6 +995,7 @@ def create_app(config: Config) -> FastAPI:
         try:
             result = delete_archived(config, path, request.revision, allow_active=request.allow_active)
             invalidate_cache(root)
+            _notify_live(path.relative_to(root).as_posix())
             return result
         except WikiError as error:
             raise HTTPException(409, str(error)) from error
@@ -996,6 +1142,14 @@ def create_app(config: Config) -> FastAPI:
         except WikiError as error:
             raise HTTPException(404, str(error)) from error
 
+    @app.get("/api/papers/{workflow_id}/note")
+    def api_paper_note(workflow_id: str, name: str):
+        from .papers_api import read_paper_note
+        try:
+            return read_paper_note(config, workflow_id, name)
+        except WikiError as error:
+            raise HTTPException(404, str(error)) from error
+
     @app.post("/api/projects/{project_id}/step")
     def api_add_project_step(project_id: str, request: ProjectStepBody):
         from .project_tracker import add_project_step
@@ -1070,18 +1224,21 @@ def create_app(config: Config) -> FastAPI:
                 return True
         return False
 
-    def _serve_file_or_thumb(path: Path, request: Request, w: int | None = None, *, base_root: Path | None = None):
+    def _serve_file_or_thumb(path: Path, request: Request, w: int | None = None,
+                             crop: str | None = None, *, base_root: Path | None = None):
         st = path.stat()
         is_raster = path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+        if crop not in ("left", "right"):
+            crop = None
         etag = (
-            f'"{st.st_mtime_ns:x}-{st.st_size:x}-w{w}-v2"'
-            if (w is not None and is_raster)
+            f'"{st.st_mtime_ns:x}-{st.st_size:x}-w{w}-c{crop or ""}-v2"'
+            if ((w is not None or crop) and is_raster)
             else f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
         )
         headers = {"ETag": etag, "Cache-Control": "public, max-age=60, must-revalidate"}
         if _etag_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers=headers)
-        if w is not None and is_raster:
+        if (w is not None or crop) and is_raster:
             from PIL import Image
 
             thumb_dir = _thumb_cache_dir()
@@ -1096,9 +1253,13 @@ def create_app(config: Config) -> FastAPI:
                 except ValueError:
                     pass
             key_hash = hashlib.sha256(rel_key.encode("utf-8")).hexdigest()[:24]
-            cache_name = f"{key_hash}_{st.st_mtime_ns}_{st.st_size}_w{w}_v2.webp"
+            cache_name = f"{key_hash}_{st.st_mtime_ns}_{st.st_size}_w{w}_c{crop or ''}_v2.webp"
             thumb_path = thumb_dir / cache_name
             with _THUMB_LOCKS_GUARD:
+                mem_hit = _THUMB_MEM_CACHE.get(cache_name)
+                if mem_hit is not None:
+                    _THUMB_MEM_CACHE.move_to_end(cache_name)
+                    return Response(content=mem_hit, media_type="image/webp", headers=headers)
                 key_lock = _THUMB_KEY_LOCKS.get(cache_name)
                 if key_lock is None:
                     if len(_THUMB_KEY_LOCKS) > 2048:
@@ -1118,11 +1279,17 @@ def create_app(config: Config) -> FastAPI:
                             with Image.open(path) as im:
                                 if im.width * im.height > _THUMB_MAX_DECODE_PIXELS:
                                     raise HTTPException(413, "源图分辨率过大，超出缩略图解码上限")
-                                scale = min(w / im.width, _THUMB_MAX_HEIGHT / im.height, 1.0)
-                                target_w = max(1, round(im.width * scale))
-                                target_h = max(1, round(im.height * scale))
-                                if (target_w, target_h) != (im.width, im.height):
-                                    im = im.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                                if crop:
+                                    half = max(1, im.width // 2)
+                                    box = ((0, 0, half, im.height) if crop == "left"
+                                           else (im.width - half, 0, im.width, im.height))
+                                    im = im.crop(box)
+                                if w is not None:
+                                    scale = min(w / im.width, _THUMB_MAX_HEIGHT / im.height, 1.0)
+                                    target_w = max(1, round(im.width * scale))
+                                    target_h = max(1, round(im.height * scale))
+                                    if (target_w, target_h) != (im.width, im.height):
+                                        im = im.resize((target_w, target_h), Image.Resampling.LANCZOS)
                                 has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
                                 converted = im.convert("RGBA" if has_alpha else "RGB")
                         except Image.DecompressionBombError as error:
@@ -1138,17 +1305,32 @@ def create_app(config: Config) -> FastAPI:
                         _prune_thumb_cache(thumb_dir, keep=thumb_path)
             if not _is_safe_regular_file(thumb_path):
                 raise HTTPException(500, "缩略图缓存文件无效")
+            try:
+                if thumb_path.stat().st_size <= 262_144:
+                    raw_bytes = thumb_path.read_bytes()
+                    with _THUMB_LOCKS_GUARD:
+                        _THUMB_MEM_CACHE[cache_name] = raw_bytes
+                        _THUMB_MEM_CACHE.move_to_end(cache_name)
+                        while len(_THUMB_MEM_CACHE) > 128:
+                            _THUMB_MEM_CACHE.popitem(last=False)
+                    return Response(content=raw_bytes, media_type="image/webp", headers=headers)
+            except OSError:
+                pass
             return FileResponse(thumb_path, media_type="image/webp", headers=headers)
         return FileResponse(path, headers=headers)
 
     @app.get("/files/wiki/{path:path}")
-    def wiki_file(path: str, request: Request, w: int | None = Query(default=None, ge=120, le=1600)):
-        return _serve_file_or_thumb(safe_file(root, path), request, w=w, base_root=root)
+    def wiki_file(path: str, request: Request,
+                  w: int | None = Query(default=None, ge=120, le=1600),
+                  crop: str | None = Query(default=None, pattern="^(left|right)$")):
+        return _serve_file_or_thumb(safe_file(root, path), request, w=w, crop=crop, base_root=root)
 
     @app.get("/files/gallery/{path:path}")
-    def gallery_asset(path: str, request: Request, w: int | None = Query(default=None, ge=120, le=1600)):
+    def gallery_asset(path: str, request: Request,
+                      w: int | None = Query(default=None, ge=120, le=1600),
+                      crop: str | None = Query(default=None, pattern="^(left|right)$")):
         return _serve_file_or_thumb(
-            safe_file(config.gallery_root, path), request, w=w, base_root=config.gallery_root.resolve()
+            safe_file(config.gallery_root, path), request, w=w, crop=crop, base_root=config.gallery_root.resolve()
         )
 
     @app.get("/{path:path}")
@@ -1162,4 +1344,25 @@ def create_app(config: Config) -> FastAPI:
         # The shell must be re-fetched after every rebuild; its assets carry content hashes and may be cached.
         return FileResponse(app_root / "index.html", headers={"Cache-Control": "no-store"})
 
+    def _live_light() -> bool:
+        from .asset_checkout import profile
+        return profile(config) == 'light'
+
+    def _live_page_entry(path: Path, meta: dict) -> dict | None:
+        light = _live_light()
+        with read_session():
+            ctx = _pages_context(light)
+            rel = path.resolve().relative_to(root).as_posix()
+            if rel in ctx["hidden"]:
+                return None
+            _, body = read_page(path)
+            return _page_entry(path, rel, meta, body, ctx, light)
+
+    from .live_index import WikiLiveIndex
+    app.state.live_index = WikiLiveIndex(
+        config,
+        _live_page_entry,
+        lambda: _list_pages_records(_live_light()),
+        start_threads=False,
+    )
     return app

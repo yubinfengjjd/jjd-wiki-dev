@@ -670,11 +670,11 @@ check('method LIST card figure stack qualifies template availability separately'
   assert.ok(html.includes('暂无已验证实现'), 'unverified analysis state preserved');
 });
 
-check('default/empty/malformed routes resolve to methods and explicit v4 routes stay distinct', () => {
-  assert.equal(parseRoute('').view, 'methods');
-  assert.equal(parseRoute('#').view, 'methods');
-  assert.equal(parseRoute('#/').view, 'methods');
-  assert.equal(parseRoute('#/%E0%A4%A').view, 'methods');
+check('default/empty/malformed routes resolve to ops and explicit v4 routes stay distinct', () => {
+  assert.equal(parseRoute('').view, 'ops');
+  assert.equal(parseRoute('#').view, 'ops');
+  assert.equal(parseRoute('#/').view, 'ops');
+  assert.equal(parseRoute('#/%E0%A4%A').view, 'ops');
   assert.equal(parseRoute('#/next').view, 'next');
   assert.equal(parseRoute('#/playbooks').view, 'playbooks');
   assert.equal(parseRoute('#/resources?tab=interfaces').view, 'resources');
