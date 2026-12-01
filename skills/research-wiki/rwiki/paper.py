@@ -80,8 +80,12 @@ _SECTION_HEADING_RE = re.compile(
     r"Supplementary\s+(?:Methods|Notes?|Information|Materials?))\b",
     re.I,
 )
+_HSPACE = r"[ \t\u00a0\u2002\u2003\u2009\u202f]"
+_ZERO_WIDTH_BREAK_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]+\r?\n")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]+")
 _CAPTION_RE = re.compile(
-    r"^((?:(?:Supplementary|Extended\s+Data)\s+)?Fig(?:ure)?\.?\s*S?\d+[A-Za-z]?|S\d+\s+Fig(?:ure)?)\s*[.:\uFF1A|]\s*([^\n].*)",
+    rf"^((?:(?:Supplementary|Extended\s+Data)\s+)?Fig(?:ure)?\.?{_HSPACE}*S?\d+[A-Za-z]?|S\d+{_HSPACE}+Fig(?:ure)?)"
+    rf"(?:{_HSPACE}*[.:\uFF1A|]{_HSPACE}*|{_HSPACE}+(?=(?-i:[A-Z])))([^\n].*)",
     re.I,
 )
 _CODE_EXTS = frozenset({".r", ".rmd", ".qmd", ".py", ".ipynb", ".sh", ".m", ".pl"})
@@ -338,7 +342,7 @@ def _strip_html_to_text(raw: str) -> str:
 
 def extract_identifiers(text: str) -> dict:
     """Extract DOI, PMID, PMCID, open-source repo URLs, and GEO/TCGA/GSA accessions from text."""
-    clean = text or ""
+    clean = _ZERO_WIDTH_RE.sub("", _ZERO_WIDTH_BREAK_RE.sub("", text or ""))
     dois = [
         m.rstrip(".,;)]}")
         for m in _DOI_RE.findall(clean)

@@ -14,7 +14,16 @@ from rwiki.config import Config
 from rwiki.errors import WikiError
 from rwiki.lint import lint
 from rwiki.pages import read_page, write_page
-from rwiki.paper import build_plan, extract_identifiers, fetch_paper, paper_status, parse_paper_pdf, publish_paper_workflow, trace_paper
+from rwiki.paper import (
+    _extract_captions,
+    build_plan,
+    extract_identifiers,
+    fetch_paper,
+    paper_status,
+    parse_paper_pdf,
+    publish_paper_workflow,
+    trace_paper,
+)
 from rwiki.store import init, save
 
 
@@ -122,6 +131,44 @@ def test_extract_identifiers():
     assert found["pmcids"] == ["PMC7884775"]
     assert found["repo_urls"] == ["https://github.com/sqjin/CellChat"]
     assert found["data_accessions"] == ["GSE123456"]
+
+
+def test_extract_identifiers_strips_zero_width_chars_in_repo_urls():
+    raw = (
+        "The R and python codes used in this study are available in GitHub ("
+        "\u200bh\u200bt\u200bt\u200bp\u200bs\u200b:\u200b/\u200b/\u200bg\u200bi\u200bt\u200bh\u200b\n"
+        "u\u200bb\u200b.\u200bc\u200bo\u200bm\u200b/\u200bh\u200bm\u200bu\u200bd\u200bd\u200b3\u200b3\u200b-"
+        "\u200bl\u200ba\u200bb\u200b/\u200ba\u200br\u200bt\u200bh\u200br\u200bi\u200bt\u200bi\u200bs). "
+        "Mirror: \ufeffhttps://git\u200chub\u200d.com/example-lab/mirror-repo."
+    )
+    found = extract_identifiers(raw)
+    assert found["repo_urls"] == [
+        "https://github.com/hmudd33-lab/arthritis",
+        "https://github.com/example-lab/mirror-repo",
+    ]
+
+
+def test_extract_captions_bmc_unicode_space_and_no_prose_false_positive():
+    lines = [
+        "as shown in Fig. 1A, myeloid clusters separate cleanly.",
+        "Fig. 1A shows the UMAP distribution of peripheral blood cells.",
+        "Fig. 2B, C confirm the differential expression trend.",
+        "Fig. 1 (See legend on next page.)",
+        "Fig. 1\u2002 A single-cell atlas of peripheral blood and synovium in arthritis.",
+        "Fig. 2\u2003Transcriptional diversity of peripheral blood myeloid cells.",
+        "Fig. 3\u00a0Spatial profiling of arthritis synovial tissue.",
+        "Figure 4: Classical punctuated caption still works.",
+        "Supplementary Figure 1: Pathway enrichment comparison.",
+    ]
+    caps = _extract_captions(lines, source_kind="main", source_file="paper.pdf")
+    assert [(c["figure"], c["kind"]) for c in caps] == [
+        ("Fig. 1", "main"),
+        ("Fig. 2", "main"),
+        ("Fig. 3", "main"),
+        ("Figure 4", "main"),
+        ("Supplementary Figure 1", "supplementary"),
+    ]
+    assert "A single-cell atlas" in caps[0]["text"]
 
 
 def test_paywall_fetch_blocks_honestly_and_user_pdf_flow_succeeds(tmp_path: Path, monkeypatch):
