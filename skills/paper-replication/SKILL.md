@@ -1,11 +1,11 @@
 ---
 name: paper-replication
-description: Use when the author gives a WeChat post, link, DOI, PMID, or paper PDF and asks to replicate the original paper's computational/bioinformatics methods and publication figures (excluding wet-lab, schematic diagrams, and raw microscopy imaging), using small-scale data, subagent dispatch, and Coordinator self-review into Research Wiki.
+description: Use when the author gives a WeChat post, link, DOI, PMID, or paper PDF and asks to replicate the original paper's computational/bioinformatics methods and publication figures (excluding wet-lab, schematic diagrams, and raw microscopy imaging), using structural-fidelity tiered sampling (Tier M default), subagent dispatch, and Coordinator self-review into Research Wiki.
 ---
 
 # 文献生信方法与可视化复刻（paper-replication）
 
-本技能将“文献线索 → 全文与附加材料归档 → 计算步骤对齐与非计算面板剥离 → 小规模复刻计划 → 子代理分步执行 → 六维视觉自审 → 本地与 Wiki 双份固化”收口为可审计闭环。**湿实验（`excluded_wet_lab`）、非计算研究设计/机制示意图（`excluded_schematic`）与纯显微/IHC/mIF 影像（`excluded_imaging`）明确剔除，不复刻也不建通用模板。**
+本技能将“文献线索 → 全文与附加材料归档 → 计算步骤对齐与非计算面板剥离 → 三档结构保真采样（默认 Tier M）与复刻计划 → 子代理分步执行 → 六维视觉自审 → 本地与 Wiki 双份固化”收口为可审计闭环。**湿实验（`excluded_wet_lab`）、非计算研究设计/机制示意图（`excluded_schematic`）与纯显微/IHC/mIF 影像（`excluded_imaging`）明确剔除，不复刻也不建通用模板。**
 
 > **状态机与门禁契约 SSOT**：命令参数与 Gate 1–4 状态机细则统一维护于 `research-wiki/references/paper-workflow.md`。每次推进阶段前先运行 `rwiki paper status <paper_id> --next`（或 `rwiki paper next <paper_id>` / MCP `rwiki_paper_next`）确认当前阶段与精确下一步。
 
@@ -66,11 +66,11 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
 ├── extracted/                            # methods_computational.md, excluded_wet_lab.md, captions.json, step_supp_map.json, pages/
 ├── upstream_repo/<repo_name>/            # 作者开源代码稀疏浅克隆
 ├── src/ (00_sample_data.*, 01_*, figures/panel_spec.yaml, figures/theme_tokens.R, figures/compose_*.py, panels/<fig>/<fig>_<P>.R, runtime.json)
-└── data_small/ , runs/ , review/ (panels/<fig>_contact_sheet.png, side_by_side.png) # 小样本数据、运行日志与裁剪接触表/并排审查记录
+└── data_small/ , runs/ (sampling_receipt.json, <fig>_notes.md) , review/ (panels/<fig>_contact_sheet.png, side_by_side.png) # 分层采样数据、采样收据/运行日志与裁剪接触表/并排审查记录
 ```
 
 1. **Trace & Fetch**：`rwiki paper trace [--post-file | --doi | --pmid | --query] [--repo <url>] --json` → `rwiki paper fetch <id> [--pdf ...] [--supp ...]`。
 2. **Parse**：`rwiki paper parse <id>` 提取全文与附加材料、剥离湿实验并生成步骤↔附件↔图注映射。
-3. **Plan & Gate 1**：`rwiki paper plan <id>` 生成抽样策略与全图清单；需整张排除湿实验或不可复刻图时先运行 `rwiki paper exclude <id> --fig <fig_id> --reason <说明> [--code excluded_unreproducible] [--by <署名>] [--undo]` 写入 `workflow.exclusions`；若人工精修 `plan.md` 第 1–4 节，无需重跑覆盖，直接汇报作者获批后执行 `rwiki paper approve <id> --gate plan --by <署名>` 自动签认当前磁盘 `plan.md` 摘要。
+3. **Plan & Gate 1**：`rwiki paper plan <id>` 生成抽样策略与全图清单；默认走 **Tier M 结构保真主力档**，Gate 1（`plan.md`）必审**「采样档位（Tier S/M/F）+ 精简队列清单 + 目标上限/稀有亚群保底与预估算力耗时」**，未经特批禁默认全量拉取 10+ 队列（详见 `references/scale-down-policy.md`）。需整张排除湿实验或不可复刻图时先运行 `rwiki paper exclude <id> --fig <fig_id> --reason <说明> [--code excluded_unreproducible] [--by <署名>] [--undo]` 写入 `workflow.exclusions`；若人工精修 `plan.md` 第 1–4 节，无需重跑覆盖，直接汇报作者获批后执行 `rwiki paper approve <id> --gate plan --by <署名>` 自动签认当前磁盘 `plan.md` 摘要。
 4. **Deps (Gate 2)、Subagent Dispatch & Visual Review (Gate 3)**：通过 `rwiki pack --paper <id> --role analysis|figure --target <step|fig>` 生成子代理窄任务卡（细节见 `references/subagent-orchestration.md` 与 `references/scale-down-policy.md`）；装包先过 Gate 2，成图逐张串行通过 Gate 3 六维审查。
 5. **Publish & Gate 4**：完成衍生模板 `verify-template` + `mark-ready`、方法 `verify-method` + `map-method`、决策树 `scenarios/` 与课题卡 `rwiki project add-step <paper_id> ...` 后，运行 `rwiki paper publish <id> --id <workflow-slug> --title "<中文流程名>" --derived-methods ... --derived-templates ... [--check-only]`，补齐 `panel-manifest.yaml` / `method-manifest.yaml` / `panel-receipts.json`，核验 `rwiki gh guard` 与 `rwiki clean`，交作者执行 `rwiki mark-ready <workflow-slug>`（仅校验本工作流及关联派生项，不受历史无关旧页阻塞）。
