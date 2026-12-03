@@ -377,6 +377,24 @@ def parser() -> argparse.ArgumentParser:
     pp_next.add_argument("paper_id")
     pp_next.add_argument("--json", action="store_true")
 
+    pp_vgate = paper_sub.add_parser("visual-gate", help="运行 Plan A 确定性视觉保真与统计卫生门禁")
+    pp_vgate.add_argument("paper_id")
+    pp_vgate.add_argument("--config", dest="gate_config", type=Path, help="visual_gate.yaml/json 配置路径")
+    pp_vgate.add_argument("--whitelist", type=Path, help="统计检验白名单 JSON/YAML")
+    pp_vgate.add_argument("--out", type=Path, help="结构化 JSON 报告输出路径")
+    pp_vgate.add_argument("--no-write", action="store_true", help="只返回结果，不写 runs/visual_fidelity_gate.json")
+    pp_vgate.add_argument("--json", action="store_true")
+
+    pp_slice = paper_sub.add_parser("slice-orig", help="Stage 4 一次性预切原图 panel 并写 SHA-256 crop manifest")
+    pp_slice.add_argument("paper_id")
+    pp_slice.add_argument("--spec", type=Path, help="crop_spec.yaml/json 路径")
+    pp_slice.add_argument("--fig", dest="fig_id", help="目标图号（如 fig06）")
+    pp_slice.add_argument("--image", type=Path, help="待切原图路径（工作区相对或绝对路径）")
+    pp_slice.add_argument("--auto-split", action="store_true", help="按行列 whitespace gutter 自动拆分 panel")
+    pp_slice.add_argument("--labels", nargs="+", default=None, help="auto-split panel 标签（如 A B C）")
+    pp_slice.add_argument("--trim-whitespace", action="store_true", help="裁剪每个 panel 外围近白边")
+    pp_slice.add_argument("--json", action="store_true")
+
     flow_cmd = commands.add_parser("flow", help="Agent 课题调用只读路由与防跳步向导（零状态、兼容 light 检出）")
     flow_sub = flow_cmd.add_subparsers(dest="flow_command", required=True)
     f_route = flow_sub.add_parser("route", help="按模式与意图路由至 analyze / plot / closeout 剧本")
@@ -834,6 +852,32 @@ def main(argv: list[str] | None = None) -> int:
                     _print(res) if getattr(args, "json", False) else print(json.dumps(res, ensure_ascii=False, indent=2))
                     return 0 if res.get("ok") else 1
                 res = {"workflow_id": pub_out, "paper_id": args.paper_id}
+            elif verb == "visual-gate":
+                from .visual_gate import run_visual_gate
+                res = run_visual_gate(
+                    config,
+                    args.paper_id,
+                    gate_config_path=args.gate_config,
+                    whitelist_path=args.whitelist,
+                    out_path=args.out,
+                    no_write=args.no_write,
+                )
+                _print(res) if getattr(args, "json", False) else print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0 if res.get("passed") else 1
+            elif verb == "slice-orig":
+                from .slice_orig import run_slice_orig
+                res = run_slice_orig(
+                    config,
+                    args.paper_id,
+                    spec_path=args.spec,
+                    fig_id=args.fig_id,
+                    image_path=args.image,
+                    auto_split=args.auto_split,
+                    labels=args.labels,
+                    trim_whitespace=args.trim_whitespace,
+                )
+                _print(res) if getattr(args, "json", False) else print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
             elif verb == "next":
                 res = pw_mod.paper_next(config, args.paper_id)
             else:

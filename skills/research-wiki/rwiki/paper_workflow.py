@@ -462,15 +462,9 @@ def build_plan_projection(pdir: Path, meta: dict, *, plan_text: str | None = Non
 
 
 def _validate_plan_markdown(plan_text: str) -> None:
-    """Ensure plan.md is non-empty and structurally valid Markdown before Gate 1 approval."""
-    cleaned = (plan_text or "").strip()
-    if not cleaned:
-        raise WikiError("plan.md 内容为空，无法审批复刻计划")
-    marker = "\n## 5."
-    idx = plan_text.find(marker)
-    decision_part = (plan_text[:idx] if idx != -1 else plan_text).strip()
-    if not decision_part or not re.search(r"^#\s+\S", plan_text, re.M) or not re.search(r"^##\s+\S", decision_part, re.M):
-        raise WikiError("plan.md 结构不完整（需包含非空标题 `# ...` 与至少一个决策小节 `## ...`）")
+    """Ensure plan.md is structurally valid; replicability rules live in validate_plan.py."""
+    from .validate_plan import validate_plan_markdown
+    validate_plan_markdown(plan_text)
 
 
 def _plan_upstream_drift(pdir: Path, meta: dict) -> list[tuple[str, str]]:

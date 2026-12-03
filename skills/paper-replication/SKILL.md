@@ -54,6 +54,14 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
 6. **以图定数硬契约（`01_analysis/panel_data_contract.yaml`）与 `T2-Panel-Readiness` 存在性门禁**：Gate 1 获批后、Stage 5 计算与 `.rds` 瘦身前，须逐图逐字母 Panel 落盘 `01_analysis/panel_data_contract.yaml`，锁定点名基因（`required_genes`）、精确通路名（`required_pathways`）、点名 TF/调控子（先查库覆盖度，必要时扩至 `DoRothEA A–E` / `CollecTRI`）与临床元数据列（`required_tfs_or_meta`）及 `export_object_and_cols`，严禁瘦身硬切误删；计算验收前须自动化执行 `T2-Panel-Readiness` 校验，确保全部内部可算项 100% 存在于 `data_small/`，漏算或误删一律在 Stage 5 拦截补算。
 7. **缺口两级分流红线**：内部可算缺口（漏算通路、瘦身误删基因、TF 库范围过窄等）必回 Stage 5 补算真实数据，严禁在图面画灰框敷衍；仅客观外部不可得缺口（登录门控库、原始公开元数据确无该字段、湿实验/临床影像）才允许诚实排除，且优先紧凑重构排版并在伴随 `runs/<fig>_notes.md` 透明披露。
 
+### Plan A 架构防漏门禁（确定性机器证据先行）
+
+1. **计算/绘图硬解耦 + `rwiki paper visual-gate <paper_id>`**：绘图面板脚本只消费 Stage 5 冻结统计表/原生对象，严禁在 `src/panels/**/*.R` 里临时补算统计；`wilcox.test` / `t.test` / `cor.test` / `chisq.test` / `fisher.test` / `kruskal.test` 默认零容忍，仅显式 `stat_whitelist` 计数内例外。成图批次前先运行 `rwiki paper visual-gate <paper_id> [--config <yaml|json>] [--whitelist <json|yaml>] [--out <path>] [--no-write] [--json]`，机器硬门槛包括散点直径相对锚点 `<=15%` 且跨图离散 `<=5%`、热图单格长宽比 `<=25%` 且元素覆盖 `>=80%`、复合单卡长宽比 `<=20%` 且画布空洞/占位 `<=25%`、统计文字不得压数据图元、空间主轴朝向 `<=30°`。
+2. **Stage 4 一次性原图预切**：在画新版图前运行 `rwiki paper slice-orig <paper_id> [--spec <yaml|json>] [--fig <fig_id>] [--image <path>] [--auto-split] [--labels A B C ...] [--trim-whitespace] [--json]`，把原图 panel 固化到 `review/orig_panels/<fig>/<panel>.png` 并写 SHA-256 `crop_manifest.json`；Stage 6 接触表直接复用该清单，禁止每次临时手裁导致 1:1 对比漂移。
+3. **Stage 6 批量前 5-Prototype Calibration Sheet + `src/figures/primitives.R`**：先用统一几何原语库锁定散点、热图格、空间卡、箱线/小提琴与描边/字号令牌，绘制并验收 1 张校准样张；校准未过不得批量渲染 2 张以上目标图。
+4. **Gate 3/T3 Blocking 与 Tooling-Only 严格分流 + 小批量 macro-first**：Blocking 只包括最终 PDF/统计真实性/视觉保真/隐私或 PII；接触表边角、裁切元数据等工具性瑕疵不得把已通过最终图回滚。T3 每批 `<=2–3` 张图，先看 1:1 宏观并排图与机器 `visual-gate` JSON，再进入 D1–D6 人工六维复核。
+5. **Gate 1 逐图可复刻率披露**：`plan.md` Section 4 逐图填 `replicated_panels / total_panels`；凡 `replicated < total` 的客观外部缺口，必须在行内 `layout_note` 或决策节显式声明紧凑排版/单卡比例/原生比例/缺口重排，严禁静默删 panel 或留白洞。
+
 ## 二、模板槽位、Schema v2 面板清单与方法清单契约
 
 1. **真实数据 `example/` 与 Output Slot 3 条门禁**：
