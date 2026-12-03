@@ -47,6 +47,9 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
      3. **光学字号/画布比例守恒（铁律 7B）**：字号、粗斜体字重、线宽与表文/留白占比必须按 `画布物理宽 / 标准出版页宽 (~7.2 in)` 等比换算，动笔前解剖卡扩至 **8 维**（新增 `typography_optical_scale` 与 `spatial_proportion_anchors`），杜绝大画布配 6–8 pt 蚂蚁字与空旷白洞；
      4. **QA 反向纪律与双尺度验收**：严禁 QA 再要求往图面塞多余灰白字，反之成品图面见多余灰白字或在 100% 整图阅读比例下字号/比例/落位明显失衡，一律直接判 `D4/D6 fail` 打回。
    - **11 维解剖卡新增 `surface_and_background_layers`**：`panel_spec.yaml` 动笔前解剖卡在既有 10 维基础上补齐第 11 维 `surface_and_background_layers`，强制逐格核查并按 L2 1:1 复原原刊面板背景渐变（如三元图三色背景渐变）、区域底纹与软阴影层次，纳入 D1/D3 视觉审查。
+   - **12 维解剖卡新增 `primitive_geometry_scale`、单卡长宽比守恒与空间朝向校验**：
+     1. 动笔前解剖卡扩至 **12 维**，新增 `primitive_geometry_scale`：大画布下散点直径/描边/回归线宽、热图显式 `cell_w × cell_h` 单格长宽比（偏离原刊 `<= ±15%`）、环图/饼图/雷达 `78%–88%` 占空比与径向标尺均须按 400-DPI 实测锁死，且同篇同类图在 `theme_tokens.R` 锁定跨图统一尺寸令牌；
+     2. 多卡图部分外部缺口下须保持每张单卡与内部子图原始长宽比（`<= ±15%`）并紧凑排版压缩整行外部缺口（严禁留大块空白占位框），空转/Visium 切片动笔前须对照 400-DPI 原刊校验 0°/90°/翻转组织朝向（`spatial_orientation_parity`），上述三项全部纳入 T3 `D2/D4` 一票否决红线。
    - **模板复用「骨架优先 + 皮肤 100% 随原刊」**：动笔前先用 `rwiki find` / `rwiki use` 复用成熟 `gold` 模板的原生包调用与防踩坑工程骨架，但配色、框线、网格、字体与图例四维形态（尺度/长宽比/方位/内部排布）等表层皮肤必须 100% 服从当前论文 400-DPI 原刊真值；遇新图型、新复合拓扑或迥异画风坚决按原刊 1:1 独立新写，并于 Stage 7 提炼为 `craft_tier: gold` 变体反哺扩库。
 6. **以图定数硬契约（`01_analysis/panel_data_contract.yaml`）与 `T2-Panel-Readiness` 存在性门禁**：Gate 1 获批后、Stage 5 计算与 `.rds` 瘦身前，须逐图逐字母 Panel 落盘 `01_analysis/panel_data_contract.yaml`，锁定点名基因（`required_genes`）、精确通路名（`required_pathways`）、点名 TF/调控子（先查库覆盖度，必要时扩至 `DoRothEA A–E` / `CollecTRI`）与临床元数据列（`required_tfs_or_meta`）及 `export_object_and_cols`，严禁瘦身硬切误删；计算验收前须自动化执行 `T2-Panel-Readiness` 校验，确保全部内部可算项 100% 存在于 `data_small/`，漏算或误删一律在 Stage 5 拦截补算。
 7. **缺口两级分流红线**：内部可算缺口（漏算通路、瘦身误删基因、TF 库范围过窄等）必回 Stage 5 补算真实数据，严禁在图面画灰框敷衍；仅客观外部不可得缺口（登录门控库、原始公开元数据确无该字段、湿实验/临床影像）才允许诚实排除，且优先紧凑重构排版并在伴随 `runs/<fig>_notes.md` 透明披露。
