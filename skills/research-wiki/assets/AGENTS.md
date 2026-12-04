@@ -22,7 +22,7 @@
 
 ## 状态、验证与门禁口径
 
-- **状态与可执行分离**：`template`、`method`（及历史 `recipe`）状态为 `draft` / `ready` / `archived`，`ready` 仅表示作者确认；**能否执行只看当前版本收据**——模板看 `verify/` 回放收据（Windows R 4.5.0 `rlang` 退出崩溃但成图完整落盘须如实记录，禁伪造 `exit_code: 0`），分析方法逐分支看 `rwiki verify-method <method_id> --impl <impl_id> [--require-params-used]` 签发的 `verification/<impl_id>.json`（无机器绝对盘符路径，绑定 `runtime.json` 闭包 SHA256）。缺收据不得声称已验证可运行。
+- **状态与可执行分离**：`template`、`method`（及历史 `recipe`）状态为 `draft` / `ready` / `archived`，`ready` 仅表示作者确认；**能否执行只看当前版本收据**——模板看 `verify/` 回放收据（Windows R 4.5.0 `rlang` 退出崩溃但成图完整落盘须如实记录，禁伪造 `exit_code: 0`），分析方法逐分支看 `rwiki verify-method <method_id> --impl <impl_id> [--require-params-used] [--check-determinism]` 签发的 `verification/<impl_id>.json`（无机器绝对盘符路径，绑定 `runtime.json` 闭包 SHA256）。缺收据不得声称已验证可运行。
 - **槽位与拓扑硬门禁（由 `rwiki lint` 强拦）**：
   - 同一 `(primary_method, chart_types[0])` 输出槽位允许多套顶刊风格并存，同一 `analysis` 方法允许多模态/多语言 `implementations[]` 并存；单成员禁孤立标 `variant`，多成员须有且仅有 1 个 `default` 并齐备元数据与主标签对齐（细则以 `rwiki lint` 报错及 `references/method-families.md` 为准）。
   - 单 panel 约束：每个 `templates/<slug>/` 对应一个逻辑 panel，严禁整篇论文多 Panel 拼图直接做单模板。
@@ -82,7 +82,7 @@
 | `sources-and-recipes.md` | 来源登记、适配器、L0/历史配方运行器、收据、`use` 副本、装包审批、`restore`、待办 |
 | `input-binding.md` / `adaptive-sizing.md` | 列映射 `bindings`、长宽整理、模板组数与尺寸适配 |
 | `minimal-runtime.md` / `code-assets.md` | `runtime.json`、独立性证据、R 模块封装、原生代码与网页查看 |
-| `method-families.md` / `knowledge-linking.md` | 方法家族、多实现槽位、验证收据、`figure_relations` 与画风槽位 |
+| `method-families.md` / `method-curation-checklist.md` / `knowledge-linking.md` | 方法家族、多实现槽位、派审前 8 项负面反例必测矩阵、验证收据、`figure_relations` 与画风槽位 |
 | `project-reuse.md` / `project-state.md` | 课题选型适配、本地 `_project` 状态层、`lessons` 评审与恢复 |
 | `llm-wiki-mode.md` / `github-workflow.md` | LLM Wiki 三层与网页删除/Obsidian；GitHub Flow、风险档与 CI 跳过范围 |
 | `paper-workflow.md` | 文献复刻 8 阶段状态机与 Gate 1–4 门禁（`rwiki paper`）；Agent 课题只读路由（`rwiki flow route`） |

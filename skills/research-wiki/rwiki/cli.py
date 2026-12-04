@@ -133,7 +133,9 @@ def parser() -> argparse.ArgumentParser:
     verify_method_cmd.add_argument("--impl", dest="impl_id", required=True, help="实现分支 id")
     verify_method_cmd.add_argument("--timeout", type=int, default=600)
     verify_method_cmd.add_argument("--require-params-used", action="store_true",
-                                   help="要求非空合法 params_used 收据（含 version 与 estimator 且无本机绝对路径）")
+                                   help="要求非空合法 params_used 收据（含 version 与 estimator、无绝对路径且含真实数据/图产物）")
+    verify_method_cmd.add_argument("--check-determinism", action="store_true",
+                                   help="连续两遍隔离运行（切换 PYTHONHASHSEED 与 locale）校验输出产物 SHA256 逐字节一致")
     verify_method_cmd.add_argument("--json", action="store_true")
     commands.add_parser("mark-ready", help="作者确认；多个 id 时先全部核对，任一不通过则全部不改").add_argument(
         "entry_ids", nargs="+")
@@ -1077,7 +1079,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "verify-method":
             from .method_verify import verify_method
             _print(verify_method(config, args.method_id, args.impl_id, timeout=args.timeout,
-                                 require_params_used=args.require_params_used))
+                                 require_params_used=args.require_params_used,
+                                 check_determinism=args.check_determinism))
         elif args.command == "render-layout":
             render_layout(config, args.entry_id, args.data, args.out, args.style)
         elif args.command == "mark-ready":

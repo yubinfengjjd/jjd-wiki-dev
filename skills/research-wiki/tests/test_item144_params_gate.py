@@ -143,7 +143,8 @@ def test_verify_method_params_used_json_and_checks_fallback(tmp_path: Path, caps
         "impl-a",
         _verify_script(
             "{'scope': 'params_used.json happy path', 'checks': ['ok=true']}",
-            f"(a.out / 'params_used.json').write_text(json.dumps({params_obj!r}), encoding='utf-8')",
+            f"(a.out / 'params_used.json').write_text(json.dumps({params_obj!r}), encoding='utf-8')\n"
+            "(a.out / 'result.csv').write_text('id,val\\n1,2.5\\n', encoding='utf-8')",
         ),
     )
     rc = cli_main(["--config", str(cfg_path), "verify-method", "m-json", "--impl", "impl-a", "--require-params-used"])
@@ -167,7 +168,12 @@ def test_verify_method_params_used_json_and_checks_fallback(tmp_path: Path, caps
         "checks": ["ok=true"],
         "params_used": {"python_version": "3.12.0", "estimator_scope": "within_slice"},
     }
-    asset2 = _seed_method(cfg, "m-fallback", "impl-b", _verify_script(repr(fallback_checks)))
+    asset2 = _seed_method(
+        cfg,
+        "m-fallback",
+        "impl-b",
+        _verify_script(repr(fallback_checks), "(a.out / 'table.csv').write_text('k,v\\na,1\\n', encoding='utf-8')"),
+    )
     rc2 = cli_main(["--config", str(cfg_path), "verify-method", "m-fallback", "--impl", "impl-b", "--require-params-used"])
     assert rc2 == 0
     out2 = json.loads(capsys.readouterr().out)

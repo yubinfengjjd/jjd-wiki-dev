@@ -70,7 +70,7 @@ description: Use when the author gives a WeChat post, link, DOI, PMID, or paper 
    - `reuse_identical` 仅用于图元、多轨构图与画风完全一致的面板（须填非空 `disposition_note`；`>= 20` 计算面板且复用率 `> 80%` 触发 `WARN` 复核）；复合多轨图或显著顶刊画风差异须建 `paper_variant` 模板；强论文特异单次图记 `paper_specific_only`（`template_id: null` + `disposition_note`）。
 2. **双清单与面板收据（Gate 4 `mark-ready` 前置）**：
    - 在 `methods/<workflow-id>/` 下交付 `schema_version: 2` 的 `panel-manifest.yaml`、`code/panels/` 独立脚本、`panel-receipts.json` 及 `method-manifest.yaml`（`steps[]` 含 `method_impl` / `reuse_impl` / `paper_specific_only`）。
-   - 分析方法新增分支须遵守多实现槽位规则（单分支 `default`，多分支唯一 `default` + 其余 `variant` + 非空 `modality`/`language`），并通过 `rwiki verify-method <method_id> --impl <impl_id>` 生成脱敏收据。
+   - 分析方法新增分支须遵守多实现槽位规则（单分支 `default`，多分支唯一 `default` + 其余 `variant` + 非空 `modality`/`language`），派审前按 `research-wiki/references/method-curation-checklist.md` 完成 8 项负面反例必测矩阵并通过 `rwiki verify-method <method_id> --impl <impl_id> --require-params-used` 生成脱敏收据。
 
 ## 三、双份目录结构与五阶段执行流
 

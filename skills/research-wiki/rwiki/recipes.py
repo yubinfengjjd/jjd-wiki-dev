@@ -345,7 +345,7 @@ def check_stub(names: list[str]) -> str:
 
 def _r_env(config: Config) -> dict:
     libs = [str(path) for path in config.r_libs if path.is_dir()]
-    env = {**os.environ, "LANGUAGE": "en", "R_LIBS": os.pathsep.join(libs)}
+    env = {**os.environ, "LANGUAGE": "en", "LC_COLLATE": "C", "R_LIBS": os.pathsep.join(libs)}
     if config.work_root:
         empty = config.work_root / "empty-r-user-lib"
         empty.mkdir(parents=True, exist_ok=True)

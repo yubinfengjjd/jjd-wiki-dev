@@ -243,6 +243,7 @@ def verify_method(
     *,
     timeout: int = 600,
     require_params_used: bool = False,
+    check_determinism: bool = False,
 ) -> dict[str, Any]:
     """Execute `example/verify_<impl_id>.{py,R}` and write `verification/<impl_id>.json`."""
     if not isinstance(method_id, str) or not _SAFE_ID.fullmatch(method_id):
@@ -305,14 +306,32 @@ def verify_method(
     driver_sha256_before = _sha256_file(script_path)
     file_hashes_before = _snapshot_closure_hashes(asset, config.wiki_root, closure_rel_paths)
 
-    with tempfile.TemporaryDirectory(prefix=f"rwiki-verify-{impl_id}-") as tmp_dir_str:
-        tmp_out = Path(tmp_dir_str)
-        if runtime_lang == "Python":
+    if runtime_lang == "Python":
+        command_base = [str(config.python_exe), "-X", "utf8", str(script_path.resolve())]
+        command_template = (
+            f"<PYTHON> -X utf8 example/{script_path.name} "
+            "--code code --example example --out <TMP_OUT>"
+        )
+        env = {**os.environ, "PYTHONUTF8": "1"}
+    else:
+        from .recipes import _r_env
+
+        command_base = [str(config.rscript_exe), "--vanilla", str(script_path.resolve())]
+        command_template = (
+            f"<RSCRIPT> --vanilla example/{script_path.name} "
+            "--code code --example example --out <TMP_OUT>"
+        )
+        env = _r_env(config)
+
+    def _run_once(run_env: dict[str, str]) -> tuple[list[str], str, dict[str, Any], dict[str, Any], dict[str, str]]:
+        with tempfile.TemporaryDirectory(prefix=f"rwiki-verify-{impl_id}-") as tmp_dir_str:
+            tmp_root = Path(tmp_dir_str)
+            tmp_out = tmp_root / "out"
+            tmp_work = tmp_root / "work"
+            tmp_out.mkdir()
+            tmp_work.mkdir()
             command = [
-                str(config.python_exe),
-                "-X",
-                "utf8",
-                str(script_path.resolve()),
+                *command_base,
                 "--code",
                 str(code_dir.resolve()),
                 "--example",
@@ -320,85 +339,96 @@ def verify_method(
                 "--out",
                 str(tmp_out.resolve()),
             ]
-            command_template = (
-                f"<PYTHON> -X utf8 example/{script_path.name} "
-                "--code code --example example --out <TMP_OUT>"
-            )
-            env = {**os.environ, "PYTHONUTF8": "1"}
-        else:
-            from .recipes import _r_env
+            try:
+                proc = subprocess.run(
+                    command,
+                    cwd=tmp_work,
+                    capture_output=True,
+                    text=True,
+                    env=run_env,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    shell=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise WikiError(f"验证脚本超过 {timeout} 秒未结束: example/{script_path.name}") from exc
+            except OSError as exc:
+                raise WikiError(f"启动验证脚本失败: {exc}") from exc
 
-            command = [
-                str(config.rscript_exe),
-                "--vanilla",
-                str(script_path.resolve()),
-                "--code",
-                str(code_dir.resolve()),
-                "--example",
-                str(example_dir.resolve()),
-                "--out",
-                str(tmp_out.resolve()),
-            ]
-            command_template = (
-                f"<RSCRIPT> --vanilla example/{script_path.name} "
-                "--code code --example example --out <TMP_OUT>"
-            )
-            env = _r_env(config)
+            if proc.returncode != 0:
+                stderr_tail = "\n".join(proc.stderr.splitlines()[-20:])
+                stdout_tail = "\n".join(proc.stdout.splitlines()[-10:])
+                detail = stderr_tail or stdout_tail or "(无输出)"
+                raise WikiError(
+                    f"验证脚本执行失败（退出码 {proc.returncode}）: example/{script_path.name}\n{detail}"
+                )
 
-        try:
-            proc = subprocess.run(
-                command,
-                cwd=asset,
-                capture_output=True,
-                text=True,
-                env=env,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                shell=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise WikiError(f"验证脚本超过 {timeout} 秒未结束: example/{script_path.name}") from exc
-        except OSError as exc:
-            raise WikiError(f"启动验证脚本失败: {exc}") from exc
+            checks_file = tmp_out / "checks.json"
+            if not os.path.lexists(checks_file):
+                raise WikiError(f"验证脚本未生成必需的 checks.json: example/{script_path.name}")
+            _assert_no_reparse_in_chain(checks_file, tmp_out, "checks.json")
+            if not confined(checks_file, tmp_out, tmp_out) or not checks_file.is_file():
+                raise WikiError("checks.json 必须为输出目录内的常规文件")
+            try:
+                checks_payload = json.loads(checks_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise WikiError(f"checks.json 解析失败: {exc}") from exc
+            if not isinstance(checks_payload, dict):
+                raise WikiError("checks.json 必须为 JSON 对象")
+            raw_checks = checks_payload.get("checks")
+            raw_scope = checks_payload.get("scope")
+            if (
+                not isinstance(raw_checks, list)
+                or not raw_checks
+                or any(not isinstance(item, str) or not item.strip() for item in raw_checks)
+            ):
+                raise WikiError("checks.json 必须包含非空字符串列表 checks")
+            if not isinstance(raw_scope, str) or not raw_scope.strip():
+                raise WikiError("checks.json 必须包含非空字符串 scope")
 
-        if proc.returncode != 0:
-            stderr_tail = "\n".join(proc.stderr.splitlines()[-20:])
-            stdout_tail = "\n".join(proc.stdout.splitlines()[-10:])
-            detail = stderr_tail or stdout_tail or "(无输出)"
+            run_checks = [_sanitize_text(item.strip()) for item in raw_checks]
+            run_scope = _sanitize_text(raw_scope.strip())
+            run_child_env = checks_payload.get("environment") if isinstance(checks_payload.get("environment"), dict) else {}
+            run_params_audit = _inspect_params_used(tmp_out, checks_payload)
+
+            run_output_hashes: dict[str, str] = {}
+            for out_entry in sorted(tmp_out.rglob("*")):
+                if _is_reparse(out_entry):
+                    raise WikiError(f"输出目录禁止包含符号链接或目录联接: {out_entry.name}")
+                if out_entry.is_file():
+                    _assert_no_reparse_in_chain(out_entry, tmp_out, out_entry.name)
+                    if not confined(out_entry, tmp_out, tmp_out):
+                        raise WikiError(f"输出产物越界: {out_entry.name}")
+                    rel = _validate_output_rel(out_entry.relative_to(tmp_out).as_posix())
+                    run_output_hashes[rel] = _sha256_file(out_entry)
+            return run_checks, run_scope, run_child_env, run_params_audit, run_output_hashes
+
+    if check_determinism:
+        env_p1 = {**env, "PYTHONHASHSEED": "1", "LC_ALL": "C", "LC_COLLATE": "C"}
+        env_p2 = {**env, "PYTHONHASHSEED": "98765"}
+        for loc_key in ("LC_ALL", "LC_COLLATE"):
+            if loc_key in os.environ:
+                env_p2[loc_key] = os.environ[loc_key]
+            else:
+                env_p2.pop(loc_key, None)
+        checks, scope, child_env, params_audit, output_hashes = _run_once(env_p1)
+        _, _, _, _, output_hashes_2 = _run_once(env_p2)
+        drifted = sorted(
+            fname for fname in (set(output_hashes) | set(output_hashes_2))
+            if output_hashes.get(fname) != output_hashes_2.get(fname)
+        )
+        if drifted:
             raise WikiError(
-                f"验证脚本执行失败（退出码 {proc.returncode}）: example/{script_path.name}\n{detail}"
+                f"--check-determinism 两次隔离运行产物不一致（{method_id}/{impl_id}），漂移文件: {', '.join(drifted)}"
             )
+    else:
+        checks, scope, child_env, params_audit, output_hashes = _run_once(env)
 
-        checks_file = tmp_out / "checks.json"
-        if not os.path.lexists(checks_file):
-            raise WikiError(f"验证脚本未生成必需的 checks.json: example/{script_path.name}")
-        _assert_no_reparse_in_chain(checks_file, tmp_out, "checks.json")
-        if not confined(checks_file, tmp_out, tmp_out) or not checks_file.is_file():
-            raise WikiError("checks.json 必须为输出目录内的常规文件")
-        try:
-            checks_payload = json.loads(checks_file.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise WikiError(f"checks.json 解析失败: {exc}") from exc
-        if not isinstance(checks_payload, dict):
-            raise WikiError("checks.json 必须为 JSON 对象")
-        raw_checks = checks_payload.get("checks")
-        raw_scope = checks_payload.get("scope")
-        if (
-            not isinstance(raw_checks, list)
-            or not raw_checks
-            or any(not isinstance(item, str) or not item.strip() for item in raw_checks)
-        ):
-            raise WikiError("checks.json 必须包含非空字符串列表 checks")
-        if not isinstance(raw_scope, str) or not raw_scope.strip():
-            raise WikiError("checks.json 必须包含非空字符串 scope")
-
-        checks = [_sanitize_text(item.strip()) for item in raw_checks]
-        scope = _sanitize_text(raw_scope.strip())
-        child_env = checks_payload.get("environment") if isinstance(checks_payload.get("environment"), dict) else {}
-        params_audit = _inspect_params_used(tmp_out, checks_payload)
-        if require_params_used and not params_audit["params_used_verified"]:
-            missing = []
+    if require_params_used:
+        real_outputs = [k for k in output_hashes if k not in ("checks.json", "params_used.json")]
+        missing = []
+        if not params_audit["params_used_verified"]:
             if params_audit.get("params_used_error"):
                 missing.append(params_audit["params_used_error"])
             elif params_audit["params_used_source"] is None:
@@ -407,18 +437,10 @@ def verify_method(
                 missing.append("缺少非空 version 字段")
             if not params_audit["has_estimator_field"]:
                 missing.append("缺少非空 estimator/estimator_scope 字段")
+        if not real_outputs:
+            missing.append("缺少至少 1 份真实数据或图表产物文件（仅产出 checks.json/params_used.json）")
+        if missing:
             raise WikiError(f"--require-params-used 校验失败（{method_id}/{impl_id}）: " + "；".join(missing))
-
-        output_hashes: dict[str, str] = {}
-        for out_entry in sorted(tmp_out.rglob("*")):
-            if _is_reparse(out_entry):
-                raise WikiError(f"输出目录禁止包含符号链接或目录联接: {out_entry.name}")
-            if out_entry.is_file():
-                _assert_no_reparse_in_chain(out_entry, tmp_out, out_entry.name)
-                if not confined(out_entry, tmp_out, tmp_out):
-                    raise WikiError(f"输出产物越界: {out_entry.name}")
-                rel = _validate_output_rel(out_entry.relative_to(tmp_out).as_posix())
-                output_hashes[rel] = _sha256_file(out_entry)
 
     # Re-verify driver & closure hashes AFTER execution to guarantee no concurrent tampering.
     _assert_no_reparse_in_chain(script_path, asset, f"example/{script_path.name}")
