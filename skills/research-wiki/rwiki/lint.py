@@ -1,6 +1,6 @@
 import re
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .aliases import DIR_TO_TYPE, alias_errors, resolve_page_ref
 from .catalog import (
@@ -250,29 +250,35 @@ def _method_impl_slot_errors(meta: dict) -> list[str]:
 def _method_tier2_warnings(path: Path, meta: dict) -> list[str]:
     """Tier-2 warnings on active analysis methods: orphan code, missing verify driver or params_used receipt."""
     asset, warnings = path.with_suffix(""), []
-    impls = [it for it in (meta.get("implementations") or []) if isinstance(it, dict)]
+    raw_impls = meta.get("implementations")
+    impls = [it for it in raw_impls if isinstance(it, dict)] if isinstance(raw_impls, list) else []
     raw_refs: list[str] = []
     for it in impls:
         ep = str(it.get("entrypoint") or "").strip()
         if ep and not ep.startswith("external:"):
             raw_refs.append(ep.partition(":")[0])
-        raw_refs.extend(f for f in (it.get("files") or []) if isinstance(f, str))
+        it_files = it.get("files")
+        if isinstance(it_files, (list, tuple)):
+            raw_refs.extend(f for f in it_files if isinstance(f, str))
     raw_code = meta.get("code")
     for entry in (raw_code if isinstance(raw_code, list) else [raw_code] if isinstance(raw_code, str) else []):
         if isinstance(entry, str) and entry.strip():
-            norm = entry.strip().replace("\\", "/")
+            norm = PurePosixPath(entry.strip().replace("\\", "/")).as_posix()
             raw_refs.extend((norm, norm if norm.startswith("code/") else f"code/{norm}"))
     if (asset / "runtime.json").is_file():
         try:
             rt = read_json(asset / "runtime.json")
-            for ri in (rt.get("implementations") or []) if isinstance(rt, dict) else []:
+            rt_impls = rt.get("implementations") if isinstance(rt, dict) else None
+            for ri in rt_impls if isinstance(rt_impls, list) else []:
                 if isinstance(ri, dict):
                     if ri.get("entry_kind") != "external_program" and isinstance(ri.get("entry"), str):
                         raw_refs.append(ri["entry"])
-                    raw_refs.extend(f for f in (ri.get("files") or []) if isinstance(f, str))
+                    ri_files = ri.get("files")
+                    if isinstance(ri_files, (list, tuple)):
+                        raw_refs.extend(f for f in ri_files if isinstance(f, str))
         except (WikiError, OSError, ValueError):
             pass
-    registered = {r.strip().replace("\\", "/") for r in raw_refs if r.strip()}
+    registered = {PurePosixPath(r.strip().replace("\\", "/")).as_posix() for r in raw_refs if r.strip()}
     if (asset / "code").is_dir():
         for src in sorted((asset / "code").rglob("*")):
             if src.is_file() and "__pycache__" not in src.parts and src.suffix.lower() in (".r", ".py"):

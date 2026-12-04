@@ -133,7 +133,8 @@ def test_verify_method_params_used_json_and_checks_fallback(tmp_path: Path, caps
         "package_versions": {"numpy": "1.26.4", "Seurat": "5.1.0"},
         "estimator": "ols_hc3",
         "repo_url": "https://github.com/org/repo",
-        "ratio": "10/20",
+        "ratio": "1/2",
+        "pair": "a/b",
         "seed": 42,
     }
     asset1 = _seed_method(
@@ -150,7 +151,7 @@ def test_verify_method_params_used_json_and_checks_fallback(tmp_path: Path, caps
     out = json.loads(capsys.readouterr().out)
     assert out["params_used_verified"] is True
     assert out["params_used_source"] == "params_used.json"
-    assert out["params_used_keys"] == ["estimator", "package_versions", "ratio", "repo_url", "seed"]
+    assert out["params_used_keys"] == ["estimator", "package_versions", "pair", "ratio", "repo_url", "seed"]
     assert out["has_version_field"] is True
     assert out["has_estimator_field"] is True
     assert out["params_used_has_abs_path"] is False
@@ -200,8 +201,33 @@ def test_verify_method_params_used_json_and_checks_fallback(tmp_path: Path, caps
             "本机绝对路径",
         ),
         (
+            "unix_data_abs_path",
+            "(a.out / 'params_used.json').write_text(json.dumps({'r_version': '4.5.0', 'estimator': 'x', 'in': '/data/study/counts.csv'}), encoding='utf-8')",
+            "本机绝对路径",
+        ),
+        (
+            "unix_usr_abs_path",
+            "(a.out / 'params_used.json').write_text(json.dumps({'r_version': '4.5.0', 'estimator': 'x', 'bin': ['/usr/local/bin/Rscript']}), encoding='utf-8')",
+            "本机绝对路径",
+        ),
+        (
+            "unc_slash_abs_path",
+            "(a.out / 'params_used.json').write_text(json.dumps({'r_version': '4.5.0', 'estimator': 'x', 'unc': '//server/share/counts.csv'}), encoding='utf-8')",
+            "本机绝对路径",
+        ),
+        (
+            "json_key_abs_path",
+            "(a.out / 'params_used.json').write_text(json.dumps({'r_version': '4.5.0', 'estimator': 'x', 'nested': {'//server/share/counts.csv': 1, '/data/study/counts.csv': 2}}), encoding='utf-8')",
+            "本机绝对路径",
+        ),
+        (
             "missing_version",
             "(a.out / 'params_used.json').write_text(json.dumps({'seed': 1, 'estimator': 'ols', 'package_versions': {}}), encoding='utf-8')",
+            "version",
+        ),
+        (
+            "conversion_false_version",
+            "(a.out / 'params_used.json').write_text(json.dumps({'conversion': 'log-CPM', 'inversion': 'none', 'estimator': 'ols'}), encoding='utf-8')",
             "version",
         ),
         (
@@ -222,28 +248,60 @@ def test_verify_method_require_params_used_blocks_invalid_cases(
         "impl-neg",
         _verify_script("{'scope': 'neg case', 'checks': ['ok=true']}", params_write),
     )
+    receipt_path = asset / "verification/impl-neg.json"
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    sentinel_bytes = b'{\n  "schema_version": 1,\n  "state": "sentinel_prior_receipt"\n}\n'
+    receipt_path.write_bytes(sentinel_bytes)
+
     rc = cli_main(["--config", str(cfg_path), "verify-method", mid, "--impl", "impl-neg", "--require-params-used"])
     captured = capsys.readouterr()
     assert rc == 1
     assert expect_substr in captured.err
-    assert not (asset / "verification/impl-neg.json").exists(), "Failed --require-params-used must not write passed receipt"
+    assert receipt_path.read_bytes() == sentinel_bytes, "Failed --require-params-used must preserve prior receipt byte-for-byte"
 
-    # Without --require-params-used (default legacy mode), verification succeeds and records audit fields safely
+    # Without --require-params-used (default legacy mode), verification succeeds and records params_used_verified=False
     res = verify_method(cfg, mid, "impl-neg", require_params_used=False)
     assert res["state"] == "verified"
-    raw_receipt = (asset / "verification/impl-neg.json").read_text(encoding="utf-8")
+    assert res["params_used_verified"] is False
+    raw_receipt = receipt_path.read_text(encoding="utf-8")
     assert ABS_RE.search(raw_receipt) is None
+    assert "//server/share" not in raw_receipt
     if "abs_path" in case_id:
         assert res["params_used_has_abs_path"] is True
-        assert res["params_used_verified"] is False
-    elif case_id in ("missing", "empty_dict", "non_dict", "bad_json"):
-        assert res["params_used_verified"] is False
-    elif case_id == "missing_version":
-        assert res["params_used_verified"] is True
+    elif case_id in ("missing_version", "conversion_false_version"):
         assert res["has_version_field"] is False
+        assert res["has_estimator_field"] is True
     elif case_id == "missing_estimator":
-        assert res["params_used_verified"] is True
+        assert res["has_version_field"] is True
         assert res["has_estimator_field"] is False
+
+
+def test_default_mode_incomplete_params_sets_verified_false_and_triggers_lint(tmp_path: Path):
+    cfg, _ = _make_wiki(tmp_path)
+    cases = [
+        ("m-empty-ver", "impl-ev", {"r_version": "", "estimator": "ols"}),
+        ("m-no-est", "impl-ne", {"r_version": "4.5"}),
+    ]
+    for mid, iid, payload in cases:
+        asset = _seed_method(
+            cfg,
+            mid,
+            iid,
+            _verify_script(
+                "{'scope': 'default mode incomplete params', 'checks': ['ok=true']}",
+                f"(a.out / 'params_used.json').write_text(json.dumps({payload!r}), encoding='utf-8')",
+            ),
+        )
+        res = verify_method(cfg, mid, iid, require_params_used=False)
+        assert res["state"] == "verified"
+        assert res["params_used_verified"] is False
+        rec = json.loads((asset / f"verification/{iid}.json").read_text(encoding="utf-8"))
+        assert rec["state"] == "passed"
+        assert rec["params_used_verified"] is False
+
+    diags = lint(cfg)
+    assert any("methods/m-empty-ver.md" in d and "params_used_verified=true" in d for d in diags)
+    assert any("methods/m-no-est.md" in d and "params_used_verified=true" in d for d in diags)
 
 
 # ------------------------------------------------------------------ Module B: lint.py tier-2 warnings
@@ -475,3 +533,148 @@ def test_lint_tier2_warnings_precision_and_workflow_exclusion(tmp_path: Path, ca
     # lint --ci remains non-blocking (exit 0)
     assert cli_main(["--config", str(cfg_path), "lint", "--ci"]) == 0
     assert "OK" in capsys.readouterr().out
+
+
+def test_lint_nonlist_files_does_not_crash_and_continues(tmp_path: Path, capsys):
+    cfg, cfg_path = _make_wiki(tmp_path)
+    # Method A has non-list YAML `files: 1` on implementation and runtime.json
+    a_dir = cfg.wiki_root / "methods/a-nonlist"
+    (a_dir / "code").mkdir(parents=True, exist_ok=True)
+    (a_dir / "code/algo.py").write_text("def run(x): return x\n", encoding="utf-8")
+    (a_dir / "runtime.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "kind": "method",
+                "id": "a-nonlist",
+                "implementations": [{"id": "impl-a", "entry": "code/algo.py", "files": 1}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_page(
+        cfg.wiki_root / "methods/a-nonlist.md",
+        {
+            "type": "method",
+            "id": "a-nonlist",
+            "title": "非列表字段方法",
+            "status": "draft",
+            "method_kind": "analysis",
+            "purposes": ["注释与参考映射"],
+            "tags": ["single-cell"],
+            "inputs": [],
+            "outputs": [],
+            "source": {"kind": "written"},
+            "license": "MIT",
+            "cite": ["Test 2026"],
+            "favorite": False,
+            "summary": "测试非列表 files。",
+            "data_contract": {"input": "counts", "output": "table"},
+            "implementations": [
+                {
+                    "id": "impl-a",
+                    "title": "实现 A",
+                    "language": "Python",
+                    "impl_tier": "default",
+                    "modality": "scRNA-seq",
+                    "entrypoint": "code/algo.py:run",
+                    "dependencies": [],
+                    "files": 1,
+                }
+            ],
+        },
+        "# 非列表字段方法\n\n<!-- facts:start -->\n<!-- facts:end -->\n\n<!-- user:start -->\n<!-- user:end -->\n",
+    )
+    # Method B follows alphabetically and has a real orphan file — lint MUST continue and detect it
+    b_dir = cfg.wiki_root / "methods/z-followup"
+    (b_dir / "code").mkdir(parents=True, exist_ok=True)
+    (b_dir / "code/main.py").write_text("def run(x): return x\n", encoding="utf-8")
+    (b_dir / "code/orphan_after.py").write_text("# orphan\n", encoding="utf-8")
+    write_page(
+        cfg.wiki_root / "methods/z-followup.md",
+        {
+            "type": "method",
+            "id": "z-followup",
+            "title": "后续方法",
+            "status": "draft",
+            "method_kind": "analysis",
+            "purposes": ["注释与参考映射"],
+            "tags": ["single-cell"],
+            "inputs": [],
+            "outputs": [],
+            "source": {"kind": "written"},
+            "license": "MIT",
+            "cite": ["Test 2026"],
+            "favorite": False,
+            "summary": "后续检测。",
+            "data_contract": {"input": "counts", "output": "table"},
+            "implementations": [
+                {
+                    "id": "impl-z",
+                    "title": "实现 Z",
+                    "language": "Python",
+                    "impl_tier": "default",
+                    "modality": "scRNA-seq",
+                    "entrypoint": "code/main.py:run",
+                    "dependencies": [],
+                }
+            ],
+        },
+        "# 后续方法\n\n<!-- facts:start -->\n<!-- facts:end -->\n\n<!-- user:start -->\n<!-- user:end -->\n",
+    )
+
+    rc = cli_main(["--config", str(cfg_path), "lint", "--ci"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "methods/z-followup.md" in out and "code/orphan_after.py" in out
+
+
+def test_lint_normalizes_dot_slash_code_paths(tmp_path: Path):
+    cfg, _ = _make_wiki(tmp_path)
+    mid = "nested-paths"
+    asset = cfg.wiki_root / f"methods/{mid}"
+    (asset / "code/nested").mkdir(parents=True, exist_ok=True)
+    (asset / "example").mkdir(parents=True, exist_ok=True)
+    (asset / "code/main.py").write_text("def run(x): return x\n", encoding="utf-8")
+    (asset / "code/nested/helper.py").write_text("# declared with ./code/\n", encoding="utf-8")
+    (asset / "code/nested/helper2.py").write_text("# declared with code/\n", encoding="utf-8")
+    (asset / "code/nested/real_orphan.py").write_text("# unregistered\n", encoding="utf-8")
+    (asset / "example/verify_impl-n.py").write_text("print('ok')\n", encoding="utf-8")
+    write_page(
+        cfg.wiki_root / f"methods/{mid}.md",
+        {
+            "type": "method",
+            "id": mid,
+            "title": "嵌套路径规范化",
+            "status": "draft",
+            "method_kind": "analysis",
+            "purposes": ["注释与参考映射"],
+            "tags": ["single-cell"],
+            "inputs": [],
+            "outputs": [],
+            "source": {"kind": "written"},
+            "license": "MIT",
+            "cite": ["Test 2026"],
+            "favorite": False,
+            "summary": "验证 ./code 规范化。",
+            "data_contract": {"input": "counts", "output": "table"},
+            "code": ["./code/nested/helper.py", "code/nested/helper2.py"],
+            "implementations": [
+                {
+                    "id": "impl-n",
+                    "title": "嵌套实现",
+                    "language": "Python",
+                    "impl_tier": "default",
+                    "modality": "scRNA-seq",
+                    "entrypoint": "code/main.py:run",
+                    "dependencies": [],
+                    "files": ["./code/nested/helper.py"],
+                }
+            ],
+        },
+        "# 嵌套路径规范化\n\n<!-- facts:start -->\n<!-- facts:end -->\n\n<!-- user:start -->\n<!-- user:end -->\n",
+    )
+
+    orphan_warns = [d for d in lint(cfg) if f"methods/{mid}.md" in d and "孤立源码文件" in d]
+    assert len(orphan_warns) == 1
+    assert "code/nested/real_orphan.py" in orphan_warns[0]

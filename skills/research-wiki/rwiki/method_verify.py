@@ -43,10 +43,14 @@ _PROSE_SPLIT_RE = re.compile(
     re.I,
 )
 _PARAMS_ABS_PATH_RE = re.compile(
-    r"file://[^\s'\"<>)\]]*|(?<![A-Za-z0-9:])\\\\[^\s'\"<>|\\]+\\[^\s'\"<>|\\]+"
-    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]|(?<![\w.:/])/(?:Users|home|private/tmp|tmp|var/folders|mnt|opt|etc|srv|root|Volumes)(?:/|$)",
+    r"file://[^\s'\"<>)\]]*"
+    r"|(?<![A-Za-z0-9:])(?://|\\\\)[^\s'\"<>|\\/]+[\\/][^\s'\"<>|\\/]+"
+    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]"
+    r"|(?<![\w.:/])/(?:(?:Users|home|private/tmp|tmp|var/folders|mnt|data|opt|etc|srv|root|Volumes)(?:/|$)"
+    r"|[^\s'\"<>)\]|,;:()\[\]{}/]+/[^\s'\"<>)\]|,;:()\[\]{}/]+)",
     re.I,
 )
+_VERSION_KEY_RE = re.compile(r"(?:^|[_-])versions?(?:[_-]|$)", re.I)
 
 
 def _has_abs_path(value: Any) -> bool:
@@ -86,12 +90,17 @@ def _inspect_params_used(tmp_out: Path, checks_payload: dict[str, Any]) -> dict[
     has_abs = _has_abs_path(raw_obj) if valid else False
     if has_abs:
         error = f"{source} 包含本机绝对路径"
+    has_ver = valid and any(_VERSION_KEY_RE.search(str(k)) and _is_nonempty(v) for k, v in raw_obj.items())
+    has_est = valid and any(isinstance(raw_obj.get(k), str) and bool(raw_obj[k].strip()) for k in ("estimator", "estimator_scope"))
     audit: dict[str, Any] = {
-        "params_used_verified": bool(valid and not has_abs),
+        "params_used_verified": bool(valid and not has_abs and has_ver and has_est),
         "params_used_source": source,
-        "params_used_keys": sorted(_sanitize_text(str(k)) for k in raw_obj) if valid else [],
-        "has_version_field": valid and any("version" in str(k).lower() and _is_nonempty(v) for k, v in raw_obj.items()),
-        "has_estimator_field": valid and any(isinstance(raw_obj.get(k), str) and bool(raw_obj[k].strip()) for k in ("estimator", "estimator_scope")),
+        "params_used_keys": sorted(
+            (_PARAMS_ABS_PATH_RE.sub("<ABS_PATH>", _sanitize_text(str(k))) if _has_abs_path(str(k)) else _sanitize_text(str(k)))
+            for k in raw_obj
+        ) if valid else [],
+        "has_version_field": has_ver,
+        "has_estimator_field": has_est,
         "params_used_has_abs_path": has_abs,
     }
     if error is not None:
@@ -388,16 +397,17 @@ def verify_method(
         scope = _sanitize_text(raw_scope.strip())
         child_env = checks_payload.get("environment") if isinstance(checks_payload.get("environment"), dict) else {}
         params_audit = _inspect_params_used(tmp_out, checks_payload)
-        if require_params_used:
+        if require_params_used and not params_audit["params_used_verified"]:
             missing = []
-            if not params_audit["params_used_verified"]:
-                missing.append(params_audit.get("params_used_error") or "缺少 params_used.json 或 checks.json.params_used")
+            if params_audit.get("params_used_error"):
+                missing.append(params_audit["params_used_error"])
+            elif params_audit["params_used_source"] is None:
+                missing.append("缺少 params_used.json 或 checks.json.params_used")
             if not params_audit["has_version_field"]:
                 missing.append("缺少非空 version 字段")
             if not params_audit["has_estimator_field"]:
                 missing.append("缺少非空 estimator/estimator_scope 字段")
-            if missing:
-                raise WikiError(f"--require-params-used 校验失败（{method_id}/{impl_id}）: " + "；".join(missing))
+            raise WikiError(f"--require-params-used 校验失败（{method_id}/{impl_id}）: " + "；".join(missing))
 
         output_hashes: dict[str, str] = {}
         for out_entry in sorted(tmp_out.rglob("*")):
