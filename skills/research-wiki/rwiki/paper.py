@@ -1193,7 +1193,12 @@ def build_plan(
                 "|---|---:|---:|---|",
             ])
             for fg in target_figures:
-                lines.append(f"| {fg['fig_id']} | 1 | 1 | 全量复刻（审批前请核对真实子面板数） |")
+                rep_n = fg.get("replicated_panels")
+                tot_n = fg.get("total_panels")
+                if isinstance(rep_n, int) and not isinstance(rep_n, bool) and isinstance(tot_n, int) and not isinstance(tot_n, bool) and tot_n >= 1:
+                    lines.append(f"| {fg['fig_id']} | {rep_n} | {tot_n} | {fg.get('compact_layout_note') or '已核实面板数'} |")
+                else:
+                    lines.append(f"| {fg['fig_id']} | <TODO> | <TODO> | 待核实面板数与缺口说明 |")
             for fg in target_figures:
                 tag = "附图" if fg["kind"] == "supplementary" else "主图"
                 lines.append(f"- **[{tag}] {fg['figure']} (`{fg['fig_id']}`)**：{fg['legend_excerpt']}")

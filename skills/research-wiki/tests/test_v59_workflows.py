@@ -28,13 +28,27 @@ from rwiki.pages import read_page, write_page
 from rwiki.paper import (
     _load_paper,
     _save_paper,
-    build_plan,
+    build_plan as _raw_build_plan,
     check_publish_readiness,
     fetch_paper,
     parse_paper_pdf,
     publish_paper_workflow,
     trace_paper,
 )
+
+
+def build_plan(config: Config, paper_id: str, **kwargs):
+    """Fill Plan A Gate 1 <TODO> placeholders in pre-existing v5.9 workflow test fixtures."""
+    res = _raw_build_plan(config, paper_id, **kwargs)
+    plan_path = Path(res["plan_path"])
+    if plan_path.is_file():
+        text = plan_path.read_text(encoding="utf-8")
+        if "| <TODO> | <TODO> |" in text:
+            plan_path.write_text(
+                text.replace("| <TODO> | <TODO> | 待核实面板数与缺口说明 |", "| 1 | 1 | 全量复刻 |"),
+                encoding="utf-8",
+            )
+    return res
 from rwiki.paper_workflow import approve_gate, deps_check, exclude_figure, paper_next, review_figure
 from rwiki.store import init, save
 from rwiki.templates import mark_ready, mark_ready_many

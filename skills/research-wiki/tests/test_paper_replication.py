@@ -256,6 +256,12 @@ def test_paywall_fetch_blocks_honestly_and_user_pdf_flow_succeeds(tmp_path: Path
     planned_main = paper_status(config, "2023-example-hdwgcna")
     assert "Supplementary Figure 1" not in [f["figure"] for f in planned_main["figures"]]
 
+    # Fill Gate 1 Plan A replicability counts before approving plan
+    plan_file = paper_dir / "plan.md"
+    plan_file.write_text(
+        plan_file.read_text(encoding="utf-8").replace("| <TODO> | <TODO> | 待核实面板数与缺口说明 |", "| 1 | 1 | 全量复刻 |"),
+        encoding="utf-8",
+    )
     # v5.9 Gates 1-3: approve plan, verify deps (0 missing -> not_required), review Figure 1 (D1-D6)
     assert cli_main([
         "--config", str(cfg_path),

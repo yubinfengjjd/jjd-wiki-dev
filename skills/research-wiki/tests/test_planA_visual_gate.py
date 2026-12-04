@@ -1022,3 +1022,55 @@ def test_e1484_defect3_plan_a_marker_requires_table_while_legacy_remains_compati
     res = validate_plan_markdown(legacy, target_fig_ids=["fig01", "fig06"])
     assert res["ok"] is True
     assert res["legacy_compatible"] is True
+
+
+def test_e1484_defect3_build_plan_todo_placeholder_blocks_until_filled(tmp_path: Path):
+    from rwiki.config import Config
+    from rwiki.paper import build_plan, fetch_paper, parse_paper_pdf, trace_paper
+    from rwiki.paper_workflow import approve_gate
+
+    wiki_root = tmp_path / "wiki"
+    (wiki_root / "methods").mkdir(parents=True)
+    sources_root = tmp_path / "sources"
+    config = Config(
+        wiki_root=wiki_root,
+        gallery_root=tmp_path / "gallery",
+        taxonomy=tmp_path / "taxonomy.yaml",
+        python_exe=Path(sys.executable),
+        rscript_exe=Path("Rscript"),
+        port=8765,
+        sources_root=sources_root,
+        work_root=tmp_path / "work",
+    )
+    trace_paper(config, paper_id="2026-todo-test", query="ABC Panels Paper", offline=True)
+    pdf_path = tmp_path / "abc.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text(
+        (50, 72),
+        "Methods\nDifferential expression Wilcoxon analysis.\n"
+        "Figure 1: Multi-panel analysis showing (A) UMAP embedding, (B) volcano plot, and (C) pathway dotplot.\n",
+        fontsize=11,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    fetch_paper(config, "2026-todo-test", pdf_path=pdf_path, clone_repo=False)
+    parse_paper_pdf(config, "2026-todo-test", render_pages=False)
+    build_plan(config, "2026-todo-test", include_supp=False)
+
+    pdir = sources_root / "papers" / "2026-todo-test"
+    plan_path = pdir / "plan.md"
+    raw_plan = plan_path.read_text(encoding="utf-8")
+    assert "<!-- plan-a-gate1-schema: v1 -->" in raw_plan
+    assert "| fig01 | <TODO> | <TODO> |" in raw_plan
+
+    # Unfilled <TODO> placeholder MUST be rejected by Gate 1 approve
+    with pytest.raises(WikiError, match="TODO"):
+        approve_gate(config, "2026-todo-test", gate="plan", by="author")
+
+    # Filling real panel counts (3 / 3) passes Gate 1 approve cleanly
+    filled = raw_plan.replace("| fig01 | <TODO> | <TODO> | 待核实面板数与缺口说明 |", "| fig01 | 3 | 3 | 全量复刻 A/B/C |")
+    plan_path.write_text(filled, encoding="utf-8")
+    res = approve_gate(config, "2026-todo-test", gate="plan", by="author")
+    assert res["record"]["gate"] == "plan"

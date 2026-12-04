@@ -136,6 +136,8 @@ def _parse_data_row(cells: list[str], line_no: int, roles: dict[str, int]) -> tu
             if len(numeric) >= 2:
                 replicated, total = numeric[0], numeric[1]
     if replicated is None or total is None:
+        if any("<todo>" in cell.lower() or "todo" == cell.strip().lower() for cell in cells):
+            return None, f"line {line_no} ({fig_id}): 存在未填写的 <TODO> 占位，审批前必须核实并填入真实 replicated_panels / total_panels"
         return None, f"line {line_no}: 无法解析 replicated_panels / total_panels"
 
     rate: float | None = None
