@@ -323,7 +323,9 @@ def verify_method(
         )
         env = _r_env(config)
 
-    def _run_once(run_env: dict[str, str]) -> tuple[list[str], str, dict[str, Any], dict[str, Any], dict[str, str]]:
+    def _run_once(
+        run_env: dict[str, str],
+    ) -> tuple[list[str], str, dict[str, Any], dict[str, Any], dict[str, str], dict[str, int]]:
         with tempfile.TemporaryDirectory(prefix=f"rwiki-verify-{impl_id}-") as tmp_dir_str:
             tmp_root = Path(tmp_dir_str)
             tmp_out = tmp_root / "out"
@@ -393,6 +395,7 @@ def verify_method(
             run_params_audit = _inspect_params_used(tmp_out, checks_payload)
 
             run_output_hashes: dict[str, str] = {}
+            run_output_sizes: dict[str, int] = {}
             for out_entry in sorted(tmp_out.rglob("*")):
                 if _is_reparse(out_entry):
                     raise WikiError(f"输出目录禁止包含符号链接或目录联接: {out_entry.name}")
@@ -402,7 +405,8 @@ def verify_method(
                         raise WikiError(f"输出产物越界: {out_entry.name}")
                     rel = _validate_output_rel(out_entry.relative_to(tmp_out).as_posix())
                     run_output_hashes[rel] = _sha256_file(out_entry)
-            return run_checks, run_scope, run_child_env, run_params_audit, run_output_hashes
+                    run_output_sizes[rel] = out_entry.stat().st_size
+            return run_checks, run_scope, run_child_env, run_params_audit, run_output_hashes, run_output_sizes
 
     if check_determinism:
         env_p1 = {**env, "PYTHONHASHSEED": "1", "LC_ALL": "C", "LC_COLLATE": "C"}
@@ -412,8 +416,8 @@ def verify_method(
                 env_p2[loc_key] = os.environ[loc_key]
             else:
                 env_p2.pop(loc_key, None)
-        checks, scope, child_env, params_audit, output_hashes = _run_once(env_p1)
-        _, _, _, _, output_hashes_2 = _run_once(env_p2)
+        checks, scope, child_env, params_audit, output_hashes, output_sizes = _run_once(env_p1)
+        _, _, _, _, output_hashes_2, _ = _run_once(env_p2)
         drifted = sorted(
             fname for fname in (set(output_hashes) | set(output_hashes_2))
             if output_hashes.get(fname) != output_hashes_2.get(fname)
@@ -423,10 +427,15 @@ def verify_method(
                 f"--check-determinism 两次隔离运行产物不一致（{method_id}/{impl_id}），漂移文件: {', '.join(drifted)}"
             )
     else:
-        checks, scope, child_env, params_audit, output_hashes = _run_once(env)
+        checks, scope, child_env, params_audit, output_hashes, output_sizes = _run_once(env)
 
     if require_params_used:
-        real_outputs = [k for k in output_hashes if k not in ("checks.json", "params_used.json")]
+        real_outputs = [
+            rel for rel in output_hashes
+            if Path(rel).name.lower() not in {"checks.json", "params_used.json"}
+            and Path(rel).suffix.lower() not in {".log", ".stdout", ".stderr"}
+            and output_sizes.get(rel, 0) > 0
+        ]
         missing = []
         if not params_audit["params_used_verified"]:
             if params_audit.get("params_used_error"):
@@ -438,7 +447,7 @@ def verify_method(
             if not params_audit["has_estimator_field"]:
                 missing.append("缺少非空 estimator/estimator_scope 字段")
         if not real_outputs:
-            missing.append("缺少至少 1 份真实数据或图表产物文件（仅产出 checks.json/params_used.json）")
+            missing.append("缺少至少 1 份非空真实数据或图表产物文件（不含 checks.json/params_used.json 及纯日志文件）")
         if missing:
             raise WikiError(f"--require-params-used 校验失败（{method_id}/{impl_id}）: " + "；".join(missing))
 

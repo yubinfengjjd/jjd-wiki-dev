@@ -1,6 +1,6 @@
 # 方法与模板派审前 8 项负面反例必测矩阵
 
-凡新增或升级分析方法（`methods/*/code/*.{R,py}` + `example/verify_*.{R,py}`）或通用绘图模板（`templates/*/code/render.*`），在运行 `rwiki verify-method <method_id> --impl <impl_id> --require-params-used [--check-determinism]` 并提交 `Reviewer-QA`（T4）审计前，必须在验证脚本中逐项覆盖以下 8 类负面反例与边界自测（不适用的单条须在 `checks.json` 中显式写明不适用原因）：
+凡新增或升级分析方法（`methods/*/code/*.{R,py}` + `example/verify_*.{R,py}`）或通用绘图模板（`templates/*/code/render.*`），在提交 `Reviewer-QA`（T4）审计前（分析方法执行 `rwiki verify-method <method_id> --impl <impl_id> --require-params-used [--check-determinism]`，绘图模板执行 `rwiki verify-template <template_id>`），必须在验证脚本中逐项覆盖以下 8 类负面反例与边界自测（不适用的单条须在 `checks.json` 或模板验收说明中显式写明不适用原因）：
 
 | # | 必测类别 | 核心不变量与验收门槛 |
 |---|---|---|
@@ -15,5 +15,6 @@
 
 ## 验收命令建议
 
-- 方法实现验收：`rwiki verify-method <method_id> --impl <impl_id> --require-params-used --check-determinism`
+- 分析方法验收：`rwiki verify-method <method_id> --impl <impl_id> --require-params-used --check-determinism`
+- 绘图模板验收：`rwiki verify-template <template_id>`
 - 全库结构体检：`rwiki lint --ci`

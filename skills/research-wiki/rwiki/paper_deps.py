@@ -132,7 +132,7 @@ def _parse_r_call_args(toks: list[tuple[str, str]], open_idx: int) -> list[list[
     return args
 
 
-def _extract_r_packages_static(text: str) -> tuple[set[str], set[str]]:
+def _extract_r_packages_static_split(text: str) -> tuple[set[str], set[str]]:
     """Token-aware R dependency extraction returning `(required_pkgs, optional_pkgs)`.
 
     `requireNamespace("pkg", quietly = TRUE)` (or `quietly = T`) is classified as an optional
@@ -192,6 +192,11 @@ def _extract_r_packages_static(text: str) -> tuple[set[str], set[str]]:
     req_clean = {p for p in pkgs if p and p not in R_BASE_PACKAGES}
     opt_clean = {p for p in optional if p and p not in R_BASE_PACKAGES and p not in req_clean}
     return req_clean, opt_clean
+
+
+def _extract_r_packages_static(text: str) -> set[str]:
+    """Return mandatory static R package dependencies (backward-compatible single-set API)."""
+    return _extract_r_packages_static_split(text)[0]
 
 
 def _extract_py_imports_static(text: str) -> set[str]:
@@ -335,7 +340,7 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
         text = fp.read_text(encoding="utf-8", errors="replace")
         ext = fp.suffix.lower()
         if ext in _R_EXTS:
-            found_r, opt_r = _extract_r_packages_static(text)
+            found_r, opt_r = _extract_r_packages_static_split(text)
             if found_r:
                 (r_static_src if base_name == "src" else r_static_up).update(found_r)
             if opt_r:

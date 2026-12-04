@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from conftest import write_config
 from rwiki import paper_deps, paper_workflow
@@ -129,9 +133,24 @@ def test_verify_method_runs_in_isolated_temp_cwd_without_polluting_asset(tmp_pat
 # ------------------------------------------------------------------ P0-1b: >= 1 real data/chart artifact under --require-params-used
 
 
-def test_require_params_used_blocks_metadata_only_outputs_and_preserves_receipt(tmp_path: Path, capsys):
+@pytest.mark.parametrize(
+    ("case_id", "extra_writes"),
+    [
+        ("meta_only", ""),
+        (
+            "upper_meta_only",
+            "(a.out / 'params_used.JSON').write_text(json.dumps({'r_version': '4.5.0', 'estimator': 'ols'}), encoding='utf-8')\n"
+            "(a.out / 'checks.JSON').write_text(json.dumps({'scope': 'upper meta only', 'checks': ['ok=true']}), encoding='utf-8')\n",
+        ),
+        ("zero_byte_csv", "(a.out / 'result.csv').write_bytes(b'')\n"),
+        ("log_only", "(a.out / 'run.log').write_text('info: done\\n', encoding='utf-8')\n"),
+    ],
+)
+def test_require_params_used_blocks_non_artifact_outputs_and_preserves_receipt(
+    tmp_path: Path, capsys, case_id: str, extra_writes: str
+):
     cfg, cfg_path = _make_wiki(tmp_path)
-    meta_only_script = (
+    base_header = (
         "import argparse, json\n"
         "from pathlib import Path\n"
         "p = argparse.ArgumentParser()\n"
@@ -139,25 +158,33 @@ def test_require_params_used_blocks_metadata_only_outputs_and_preserves_receipt(
         "p.add_argument('--example', type=Path, required=True)\n"
         "p.add_argument('--out', type=Path, required=True)\n"
         "a = p.parse_args()\n"
-        "(a.out / 'params_used.json').write_text(json.dumps({'r_version': '4.5.0', 'estimator': 'ols'}), encoding='utf-8')\n"
-        "(a.out / 'checks.json').write_text(json.dumps({'scope': 'meta only', 'checks': ['ok=true']}), encoding='utf-8')\n"
     )
-    asset = _seed_method(cfg, "m-meta-only", "impl-meta", meta_only_script)
+    if case_id == "upper_meta_only":
+        body = base_header + extra_writes
+    else:
+        body = (
+            base_header
+            + "(a.out / 'params_used.json').write_text(json.dumps({'r_version': '4.5.0', 'estimator': 'ols'}), encoding='utf-8')\n"
+            + "(a.out / 'checks.json').write_text(json.dumps({'scope': 'meta only', 'checks': ['ok=true']}), encoding='utf-8')\n"
+            + extra_writes
+        )
+    mid = f"m-{case_id.replace('_', '-')}"
+    asset = _seed_method(cfg, mid, "impl-meta", body)
     rec_path = asset / "verification/impl-meta.json"
     rec_path.parent.mkdir(parents=True, exist_ok=True)
     sentinel = b'{"schema_version": 1, "state": "prior_sentinel"}\n'
     rec_path.write_bytes(sentinel)
 
-    rc = cli_main(["--config", str(cfg_path), "verify-method", "m-meta-only", "--impl", "impl-meta", "--require-params-used"])
+    rc = cli_main(["--config", str(cfg_path), "verify-method", mid, "--impl", "impl-meta", "--require-params-used"])
     captured = capsys.readouterr()
     assert rc == 1
     assert "真实数据或图表产物" in captured.err
     assert rec_path.read_bytes() == sentinel, "Must preserve prior receipt byte-for-byte on failure"
 
-    # Once a real artifact is produced, --require-params-used succeeds
-    with_artifact_script = meta_only_script + "(a.out / 'scores.csv').write_text('id,s\\na,1.0\\n', encoding='utf-8')\n"
+    # Once a non-empty real artifact is produced, --require-params-used succeeds
+    with_artifact_script = body + "(a.out / 'scores.csv').write_text('id,s\\na,1.0\\n', encoding='utf-8')\n"
     (asset / "example/verify_impl-meta.py").write_text(with_artifact_script, encoding="utf-8")
-    rc_ok = cli_main(["--config", str(cfg_path), "verify-method", "m-meta-only", "--impl", "impl-meta", "--require-params-used"])
+    rc_ok = cli_main(["--config", str(cfg_path), "verify-method", mid, "--impl", "impl-meta", "--require-params-used"])
     assert rc_ok == 0
     out_ok = json.loads(capsys.readouterr().out)
     assert "scores.csv" in out_ok["output_sha256"]
@@ -220,14 +247,54 @@ def test_verify_method_check_determinism_pass_and_drift_rejection(tmp_path: Path
     assert rec_bad.read_bytes() == sentinel, "Drifted --check-determinism must preserve prior receipt byte-for-byte"
 
 
-# ------------------------------------------------------------------ P0-2: recipes._r_env LC_COLLATE=C
+# ------------------------------------------------------------------ P0-2: recipes._r_env LC_COLLATE=C (clears LC_ALL)
 
 
-def test_r_env_sets_lc_collate_c(tmp_path: Path):
-    cfg, _ = _make_wiki(tmp_path)
+def test_r_env_clears_lc_all_enforces_lc_collate_c_and_determinism_restores_parent(tmp_path: Path, monkeypatch, capsys):
+    cfg, cfg_path = _make_wiki(tmp_path)
+    parent_lc = "English_United States.utf8"
+    monkeypatch.setenv("LC_ALL", parent_lc)
+
     env = _r_env(cfg)
+    assert "LC_ALL" not in env, "_r_env must drop parent LC_ALL so LC_COLLATE=C takes effect"
     assert env["LC_COLLATE"] == "C"
     assert env["LANGUAGE"] == "en"
+
+    # Real R 4.5.0 verification: Sys.getlocale("LC_COLLATE") must actually return "C"
+    r_candidates = [Path(r"D:\R-4.5.0\bin\x64\Rscript.exe")]
+    which_r = shutil.which("Rscript")
+    if which_r:
+        r_candidates.append(Path(which_r))
+    rscript = next((p for p in r_candidates if p.is_file()), None)
+    assert rscript is not None, "Expected local Rscript (e.g. D:\\R-4.5.0\\bin\\x64\\Rscript.exe) to be available"
+    proc = subprocess.run(
+        [str(rscript), "--vanilla", "-e", 'cat(Sys.getlocale("LC_COLLATE"))'],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        shell=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "C"
+
+    # --check-determinism Pass 2 must restore parent LC_ALL (Pass 1 sees "C", Pass 2 sees parent_lc -> drift detected)
+    lc_probe_script = (
+        "import argparse, json, os\n"
+        "from pathlib import Path\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--code', type=Path, required=True)\n"
+        "p.add_argument('--example', type=Path, required=True)\n"
+        "p.add_argument('--out', type=Path, required=True)\n"
+        "a = p.parse_args()\n"
+        "(a.out / 'lc_probe.txt').write_text(os.environ.get('LC_ALL', ''), encoding='utf-8')\n"
+        "(a.out / 'params_used.json').write_text(json.dumps({'python_version': '3.12', 'estimator': 'lc'}), encoding='utf-8')\n"
+        "(a.out / 'checks.json').write_text(json.dumps({'scope': 'lc probe', 'checks': ['ok=true']}), encoding='utf-8')\n"
+    )
+    _seed_method(cfg, "m-lc-probe", "impl-lc", lc_probe_script)
+    rc = cli_main(["--config", str(cfg_path), "verify-method", "m-lc-probe", "--impl", "impl-lc", "--check-determinism"])
+    assert rc == 1
+    assert "lc_probe.txt" in capsys.readouterr().err
 
 
 # ------------------------------------------------------------------ P0-3: paper_deps relocation + quietly=TRUE optional hints
@@ -236,8 +303,14 @@ def test_r_env_sets_lc_collate_c(tmp_path: Path):
 def test_extract_r_packages_static_quietly_optional_and_paper_deps_relocation(tmp_path: Path):
     assert paper_workflow.deps_check is paper_deps.deps_check
     assert paper_workflow._extract_r_packages_static is paper_deps._extract_r_packages_static
+    assert paper_workflow._extract_r_packages_static_split is paper_deps._extract_r_packages_static_split
     pw_lines = len(Path(paper_workflow.__file__).read_text(encoding="utf-8").splitlines())
     assert pw_lines <= 2200, f"paper_workflow.py should stay <= 2200 lines (got {pw_lines})"
+
+    # Backward-compatible single-set return contract
+    single = paper_workflow._extract_r_packages_static("library(ggplot2)")
+    assert isinstance(single, set)
+    assert single == {"ggplot2"}
 
     r_code = """
     library(Seurat)
@@ -258,7 +331,8 @@ def test_extract_r_packages_static_quietly_optional_and_paper_deps_relocation(tm
     requireNamespace("BiocParallel")
     requireNamespace("edgeR", quietly = FALSE)
     """
-    req, opt = paper_deps._extract_r_packages_static(r_code)
+    assert paper_workflow._extract_r_packages_static(r_code) == {"Seurat", "limma", "BiocParallel", "edgeR"}
+    req, opt = paper_deps._extract_r_packages_static_split(r_code)
     assert req == {"Seurat", "limma", "BiocParallel", "edgeR"}
     assert opt == {"OmnipathR", "BiocStyle", "Liana"}
 

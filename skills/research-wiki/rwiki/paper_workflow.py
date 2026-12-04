@@ -43,6 +43,7 @@ from .paper_deps import (
     _collect_paper_dependencies,
     _extract_py_imports_static,
     _extract_r_packages_static,
+    _extract_r_packages_static_split,
     _parse_r_description,
     _probe_python_env,
     _probe_r_env_static,
