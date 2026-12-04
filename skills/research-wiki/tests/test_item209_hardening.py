@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -250,7 +251,7 @@ def test_verify_method_check_determinism_pass_and_drift_rejection(tmp_path: Path
 # ------------------------------------------------------------------ P0-2: recipes._r_env LC_COLLATE=C (clears LC_ALL)
 
 
-def test_r_env_clears_lc_all_enforces_lc_collate_c_and_determinism_restores_parent(tmp_path: Path, monkeypatch, capsys):
+def test_r_env_clears_lc_all_and_determinism_restores_parent(tmp_path: Path, monkeypatch, capsys):
     cfg, cfg_path = _make_wiki(tmp_path)
     parent_lc = "English_United States.utf8"
     monkeypatch.setenv("LC_ALL", parent_lc)
@@ -259,24 +260,6 @@ def test_r_env_clears_lc_all_enforces_lc_collate_c_and_determinism_restores_pare
     assert "LC_ALL" not in env, "_r_env must drop parent LC_ALL so LC_COLLATE=C takes effect"
     assert env["LC_COLLATE"] == "C"
     assert env["LANGUAGE"] == "en"
-
-    # Real R 4.5.0 verification: Sys.getlocale("LC_COLLATE") must actually return "C"
-    r_candidates = [Path(r"D:\R-4.5.0\bin\x64\Rscript.exe")]
-    which_r = shutil.which("Rscript")
-    if which_r:
-        r_candidates.append(Path(which_r))
-    rscript = next((p for p in r_candidates if p.is_file()), None)
-    assert rscript is not None, "Expected local Rscript (e.g. D:\\R-4.5.0\\bin\\x64\\Rscript.exe) to be available"
-    proc = subprocess.run(
-        [str(rscript), "--vanilla", "-e", 'cat(Sys.getlocale("LC_COLLATE"))'],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=30,
-        shell=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "C"
 
     # --check-determinism Pass 2 must restore parent LC_ALL (Pass 1 sees "C", Pass 2 sees parent_lc -> drift detected)
     lc_probe_script = (
@@ -295,6 +278,39 @@ def test_r_env_clears_lc_all_enforces_lc_collate_c_and_determinism_restores_pare
     rc = cli_main(["--config", str(cfg_path), "verify-method", "m-lc-probe", "--impl", "impl-lc", "--check-determinism"])
     assert rc == 1
     assert "lc_probe.txt" in capsys.readouterr().err
+
+
+@pytest.mark.r
+def test_r_env_real_rscript_lc_collate_c(tmp_path: Path, monkeypatch):
+    raw_r = os.environ.get("RWIKI_RSCRIPT") or shutil.which("Rscript")
+    rscript = Path(raw_r) if raw_r else None
+    if rscript is None or not rscript.is_file():
+        pytest.skip("Rscript not installed")
+
+    cfg = Config(
+        tmp_path / "wiki",
+        tmp_path / "gallery",
+        tmp_path / "taxonomy.json",
+        Path(sys.executable),
+        rscript,
+        8765,
+        work_root=tmp_path / "work",
+    )
+    monkeypatch.setenv("LC_ALL", "English_United States.utf8")
+    env = _r_env(cfg)
+    assert "LC_ALL" not in env
+    assert env["LC_COLLATE"] == "C"
+
+    proc = subprocess.run(
+        [str(rscript), "--vanilla", "-e", 'cat(Sys.getlocale("LC_COLLATE"))'],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        shell=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "C"
 
 
 # ------------------------------------------------------------------ P0-3: paper_deps relocation + quietly=TRUE optional hints
