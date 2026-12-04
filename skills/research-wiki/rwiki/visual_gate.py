@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -46,10 +47,48 @@ _KNOWN_GATE_CONFIG_KEYS = frozenset({
     "stat_whitelist",
     "allowed_stat_counts",
     "prototype_calibration",
+    "require_prototype_calibration",
     "orig_crop_manifest",
     "tooling_only_notes",
 })
+_GEOMETRY_CONFIG_KEYS = frozenset({
+    "annotation_text_primitive_overlap",
+    "overlap_pdfs",
+    "cross_fig_scatter_dots",
+    "heatmap_checks",
+    "heatmap_check",
+    "card_aspect_and_canvas_gap",
+    "spatial_orientation_checks",
+    "spatial_orientation_check",
+})
 _RAW_OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _file_digest_key(path: Path, paper_dir: Path) -> str:
+    try:
+        return path.resolve().relative_to(paper_dir.resolve()).as_posix()
+    except ValueError:
+        return str(path.resolve())
+
+
+def _collect_file_digests(paths: set[Path], paper_dir: Path) -> dict[str, dict[str, Any]]:
+    digests: dict[str, dict[str, Any]] = {}
+    for fp in sorted(paths, key=lambda p: str(p)):
+        if fp.is_file():
+            key = _file_digest_key(fp, paper_dir)
+            digests[key] = {
+                "sha256": _sha256_file(fp),
+                "size_bytes": int(fp.stat().st_size),
+            }
+    return digests
 
 
 def _import_numpy() -> Any:
@@ -1076,6 +1115,7 @@ def check_annotation_text_primitive_overlap(
     pymupdf = _import_pymupdf()
     collisions: list[dict[str, Any]] = []
     annotation_count = 0
+    primitives_count = 0
     scanned = 0
     for raw_path in pdf_paths:
         pdf_path = Path(raw_path)
@@ -1085,6 +1125,7 @@ def check_annotation_text_primitive_overlap(
         with pymupdf.open(str(pdf_path)) as doc:
             for page in doc:
                 primitives = _data_primitives(page)
+                primitives_count += len(primitives)
                 for entry in _line_annotation_entries(page):
                     annotation_count += 1
                     x0, y0, x1, y1 = entry["bbox"]
@@ -1101,6 +1142,7 @@ def check_annotation_text_primitive_overlap(
     return {
         "status": "checked",
         "pdfs_scanned": scanned,
+        "primitives_found": primitives_count,
         "stat_annotations_found": annotation_count,
         "collisions": collisions,
         "passed": len(collisions) == 0,
@@ -1408,7 +1450,11 @@ def run_visual_gate_on_dir(
     )
     cfg: dict[str, Any] = {}
     config_errors: list[str] = []
+    tracked_files: set[Path] = set()
+    config_present = False
     if cfg_path.is_file():
+        config_present = True
+        tracked_files.add(cfg_path)
         try:
             loaded = _load_structured_file(cfg_path)
             if loaded is not None and not isinstance(loaded, dict):
@@ -1418,11 +1464,14 @@ def run_visual_gate_on_dir(
         except WikiError as exc:
             config_errors.append(str(exc))
     elif gate_config_path is not None:
+        config_present = True
         config_errors.append(f"visual_gate 配置不存在: {cfg_path}")
 
     unknown_keys = sorted(str(k) for k in cfg.keys() if k not in _KNOWN_GATE_CONFIG_KEYS)
     if unknown_keys:
         config_errors.append(f"visual_gate 配置包含未知检查项/键名: {', '.join(unknown_keys)}")
+    if config_present and not config_errors and not any(k in cfg for k in _GEOMETRY_CONFIG_KEYS):
+        config_errors.append("visual_gate 配置为空（未声明任何几何门禁检查项），禁止空配置静默放行")
 
     wl_path = (
         _existing_input_path_with_base(paper_dir, whitelist_path)
@@ -1430,6 +1479,8 @@ def run_visual_gate_on_dir(
         else paper_dir / "src" / "figures" / "stat_whitelist.json"
     )
     effective_whitelist = wl_path if wl_path.is_file() or whitelist_path is not None else None
+    if effective_whitelist is not None and effective_whitelist.is_file():
+        tracked_files.add(effective_whitelist)
     inline_wl = cfg.get("stat_whitelist") or cfg.get("allowed_stat_counts")
 
     checks: dict[str, Any] = {}
@@ -1470,10 +1521,21 @@ def run_visual_gate_on_dir(
                     auto_discovered = bool(overlap_values)
             if overlap_values:
                 overlap_paths = [_path_with_base(paper_dir, value) for value in overlap_values]
-                checks["annotation_text_primitive_overlap"] = _safe_check(
+                tracked_files.update(p for p in overlap_paths if p.is_file())
+                ov_res = _safe_check(
                     check_annotation_text_primitive_overlap, overlap_paths, padding_pt=padding,
                 )
-                checks["annotation_text_primitive_overlap"]["auto_discovered"] = auto_discovered
+                ov_res["auto_discovered"] = auto_discovered
+                if (
+                    auto_discovered
+                    and ov_res.get("passed")
+                    and ov_res.get("primitives_found", 0) == 0
+                    and ov_res.get("stat_annotations_found", 0) == 0
+                ):
+                    ov_res["status"] = "missing_evidence"
+                    ov_res["passed"] = False
+                    ov_res["error"] = "自动发现的 PDF 均为空白页（0 数据图元且 0 统计标注），禁止空证据静默放行"
+                checks["annotation_text_primitive_overlap"] = ov_res
                 geometry_evidence_keys.append("annotation_text_primitive_overlap")
             elif overlap_explicit:
                 checks["annotation_text_primitive_overlap"] = {
@@ -1514,6 +1576,9 @@ def run_visual_gate_on_dir(
                     panel_specs = _normalize_check_items(scatter_section)
                     default_tol = 0.15
                     spread = 0.05
+                for pspec in panel_specs:
+                    if isinstance(pspec, dict) and pspec.get("pdf"):
+                        tracked_files.add(_path_with_base(paper_dir, pspec["pdf"]))
                 return check_cross_fig_scatter_dots(
                     panel_specs, base_dir=paper_dir, default_tol_rel=default_tol, max_spread=spread,
                 )
@@ -1554,8 +1619,10 @@ def run_visual_gate_on_dir(
                     if not pdf_value:
                         heatmap_results[hid] = {"status": "missing_evidence", "passed": False, "error": "missing pdf path"}
                     else:
+                        hm_pdf = _path_with_base(paper_dir, pdf_value)
+                        tracked_files.add(hm_pdf)
                         heatmap_results[hid] = _safe_check(
-                            check_heatmap_cell_and_coverage, _path_with_base(paper_dir, pdf_value), **kwargs,
+                            check_heatmap_cell_and_coverage, hm_pdf, **kwargs,
                         )
                     if heatmap_results[hid].get("status") == "missing_evidence":
                         any_missing = True
@@ -1585,8 +1652,12 @@ def run_visual_gate_on_dir(
                 auto_panel_spec = bool(sec.get("auto_panel_spec") or sec.get("use_panel_spec") or sec.get("enabled"))
                 if (canvas_checks is None and auto_panel_spec) or _auto_panel_spec_requested(canvas_checks):
                     canvas_checks = _panel_spec_canvas_checks(paper_dir)
+                norm_cards = _normalize_check_items(card_checks)
+                for citem in norm_cards:
+                    if isinstance(citem, dict) and citem.get("pdf"):
+                        tracked_files.add(_path_with_base(paper_dir, citem["pdf"]))
                 return check_card_aspect_and_canvas_gap(
-                    card_checks=_normalize_check_items(card_checks),
+                    card_checks=norm_cards,
                     canvas_checks=_normalize_check_items(canvas_checks),
                     base_dir=paper_dir,
                     card_tol_rel=float(_parse_number(sec.get("card_tol_rel", 0.20), "card_tol_rel", non_negative=True)),
@@ -1628,7 +1699,9 @@ def run_visual_gate_on_dir(
                     kwargs.pop("id", None)
                     for key in ("table_path", "pdf_path"):
                         if kwargs.get(key):
-                            kwargs[key] = _path_with_base(paper_dir, kwargs[key])
+                            resolved_sp = _path_with_base(paper_dir, kwargs[key])
+                            kwargs[key] = resolved_sp
+                            tracked_files.add(resolved_sp)
                     spatial_results[sid] = _safe_check(check_spatial_orientation, **kwargs)
                     if spatial_results[sid].get("status") == "missing_evidence":
                         any_missing = True
@@ -1652,9 +1725,14 @@ def run_visual_gate_on_dir(
         }
 
     # Optional Stage 6 5-prototype calibration & orig_panels crop_manifest metadata
-    proto_info = _inspect_prototype_calibration(paper_dir, cfg.get("prototype_calibration"))
+    proto_cfg = cfg.get("prototype_calibration")
+    if proto_cfg is None and cfg.get("require_prototype_calibration") is True:
+        proto_cfg = {"required": True}
+    proto_info = _inspect_prototype_calibration(paper_dir, proto_cfg)
     if proto_info is not None:
         checks["prototype_calibration"] = proto_info
+        if proto_info.get("receipt"):
+            tracked_files.add(_path_with_base(paper_dir, proto_info["receipt"]))
 
     manifest_info = _inspect_orig_crop_manifest(paper_dir, cfg.get("orig_crop_manifest"))
     tooling_notes: list[str] = []
@@ -1673,6 +1751,7 @@ def run_visual_gate_on_dir(
         "generated_utc": _utc_now(),
         "passed": bool(passed),
         "checks": checks,
+        "file_digests": _collect_file_digests(tracked_files, paper_dir),
         "orig_crop_manifest": manifest_info,
         "tooling_only_notes": tooling_notes,
         "report_path": None,
@@ -1684,7 +1763,7 @@ def run_visual_gate_on_dir(
 
 
 def _inspect_prototype_calibration(paper_dir: Path, cfg_section: Any) -> dict[str, Any] | None:
-    """Validate Stage 6 5-prototype calibration receipt & primitives.R when configured or present."""
+    """Validate Stage 6 5-prototype calibration receipt, primitives script, and calibration sheet."""
     receipt_path = paper_dir / "runs" / "prototype_calibration.json"
     if cfg_section is None and not receipt_path.is_file():
         return None
@@ -1705,19 +1784,36 @@ def _inspect_prototype_calibration(paper_dir: Path, cfg_section: Any) -> dict[st
         return {"status": "checked", "passed": False, "error": f"五原型定标收据 JSON 解析失败: {type(exc).__name__}"}
     if not isinstance(data, dict):
         return {"status": "checked", "passed": False, "error": "五原型定标收据必须是 JSON 对象"}
+
     prim_rel = data.get("primitives_script") or (cfg_section.get("primitives_script") if isinstance(cfg_section, dict) else None)
-    prim_ok = True
-    if prim_rel:
-        prim_ok = _path_with_base(paper_dir, prim_rel).is_file()
-    passed = bool(data.get("passed") is True and prim_ok)
+    sheet_rel = (
+        data.get("calibration_sheet")
+        or data.get("calibration_image")
+        or data.get("calibration_pdf")
+        or data.get("sheet_path")
+        or (cfg_section.get("calibration_sheet") if isinstance(cfg_section, dict) else None)
+    )
+    prim_ok = bool(prim_rel) and _path_with_base(paper_dir, prim_rel).is_file()
+    sheet_ok = bool(sheet_rel) and _path_with_base(paper_dir, sheet_rel).is_file()
+    passed = bool(data.get("passed") is True and prim_ok and sheet_ok)
+    errors: list[str] = []
+    if data.get("passed") is not True:
+        errors.append("收据 passed 不为 true")
+    if not prim_ok:
+        errors.append(f"primitives 脚本缺失或未声明: {prim_rel!r}")
+    if not sheet_ok:
+        errors.append(f"五原型校准图缺失或未声明: {sheet_rel!r}")
     res: dict[str, Any] = {
-        "status": "checked",
-        "receipt": str(receipt_path.relative_to(paper_dir).as_posix()) if receipt_path.is_relative_to(paper_dir) else str(receipt_path),
+        "status": "checked" if (prim_ok and sheet_ok) else "missing_evidence",
+        "receipt": _file_digest_key(receipt_path, paper_dir),
+        "primitives_script": prim_rel,
         "primitives_script_exists": prim_ok,
+        "calibration_sheet": sheet_rel,
+        "calibration_sheet_exists": sheet_ok,
         "passed": passed,
     }
-    if not passed:
-        res["error"] = "五原型定标收据未通过或 primitives.R 缺失"
+    if errors:
+        res["error"] = "五原型定标收据未通过：" + "；".join(errors)
     return res
 
 
@@ -1746,9 +1842,11 @@ def _inspect_orig_crop_manifest(paper_dir: Path, cfg_section: Any) -> dict[str, 
 def evaluate_gate3_visual_receipt(paper_dir: Path) -> dict[str, Any]:
     """Consume Plan A visual gate receipt during Gate 3 when enabled for this paper.
 
-    100% backward-compatible: workspaces without `runs/visual_fidelity_gate.json`,
-    `src/figures/visual_gate.yaml`, or `runs/prototype_calibration.json` return
-    `enabled=False, passed=True` so historical papers are unaffected.
+    Verifies live SHA-256 + size_bytes of every PDF/config recorded in
+    `file_digests` so replacing a passing PDF with a blank/modified PDF
+    immediately invalidates the receipt, and enforces required Stage 6
+    prototype calibration artifacts when configured.
+    100% backward-compatible for non-Plan-A legacy workspaces.
     """
     paper_dir = Path(paper_dir).resolve()
     receipt_path = paper_dir / "runs" / "visual_fidelity_gate.json"
@@ -1770,32 +1868,67 @@ def evaluate_gate3_visual_receipt(paper_dir: Path) -> dict[str, Any]:
     if manifest_info.get("tooling_warning"):
         tooling_notes.append(str(manifest_info["tooling_warning"]))
 
+    cfg_data: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            loaded_cfg = _load_structured_file(cfg_path)
+            if isinstance(loaded_cfg, dict):
+                cfg_data = loaded_cfg
+        except WikiError as exc:
+            reasons.append(f"src/figures/visual_gate.yaml 解析失败: {exc}")
+
+    receipt_data: dict[str, Any] | None = None
     if not receipt_path.is_file():
         reasons.append("已启用 Plan A 视觉门禁但缺少 runs/visual_fidelity_gate.json，请先运行 rwiki paper visual-gate")
     else:
         try:
-            data = json.loads(receipt_path.read_text(encoding="utf-8"))
+            loaded_rep = json.loads(receipt_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             reasons.append(f"runs/visual_fidelity_gate.json 读取/解析失败: {type(exc).__name__}")
-            data = None
-        if isinstance(data, dict):
-            if isinstance(data.get("tooling_only_notes"), list):
-                tooling_notes.extend(str(item) for item in data["tooling_only_notes"] if str(item).strip())
-            checks = data.get("checks") if isinstance(data.get("checks"), dict) else {}
+            loaded_rep = None
+        if isinstance(loaded_rep, dict):
+            receipt_data = loaded_rep
+            if isinstance(receipt_data.get("tooling_only_notes"), list):
+                tooling_notes.extend(str(item) for item in receipt_data["tooling_only_notes"] if str(item).strip())
+            checks = receipt_data.get("checks") if isinstance(receipt_data.get("checks"), dict) else {}
             missing_checks = [k for k, v in checks.items() if isinstance(v, dict) and v.get("status") == "missing_evidence"]
             if missing_checks:
                 reasons.append(f"visual_fidelity_gate.json 存在未补齐证据项: {', '.join(missing_checks)}")
-            if data.get("passed") is not True:
+            if receipt_data.get("passed") is not True:
                 failed_checks = [k for k, v in checks.items() if isinstance(v, dict) and not v.get("passed")]
                 detail = f"（未通过: {', '.join(failed_checks)}）" if failed_checks else ""
                 reasons.append(f"runs/visual_fidelity_gate.json 机器视觉门禁未通过{detail}")
-        elif data is not None:
+
+            # Recompute live SHA-256 & size_bytes for every tracked PDF/config in file_digests
+            file_digests = receipt_data.get("file_digests")
+            if isinstance(file_digests, dict):
+                for rel_or_abs, expected in file_digests.items():
+                    if not isinstance(expected, dict) or not expected.get("sha256"):
+                        reasons.append(f"visual_fidelity_gate.json 文件摘要条目格式非法: {rel_or_abs}")
+                        continue
+                    fp = _path_with_base(paper_dir, rel_or_abs)
+                    if not fp.is_file():
+                        reasons.append(f"视觉门禁收据引用文件已缺失（收据过期失效）: {rel_or_abs}")
+                        continue
+                    live_sha = _sha256_file(fp)
+                    live_size = int(fp.stat().st_size)
+                    exp_size = expected.get("size_bytes")
+                    if live_sha != expected["sha256"] or (exp_size is not None and live_size != int(exp_size)):
+                        reasons.append(f"视觉门禁收据引用文件已被修改或替换（SHA-256 过期失效）: {rel_or_abs}")
+        elif loaded_rep is not None:
             reasons.append("runs/visual_fidelity_gate.json 必须是 JSON 对象")
 
-    if proto_path.is_file():
-        proto = _inspect_prototype_calibration(paper_dir, None)
+    # Enforce mandatory Stage 6 5-prototype calibration receipt when present or declared in config/receipt
+    proto_cfg = cfg_data.get("prototype_calibration")
+    if proto_cfg is None and cfg_data.get("require_prototype_calibration") is True:
+        proto_cfg = {"required": True}
+    receipt_checks = receipt_data.get("checks") if isinstance(receipt_data, dict) and isinstance(receipt_data.get("checks"), dict) else {}
+    receipt_proto = receipt_checks.get("prototype_calibration")
+    receipt_requires_proto = isinstance(receipt_proto, dict) and receipt_proto.get("status") != "not_applicable"
+    if proto_path.is_file() or proto_cfg is not None or receipt_requires_proto:
+        proto = _inspect_prototype_calibration(paper_dir, proto_cfg if proto_cfg is not None else {"required": True})
         if proto is not None and not proto.get("passed"):
-            reasons.append(str(proto.get("error") or "Stage 6 五原型定标收据未通过"))
+            reasons.append(str(proto.get("error") or "Stage 6 五原型定标收据缺失或未通过"))
 
     return {
         "enabled": True,

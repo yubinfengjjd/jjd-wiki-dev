@@ -461,10 +461,16 @@ def build_plan_projection(pdir: Path, meta: dict, *, plan_text: str | None = Non
     }
 
 
-def _validate_plan_markdown(plan_text: str, *, target_fig_ids: list[str] | None = None) -> None:
+def _validate_plan_markdown(plan_text: str, meta: dict | None = None) -> None:
     """Ensure plan.md is structurally valid; replicability rules live in validate_plan.py."""
     from .validate_plan import validate_plan_markdown
-    validate_plan_markdown(plan_text, target_fig_ids=target_fig_ids)
+
+    target_ids = _target_figure_slugs(meta) if (meta and meta.get("figures")) else None
+    excluded_ids = (
+        [e["fig_id"] for e in _target_figure_entries(meta, include_excluded=True) if e["fig_id"] not in set(target_ids or ())]
+        if (meta and meta.get("figures")) else None
+    )
+    validate_plan_markdown(plan_text, target_fig_ids=target_ids, excluded_fig_ids=excluded_ids)
 
 
 def _plan_upstream_drift(pdir: Path, meta: dict) -> list[tuple[str, str]]:
@@ -508,7 +514,7 @@ def compute_plan_digest(pdir: Path, meta: dict) -> tuple[str | None, bool]:
         return None, False
     try:
         plan_text = plan_path.read_text(encoding="utf-8")
-        _validate_plan_markdown(plan_text, target_fig_ids=_target_figure_slugs(meta) if meta.get("figures") else None)
+        _validate_plan_markdown(plan_text, meta)
     except (OSError, UnicodeDecodeError, WikiError):
         return None, False
     if compute_parse_digest(pdir) is None:
@@ -1127,7 +1133,7 @@ def approve_gate(
                     plan_text = plan_path.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError) as exc:
                     raise WikiError(f"无法读取 plan.md: {type(exc).__name__}") from exc
-                _validate_plan_markdown(plan_text, target_fig_ids=_target_figure_slugs(meta) if meta.get("figures") else None)
+                _validate_plan_markdown(plan_text, meta)
                 live_dec_sha = extract_plan_decision_sha256(plan_text)
                 meta["plan_decision_block_sha256"] = live_dec_sha
                 parsed_scale = parse_plan_scale_strategy(plan_text)

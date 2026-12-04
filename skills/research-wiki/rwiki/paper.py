@@ -1186,11 +1186,14 @@ def build_plan(
         lines.append("")
         lines.append(f"## 4. 全量目标数据图清单（含 {'Main + Supplementary' if include_supp else '仅 Main'} 生信图，分发 Figure Subagents）")
         if target_figures:
-            lines.append(
-                "- **Gate 1 逐图可复刻率披露（Plan A）**：审批前可补充 Markdown 表"
-                "（`fig_id | replicated_panels | total_panels | compact_layout_note`），"
-                "须与下方目标图 1:1 对齐；凡 `replicated_panels < total_panels` 的外部缺口须逐图声明紧凑/单卡比例/原生比例/重排。"
-            )
+            lines.extend([
+                "<!-- plan-a-gate1-schema: v1 -->",
+                "### Gate 1 逐图可复刻率披露（Plan A 必填）",
+                "| fig_id | replicated_panels | total_panels | compact_layout_note |",
+                "|---|---:|---:|---|",
+            ])
+            for fg in target_figures:
+                lines.append(f"| {fg['fig_id']} | 1 | 1 | 全量复刻（审批前请核对真实子面板数） |")
             for fg in target_figures:
                 tag = "附图" if fg["kind"] == "supplementary" else "主图"
                 lines.append(f"- **[{tag}] {fg['figure']} (`{fg['fig_id']}`)**：{fg['legend_excerpt']}")

@@ -1372,6 +1372,12 @@ def test_v59_review_figure_sfig_short_prefix_binding_and_guards(tmp_path: Path):
         {"figure": "Supplementary Figure 2", "kind": "supplementary", "fig_id": sfig2_id, "source_file": "41698_2026_1774_MOESM1_ESM.pdf", "legend_excerpt": "Supp 2"},
     ]
     _save_paper(pdir, meta, expected_revision=meta["revision"])
+    (pdir / "plan.md").write_text(
+        f"# Sfig Prefix Paper\n\n## 4. Target Figures\n<!-- plan-a-gate1-schema: v1 -->\n"
+        f"| fig_id | replicated_panels | total_panels | compact_layout_note |\n|---|---:|---:|---|\n"
+        f"| fig01 | 1 | 1 | ok |\n| {sfig1_id} | 1 | 1 | ok |\n| {sfig2_id} | 1 | 1 | ok |\n",
+        encoding="utf-8",
+    )
     approve_gate(config, "2026-sfig", gate="plan", by="author")
 
     fig_dir = pdir / "src" / "figures"
@@ -1506,6 +1512,12 @@ def test_v59_panel_by_panel_workflow_unreviewed_scan_publish_and_unc_hygiene(tmp
         {"figure": "Supplementary Figure 1", "kind": "supplementary", "fig_id": sfig1_excl, "source_file": "moesm2.pdf", "legend_excerpt": "Supp 1B"},
     ]
     _save_paper(pdir, meta, expected_revision=meta["revision"])
+    (pdir / "plan.md").write_text(
+        f"# Panel Workflow Paper\n\n## 4. Target Figures\n<!-- plan-a-gate1-schema: v1 -->\n"
+        f"| fig_id | replicated_panels | total_panels | compact_layout_note |\n|---|---:|---:|---|\n"
+        f"| fig03 | 1 | 1 | ok |\n| {sfig1_id} | 1 | 1 | ok |\n| {sfig1_excl} | 1 | 1 | ok |\n",
+        encoding="utf-8",
+    )
     exclude_figure(config, "2026-pnl", fig_id=sfig1_excl, reason="Excluded duplicate supp source", by="author")
     approve_gate(config, "2026-pnl", gate="plan", by="author")
 

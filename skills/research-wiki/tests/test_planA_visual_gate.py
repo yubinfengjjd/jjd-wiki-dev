@@ -617,11 +617,15 @@ def test_blocker2_gate3_receipt_consumption_and_backward_compatibility(tmp_path:
     assert res_fail["passed"] is False
     assert res_fail["tooling_only_notes"] == ["contact sheet corner trim"]
 
-    # Passing receipt + passing 5-prototype calibration + valid crop_manifest -> passes Gate 3
+    # Passing receipt + passing 5-prototype calibration (with primitives + sheet) + valid crop_manifest -> passes Gate 3
     (pa_dir / "src" / "figures").mkdir(parents=True)
     (pa_dir / "src" / "figures" / "primitives.R").write_text("# ok\n", encoding="utf-8")
+    (pa_dir / "review" / "calibration_sheet.png").parent.mkdir(parents=True, exist_ok=True)
+    (pa_dir / "review" / "calibration_sheet.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     (pa_dir / "runs" / "prototype_calibration.json").write_text(json.dumps({
-        "passed": True, "primitives_script": "src/figures/primitives.R",
+        "passed": True,
+        "primitives_script": "src/figures/primitives.R",
+        "calibration_sheet": "review/calibration_sheet.png",
     }), encoding="utf-8")
     (pa_dir / "review" / "orig_panels").mkdir(parents=True)
     (pa_dir / "review" / "orig_panels" / "crop_manifest.json").write_text(json.dumps({
@@ -904,3 +908,117 @@ def test_major6_validate_plan_strict_target_alignment_and_bound_compact_notes():
     # Legacy tableless plan remains 100% backward-compatible even when target_fig_ids is passed
     legacy_plan = "# Legacy Plan\n\n## 1. Overview\nNo table here.\n"
     assert validate_plan_markdown(legacy_plan, target_fig_ids=["fig01", "fig02"])["legacy_compatible"] is True
+
+
+# ---- Boss e1484 Triage 3-Defect Final Regression Tests ----
+
+
+def test_e1484_defect1_requirements_lock_preserves_pydantic_core_and_pins_planA():
+    skill_root = Path(__file__).resolve().parents[1]
+    lock_lines = {
+        line.strip()
+        for line in (skill_root / "requirements.lock.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    assert "pydantic_core==2.50.1" in lock_lines
+    assert "numpy==2.5.5" in lock_lines
+    assert "PyMuPDF==2.1" in lock_lines
+
+
+def test_e1484_defect2_empty_config_blank_pdf_sha256_staleness_and_mandatory_calibration(tmp_path: Path):
+    from rwiki.visual_gate import evaluate_gate3_visual_receipt
+
+    # 1. Explicit empty config `{}` even with a blank PDF in runs/panels/ MUST fail (exit 1)
+    empty_dir = tmp_path / "empty_cfg_paper"
+    blank_pdf = empty_dir / "runs" / "panels" / "fig01" / "fig01_A.pdf"
+    blank_pdf.parent.mkdir(parents=True, exist_ok=True)
+    doc = pymupdf.open()
+    doc.new_page(width=200, height=200)
+    doc.save(str(blank_pdf))
+    doc.close()
+    vg_empty = empty_dir / "src" / "figures" / "visual_gate.yaml"
+    vg_empty.parent.mkdir(parents=True, exist_ok=True)
+    vg_empty.write_text("{}\n", encoding="utf-8")
+    rep_empty = run_visual_gate_on_dir(empty_dir, paper_id="empty_cfg_paper")
+    assert rep_empty["passed"] is False
+    assert rep_empty["checks"]["config_validation"]["status"] == "missing_evidence"
+
+    # 2. Reviewer-QA exact counterexample: 10-dot PDF passes -> swap same path to blank PDF -> Gate 3 MUST fail!
+    stale_dir = tmp_path / "stale_paper"
+    target_pdf = stale_dir / "runs" / "panels" / "fig01" / "fig01_A.pdf"
+    _write_scatter_pdf(target_pdf, diameter_pt=8.0, count=10)
+    vg_cfg = stale_dir / "src" / "figures" / "visual_gate.yaml"
+    vg_cfg.parent.mkdir(parents=True, exist_ok=True)
+    vg_cfg.write_text(yaml.safe_dump({
+        "cross_fig_scatter_dots": {"panels": [
+            {"id": "fig01_A", "pdf": "runs/panels/fig01/fig01_A.pdf", "anchor_diameter_pt": 8.0},
+        ]},
+    }), encoding="utf-8")
+    rep_ok = run_visual_gate_on_dir(stale_dir, paper_id="stale_paper")
+    assert rep_ok["passed"] is True
+    assert "runs/panels/fig01/fig01_A.pdf" in rep_ok["file_digests"]
+    assert evaluate_gate3_visual_receipt(stale_dir)["passed"] is True
+
+    # Overwrite the exact same PDF with a blank page
+    doc_blank = pymupdf.open()
+    doc_blank.new_page(width=200, height=200)
+    doc_blank.save(str(target_pdf))
+    doc_blank.close()
+    res_stale = evaluate_gate3_visual_receipt(stale_dir)
+    assert res_stale["passed"] is False
+    assert any("SHA-256" in r for r in res_stale["reasons"])
+
+    # 3. Mandatory prototype_calibration: fake `{"passed": true}` without real sheet fails,
+    #    and deleting prototype_calibration.json when declared in visual_gate.yaml MUST block Gate 3!
+    proto_dir = tmp_path / "proto_paper"
+    p_pdf = proto_dir / "runs" / "panels" / "fig01" / "fig01_A.pdf"
+    _write_scatter_pdf(p_pdf, diameter_pt=8.0, count=10)
+    (proto_dir / "src" / "figures").mkdir(parents=True, exist_ok=True)
+    (proto_dir / "src" / "figures" / "primitives.R").write_text("# primitives\n", encoding="utf-8")
+    sheet = proto_dir / "review" / "calibration_sheet.png"
+    sheet.parent.mkdir(parents=True, exist_ok=True)
+    sheet.write_bytes(b"\x89PNG\r\n\x1a\n")
+    proto_json = proto_dir / "runs" / "prototype_calibration.json"
+    proto_json.write_text(json.dumps({"passed": True}), encoding="utf-8")  # missing primitives & sheet!
+    (proto_dir / "src" / "figures" / "visual_gate.yaml").write_text(yaml.safe_dump({
+        "cross_fig_scatter_dots": {"panels": [
+            {"id": "fig01_A", "pdf": "runs/panels/fig01/fig01_A.pdf", "anchor_diameter_pt": 8.0},
+        ]},
+        "prototype_calibration": {"required": True},
+    }), encoding="utf-8")
+    assert run_visual_gate_on_dir(proto_dir, paper_id="proto_paper")["passed"] is False
+
+    # Provide real primitives & calibration sheet -> passes
+    proto_json.write_text(json.dumps({
+        "passed": True,
+        "primitives_script": "src/figures/primitives.R",
+        "calibration_sheet": "review/calibration_sheet.png",
+    }), encoding="utf-8")
+    assert run_visual_gate_on_dir(proto_dir, paper_id="proto_paper")["passed"] is True
+    assert evaluate_gate3_visual_receipt(proto_dir)["passed"] is True
+
+    # Delete runs/prototype_calibration.json -> Gate 3 MUST block (not silently skip)
+    proto_json.unlink()
+    res_deleted = evaluate_gate3_visual_receipt(proto_dir)
+    assert res_deleted["passed"] is False
+
+
+def test_e1484_defect3_plan_a_marker_requires_table_while_legacy_remains_compatible():
+    # Plan A marker present but table omitted -> strict error
+    marked_no_table = "# New Plan\n\n## 4. Target Figures\n<!-- plan-a-gate1-schema: v1 -->\n- Fig 1\n"
+    with pytest.raises(WikiError, match="Plan A 新计划"):
+        validate_plan_markdown(marked_no_table)
+
+    # Plan A marker present with empty table -> strict error
+    marked_empty = (
+        "# New Plan\n\n## 4. Target Figures\n<!-- plan-a-gate1-schema: v1 -->\n"
+        "| fig_id | replicated_panels | total_panels | compact_layout_note |\n|---|---:|---:|---|\n"
+    )
+    with pytest.raises(WikiError, match="为空"):
+        validate_plan_markdown(marked_empty)
+
+    # Historical plan without marker and without table -> 100% compatible
+    legacy = "# 2026-wang-arthritis-cnbp\n\n## 1. Overview\nLegacy plan without Plan A marker.\n"
+    res = validate_plan_markdown(legacy, target_fig_ids=["fig01", "fig06"])
+    assert res["ok"] is True
+    assert res["legacy_compatible"] is True

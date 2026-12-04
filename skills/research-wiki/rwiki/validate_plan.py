@@ -7,6 +7,8 @@ from typing import Any, Sequence
 from .errors import WikiError
 
 _HEADER_KEYS = ("replicated_panels", "replicated/total", "可复刻面板", "可复刻率", "total_panels")
+PLAN_A_PLAN_MARKER = "<!-- plan-a-gate1-schema: v1 -->"
+_PLAN_A_MARKER_RE = re.compile(r"<!--\s*plan-a-gate1-schema\s*:\s*v\d+\s*-->", re.IGNORECASE)
 # Require explicit layout/rearrangement/aspect-lock semantics (not bare "缺口" alone).
 _COMPACT_LAYOUT_RE = re.compile(
     r"紧凑|compact|单卡比例|原生比例|重排|压缩排版|收拢排版|card\s+aspect|compact\s+layout",
@@ -256,19 +258,22 @@ def validate_plan_markdown(
     *,
     require_replicability: bool = False,
     target_fig_ids: Sequence[str] | None = None,
+    excluded_fig_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Validate Gate 1 Markdown plus optional per-figure replicability disclosure.
 
-    Legacy plans without the table remain valid by default. When a table is
-    present (or explicitly required), empty/duplicate/missing-figure rows,
-    invalid counts, and unbound compact-layout declarations become hard errors.
+    Plans carrying the explicit Plan A marker (`<!-- plan-a-gate1-schema: v1 -->`)
+    MUST include a non-empty replicability table aligned 1:1 with target figures.
+    Legacy plans without the marker and without a table remain 100% compatible.
     """
     _validate_structural_markdown(plan_text)
+    is_plan_a = bool(_PLAN_A_MARKER_RE.search(plan_text or ""))
+    must_have_table = bool(require_replicability or is_plan_a)
     parsed = parse_replicability_table(plan_text)
     if not parsed["has_table"]:
-        if require_replicability:
-            raise WikiError("plan.md 缺少逐图可复刻率披露表（replicated_panels / total_panels）")
-        return {"ok": True, "legacy_compatible": True, "replicability": parsed}
+        if must_have_table:
+            raise WikiError("plan.md 已标记为 Plan A 新计划，缺少逐图可复刻率披露表（replicated_panels / total_panels）")
+        return {"ok": True, "legacy_compatible": True, "plan_a_schema": False, "replicability": parsed}
 
     if parsed["errors"]:
         raise WikiError("plan.md 可复刻率披露表解析失败：" + "；".join(parsed["errors"]))
@@ -287,11 +292,13 @@ def validate_plan_markdown(
 
     if target_fig_ids is not None:
         expected_map = {_norm_fig_id(fid): str(fid) for fid in target_fig_ids if str(fid).strip()}
+        excluded_keys = {_norm_fig_id(fid) for fid in (excluded_fig_ids or ()) if str(fid).strip()}
         actual_keys = set(seen.keys())
         expected_keys = set(expected_map.keys())
         missing_targets = [expected_map[k] for k in sorted(expected_keys - actual_keys)]
         extra_targets = [
-            str(row["fig_id"]) for row in parsed["rows"] if _norm_fig_id(row["fig_id"]) not in expected_keys
+            str(row["fig_id"]) for row in parsed["rows"]
+            if _norm_fig_id(row["fig_id"]) not in expected_keys and _norm_fig_id(row["fig_id"]) not in excluded_keys
         ]
         if missing_targets or extra_targets:
             parts: list[str] = []
