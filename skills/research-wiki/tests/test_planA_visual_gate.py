@@ -6,10 +6,11 @@ import json
 import sys
 from pathlib import Path
 
-import pymupdf
 import pytest
 import yaml
 from PIL import Image, ImageDraw
+
+pymupdf = pytest.importorskip("pymupdf")
 
 from rwiki.cli import main as cli_main
 from rwiki.errors import WikiError
@@ -457,7 +458,7 @@ def test_validate_plan_template_comments_and_table_headers_are_not_gap_declarati
     with pytest.raises(WikiError, match="缺少.*声明"):
         validate_plan_markdown(generated, require_replicability=True)
 
-    prose = generated + "\n缺口重排：外部队列不可得，保留单卡比例紧凑排版。\n"
+    prose = generated + "\nfig06 缺口重排：外部队列不可得，保留单卡比例紧凑排版。\n"
     assert validate_plan_markdown(prose, require_replicability=True)["ok"] is True
     filled = generated.replace("待补充", "紧凑排版，单卡比例锁死")
     assert validate_plan_markdown(filled, require_replicability=True)["ok"] is True
@@ -482,7 +483,7 @@ def test_run_visual_gate_on_dir_writes_report_and_composes_checks(tmp_path: Path
 
     res = run_visual_gate_on_dir(paper_dir, paper_id="paper")
 
-    assert res["schema_version"] == 1
+    assert res["schema_version"] == 2
     assert res["passed"] is True
     assert res["checks"]["static_stat_test_scan"]["passed"] is True
     assert res["checks"]["cross_fig_scatter_dots"]["passed"] is True
@@ -491,12 +492,20 @@ def test_run_visual_gate_on_dir_writes_report_and_composes_checks(tmp_path: Path
     assert json.loads(report_path.read_text(encoding="utf-8"))["passed"] is True
 
 
-def test_cli_visual_gate_exit_zero_on_pass_and_one_on_fail(tmp_path: Path):
+def test_cli_visual_gate_rejects_empty_evidence_and_exits_zero_only_when_verified(tmp_path: Path):
     cfg = _write_cli_config(tmp_path)
     paper_dir = tmp_path / "sources" / "papers" / "demo-paper"
-    assert cli_main(["--config", str(cfg), "paper", "visual-gate", "demo-paper", "--json"]) == 0
-    assert (paper_dir / "runs" / "visual_fidelity_gate.json").is_file()
+    # Empty workspace with no geometry config / no PDFs MUST fail (no silent exit 0)
+    assert cli_main(["--config", str(cfg), "paper", "visual-gate", "demo-paper", "--json"]) == 1
+    rep_empty = json.loads((paper_dir / "runs" / "visual_fidelity_gate.json").read_text(encoding="utf-8"))
+    assert rep_empty["passed"] is False
+    assert rep_empty["checks"]["annotation_text_primitive_overlap"]["status"] == "missing_evidence"
 
+    # Provide real PDF evidence -> exit 0
+    _write_scatter_pdf(paper_dir / "runs" / "panels" / "fig01" / "fig01_A.pdf", diameter_pt=8.0)
+    assert cli_main(["--config", str(cfg), "paper", "visual-gate", "demo-paper", "--json"]) == 0
+
+    # Introduce forbidden stat call -> exit 1
     bad = paper_dir / "src" / "panels" / "fig01" / "fig01_A.R"
     bad.parent.mkdir(parents=True, exist_ok=True)
     bad.write_text("wilcox.test(x, y)\n", encoding="utf-8")
@@ -515,3 +524,383 @@ def test_cli_slice_orig_exit_zero(tmp_path: Path):
     assert rc == 0
     assert (paper_dir / "review" / "orig_panels" / "fig01" / "A.png").is_file()
     assert (paper_dir / "review" / "orig_panels" / "crop_manifest.json").is_file()
+
+
+# ---- T4 Round 2/2 Regression Tests (All 6 Reviewer-QA Blocking Findings) ----
+
+
+def test_blocker1_requirements_lock_and_lazy_imports():
+    import ast
+
+    skill_root = Path(__file__).resolve().parents[1]
+    lock_text = (skill_root / "requirements.lock.txt").read_text(encoding="utf-8")
+    assert "numpy==" in lock_text
+    assert "PyMuPDF==" in lock_text
+
+    for mod_name in ("visual_gate.py", "slice_orig.py"):
+        tree = ast.parse((skill_root / "rwiki" / mod_name).read_text(encoding="utf-8"))
+        top_imports = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                top_imports.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top_imports.add(node.module.split(".")[0])
+        assert "numpy" not in top_imports, f"{mod_name} should lazy-import numpy"
+        assert "pymupdf" not in top_imports, f"{mod_name} should lazy-import pymupdf"
+        assert "fitz" not in top_imports, f"{mod_name} should lazy-import fitz"
+
+
+def test_blocker2_rejects_unknown_keys_missing_anchors_empty_lists_and_bad_numbers(tmp_path: Path):
+    paper_dir = tmp_path / "paper"
+    pdf = _write_scatter_pdf(paper_dir / "runs" / "panels" / "fig01" / "fig01_A.pdf", diameter_pt=8.0)
+
+    # 1. Unknown config key -> exit 1 / passed False
+    cfg_unknown = paper_dir / "src" / "figures" / "vg_unknown.yaml"
+    cfg_unknown.parent.mkdir(parents=True, exist_ok=True)
+    cfg_unknown.write_text(yaml.safe_dump({"bogus_check": True}), encoding="utf-8")
+    rep = run_visual_gate_on_dir(paper_dir, gate_config_path=cfg_unknown, no_write=True)
+    assert rep["passed"] is False
+    assert "bogus_check" in rep["checks"]["config_validation"]["unknown_keys"]
+
+    # 2. Scatter panel omitting anchor_diameter_pt -> missing_evidence / passed False
+    cfg_no_anchor = paper_dir / "src" / "figures" / "vg_no_anchor.yaml"
+    cfg_no_anchor.write_text(yaml.safe_dump({
+        "cross_fig_scatter_dots": {"panels": [{"id": "fig01_A", "pdf": str(pdf)}]},
+    }), encoding="utf-8")
+    rep_na = run_visual_gate_on_dir(paper_dir, gate_config_path=cfg_no_anchor, no_write=True)
+    assert rep_na["passed"] is False
+    assert rep_na["checks"]["cross_fig_scatter_dots"]["status"] == "missing_evidence"
+
+    # 3. Invalid numeric parameter (max_spread: "five") -> structured JSON passed=False (NO uncaught ValueError)
+    cfg_bad_num = paper_dir / "src" / "figures" / "vg_bad_num.yaml"
+    cfg_bad_num.write_text(yaml.safe_dump({
+        "cross_fig_scatter_dots": {
+            "max_spread": "five",
+            "panels": [{"id": "fig01_A", "pdf": str(pdf), "anchor_diameter_pt": 8.0}],
+        },
+    }), encoding="utf-8")
+    rep_bn = run_visual_gate_on_dir(paper_dir, gate_config_path=cfg_bad_num, no_write=True)
+    assert rep_bn["passed"] is False
+    assert "max_spread" in rep_bn["checks"]["cross_fig_scatter_dots"]["error"]
+
+    # 4. Explicit not_applicable with reason passes cleanly
+    cfg_explicit_na = paper_dir / "src" / "figures" / "vg_na.yaml"
+    cfg_explicit_na.write_text(yaml.safe_dump({
+        "annotation_text_primitive_overlap": {"status": "not_applicable", "reason": "pure schematic"},
+    }), encoding="utf-8")
+    rep_ok = run_visual_gate_on_dir(paper_dir, gate_config_path=cfg_explicit_na, no_write=True)
+    assert rep_ok["passed"] is True
+    assert rep_ok["checks"]["annotation_text_primitive_overlap"]["status"] == "not_applicable"
+
+
+def test_blocker2_gate3_receipt_consumption_and_backward_compatibility(tmp_path: Path):
+    from rwiki.visual_gate import evaluate_gate3_visual_receipt
+
+    # Legacy workspace without Plan A files -> enabled=False, passed=True
+    legacy_dir = tmp_path / "legacy_paper"
+    legacy_dir.mkdir()
+    res_legacy = evaluate_gate3_visual_receipt(legacy_dir)
+    assert res_legacy["enabled"] is False
+    assert res_legacy["passed"] is True
+
+    # Plan A workspace with failing receipt -> blocks Gate 3
+    pa_dir = tmp_path / "plana_paper"
+    (pa_dir / "runs").mkdir(parents=True)
+    (pa_dir / "runs" / "visual_fidelity_gate.json").write_text(json.dumps({
+        "schema_version": 2,
+        "passed": False,
+        "checks": {"cross_fig_scatter_dots": {"status": "missing_evidence", "passed": False}},
+        "tooling_only_notes": ["contact sheet corner trim"],
+    }), encoding="utf-8")
+    res_fail = evaluate_gate3_visual_receipt(pa_dir)
+    assert res_fail["enabled"] is True
+    assert res_fail["passed"] is False
+    assert res_fail["tooling_only_notes"] == ["contact sheet corner trim"]
+
+    # Passing receipt + passing 5-prototype calibration + valid crop_manifest -> passes Gate 3
+    (pa_dir / "src" / "figures").mkdir(parents=True)
+    (pa_dir / "src" / "figures" / "primitives.R").write_text("# ok\n", encoding="utf-8")
+    (pa_dir / "runs" / "prototype_calibration.json").write_text(json.dumps({
+        "passed": True, "primitives_script": "src/figures/primitives.R",
+    }), encoding="utf-8")
+    (pa_dir / "review" / "orig_panels").mkdir(parents=True)
+    (pa_dir / "review" / "orig_panels" / "crop_manifest.json").write_text(json.dumps({
+        "schema_version": 1, "figures": {"fig01": {"panels": {"A": {}}}},
+    }), encoding="utf-8")
+    (pa_dir / "runs" / "visual_fidelity_gate.json").write_text(json.dumps({
+        "schema_version": 2,
+        "passed": True,
+        "checks": {"static_stat_test_scan": {"status": "checked", "passed": True}},
+        "tooling_only_notes": ["contact sheet corner artifact (non-blocking)"],
+    }), encoding="utf-8")
+    res_pass = evaluate_gate3_visual_receipt(pa_dir)
+    assert res_pass["enabled"] is True
+    assert res_pass["passed"] is True
+    assert res_pass["orig_crop_manifest"]["available"] is True
+    assert res_pass["orig_crop_manifest"]["total_panels"] == 1
+    assert res_pass["tooling_only_notes"] == ["contact sheet corner artifact (non-blocking)"]
+
+
+def test_major3_r_static_scanner_four_boundary_cases(tmp_path: Path):
+    panels = tmp_path / "src" / "panels" / "fig01"
+    panels.mkdir(parents=True)
+
+    # 1. Safe custom helpers + multiline string + R 4.0 raw string -> 0 hits
+    safe_script = panels / "fig01_safe.R"
+    safe_script.write_text(
+        'my.wilcox.test <- function(x) x\n'
+        'foo_t.test <- function(x) x\n'
+        'res1 <- my.wilcox.test(1:5)\n'
+        'res2 <- foo_t.test(1:5)\n'
+        'txt1 <- "line1\n'
+        'wilcox.test(a, b)\n'
+        'line3"\n'
+        "txt2 <- 'line1\n"
+        "t.test(a, b)\n"
+        "line3'\n"
+        'txt3 <- r"(cor.test(a, b) and fisher.test(m))"\n'
+        'txt4 <- R"--[kruskal.test(v ~ g)]--"\n',
+        encoding="utf-8",
+    )
+    res_safe = scan_static_stat_tests(tmp_path)
+    assert res_safe["passed"] is True
+    assert res_safe["per_file_inventory"]["src/panels/fig01/fig01_safe.R"] == []
+
+    # 2. Namespace-qualified & multiline calls -> caught with exact starting line numbers
+    bad_script = panels / "fig01_bad.R"
+    bad_script.write_text(
+        "x <- 1\n"
+        "res1 <- stats::wilcox.test(a, b)\n"       # line 2
+        "res2 <- (stats::wilcox.test\n"            # line 3
+        "  (a, b))\n"
+        "res3 <- t.test\n"                         # line 5
+        "  (a, b)\n",
+        encoding="utf-8",
+    )
+    res_bad = scan_static_stat_tests(tmp_path)
+    assert res_bad["passed"] is False
+    hits = res_bad["per_file_inventory"]["src/panels/fig01/fig01_bad.R"]
+    assert [(h["fn"], h["line"]) for h in hits] == [
+        ("wilcox.test", 2),
+        ("wilcox.test", 3),
+        ("t.test", 5),
+    ]
+
+
+def test_major4_heatmap_exact_word_boundary_and_no_plotted_elements_bypass(tmp_path: Path):
+    pdf_path = tmp_path / "hm_boundary.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=240, height=200)
+    for row in range(3):
+        for col in range(3):
+            x0, y0 = 20 + col * 24, 20 + row * 24
+            page.draw_rect(pymupdf.Rect(x0, y0, x0 + 20, y0 + 20), fill=(0.2, 0.4, 0.7), color=(0, 0, 0), width=0.3)
+    # PDF only contains CD4A, CD8A, NFKB1 — NOT CD4, CD8, NFKB!
+    page.insert_text((110, 40), "CD4A  CD8A  NFKB1", fontsize=10)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    res = check_heatmap_cell_and_coverage(
+        pdf_path,
+        orig_aspect=1.0,
+        expected_elements=["CD4", "CD8", "NFKB"],
+        plotted_elements=["CD4", "CD8", "NFKB"],  # must NOT bypass real PDF text!
+        min_coverage=0.80,
+    )
+    assert res["passed"] is False
+    assert res["element_coverage"] == 0.0
+    assert res["missing_elements"] == ["CD4", "CD8", "NFKB"]
+
+
+def test_major4_per_card_pdf_aspect_catches_asymmetric_cards(tmp_path: Path):
+    pdf_path = tmp_path / "two_asym_cards.pdf"
+    doc = pymupdf.open()
+    # Page width=324pt (4.5in), height=144pt (2.0in) -> naive grid division gives 2.25/2.0 = 1.125 (would falsely pass 1.18!)
+    # Actual two cards inside: Card 1 is 90x120pt (AR=0.75), Card 2 is 180x120pt (AR=1.50) -> BOTH deviate >20% from 1.18!
+    page = doc.new_page(width=324, height=144)
+    page.draw_rect(pymupdf.Rect(12, 12, 102, 132), color=(0, 0, 0), width=1.0)
+    page.draw_rect(pymupdf.Rect(120, 12, 300, 132), color=(0, 0, 0), width=1.0)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    res = check_card_aspect_and_canvas_gap(
+        card_checks=[{"id": "fig08_A", "pdf": str(pdf_path), "cards_x": 2, "cards_y": 1, "orig_aspect": 1.18}],
+        base_dir=tmp_path,
+    )
+    assert res["passed"] is False
+    card_rep = res["card_checks"]["fig08_A"]
+    assert card_rep["measurement_mode"] == "per_card_pdf_geometry"
+    aspects = [c["aspect"] for c in card_rep["measured_cards"]]
+    assert aspects == [0.75, 1.5]
+    assert card_rep["passed"] is False
+
+
+def test_major4_canvas_union_area_and_negative_dimensions(tmp_path: Path):
+    # Two identical overlapping 6x6 panels at (0,0) on a 10x10 canvas: union area = 36 -> gap = 64% (> 25% -> FAIL!)
+    res_overlap = check_card_aspect_and_canvas_gap(
+        canvas_checks=[{
+            "id": "overlap_fig",
+            "canvas_width_in": 10.0,
+            "canvas_height_in": 10.0,
+            "panels": {
+                "A": {"x_in": 0.0, "y_in": 0.0, "width_in": 6.0, "height_in": 6.0},
+                "B": {"x_in": 0.0, "y_in": 0.0, "width_in": 6.0, "height_in": 6.0},
+            },
+        }],
+        base_dir=tmp_path,
+    )
+    assert res_overlap["passed"] is False
+    c_ov = res_overlap["canvas_checks"]["overlap_fig"]
+    assert c_ov["area_calculation_mode"] == "union_clipped"
+    assert abs(c_ov["gap_and_placeholder_area_ratio"] - 0.64) < 1e-4
+
+    # Negative canvas dimensions (-5 x -5 has positive product 25!) MUST fail
+    res_neg = check_card_aspect_and_canvas_gap(
+        canvas_checks=[{
+            "id": "neg_fig",
+            "canvas_width_in": -5.0,
+            "canvas_height_in": -5.0,
+            "panels": {"A": {"width_in": 5.0, "height_in": 5.0}},
+        }],
+        base_dir=tmp_path,
+    )
+    assert res_neg["passed"] is False
+
+
+def test_major4_diagonal_segment_exact_intersection(tmp_path: Path):
+    # Diagonal line from (20, 180) to (180, 20): top-left text at (20, 30) is FAR from line -> MUST PASS
+    far_pdf = tmp_path / "diag_far.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=200)
+    page.draw_line((20, 180), (180, 20), color=(0.1, 0.2, 0.6), width=1.2)
+    page.insert_text((20, 30), "P = 0.05", fontsize=10)
+    doc.save(str(far_pdf))
+    doc.close()
+
+    res_far = check_annotation_text_primitive_overlap([far_pdf])
+    assert res_far["passed"] is True
+    assert res_far["collisions"] == []
+
+    # Text placed directly ON the diagonal at (90, 100) -> MUST FAIL
+    hit_pdf = tmp_path / "diag_hit.pdf"
+    doc2 = pymupdf.open()
+    page2 = doc2.new_page(width=200, height=200)
+    page2.draw_line((20, 180), (180, 20), color=(0.1, 0.2, 0.6), width=1.2)
+    page2.insert_text((85, 105), "P = 0.05", fontsize=10)
+    doc2.save(str(hit_pdf))
+    doc2.close()
+
+    res_hit = check_annotation_text_primitive_overlap([hit_pdf])
+    assert res_hit["passed"] is False
+    assert len(res_hit["collisions"]) >= 1
+
+
+def test_major4_blank_pdf_min_count_zero_and_isotropic_pca_indeterminate(tmp_path: Path):
+    blank = tmp_path / "blank.pdf"
+    doc = pymupdf.open()
+    doc.new_page(width=200, height=200)
+    doc.save(str(blank))
+    doc.close()
+
+    res_zero = measure_pdf_vector_circles(blank, min_count=0)
+    assert res_zero["passed"] is False
+    assert res_zero["status"] == "missing_evidence"
+
+    # Symmetric 4x4 grid -> isotropic (λ1/λ2 == 1.0 < 1.15) -> indeterminate, passed=False
+    xs = [float(i) for i in range(4) for _ in range(4)]
+    ys = [float(j) for _ in range(4) for j in range(4)]
+    res_iso = check_spatial_orientation(x=xs, y=ys, expected_angle_deg=0.0)
+    assert res_iso["passed"] is False
+    assert res_iso["status"] == "indeterminate"
+
+
+def test_major5_slice_orig_transactional_rollback_and_unit_and_label_mismatch(tmp_path: Path):
+    paper_dir = tmp_path / "paper"
+    img_path = paper_dir / "extracted" / "pages" / "fig01.png"
+    _write_two_panel_png(img_path)
+
+    # First valid slice
+    spec1 = paper_dir / "review" / "orig_panels" / "crop_spec.yaml"
+    spec1.parent.mkdir(parents=True, exist_ok=True)
+    spec1.write_text(yaml.safe_dump({
+        "unit": "px",
+        "figures": {
+            "fig01": {
+                "source_image": "extracted/pages/fig01.png",
+                "panels": {"A": [0, 0, 50, 60], "B": [50, 0, 100, 60]},
+            },
+        },
+    }), encoding="utf-8")
+    slice_original_panels(paper_dir, paper_id="paper", spec_path=spec1)
+    a_png = paper_dir / "review" / "orig_panels" / "fig01" / "A.png"
+    manifest_p = paper_dir / "review" / "orig_panels" / "crop_manifest.json"
+    old_a_sha = hashlib.sha256(a_png.read_bytes()).hexdigest()
+    old_manifest_sha = hashlib.sha256(manifest_p.read_bytes()).hexdigest()
+
+    # Second slice: A has a NEW box, B is OUT OF BOUNDS -> must roll back completely!
+    spec2 = paper_dir / "review" / "orig_panels" / "crop_spec_bad.yaml"
+    spec2.write_text(yaml.safe_dump({
+        "unit": "px",
+        "figures": {
+            "fig01": {
+                "source_image": "extracted/pages/fig01.png",
+                "panels": {"A": [5, 5, 45, 55], "B": [50, 0, 999, 60]},
+            },
+        },
+    }), encoding="utf-8")
+    with pytest.raises(WikiError, match="越界"):
+        slice_original_panels(paper_dir, paper_id="paper", spec_path=spec2)
+
+    assert hashlib.sha256(a_png.read_bytes()).hexdigest() == old_a_sha
+    assert hashlib.sha256(manifest_p.read_bytes()).hexdigest() == old_manifest_sha
+    assert not list((paper_dir / "review" / "orig_panels").glob(".slice_stage_*"))
+
+    # Auto-split label count mismatch -> explicit WikiError (no silent drop)
+    with pytest.raises(WikiError, match="数量不匹配"):
+        slice_original_panels(
+            paper_dir, paper_id="paper", fig_id="fig01", image_path=img_path,
+            auto_split=True, labels=["A"],
+        )
+
+
+def test_major6_validate_plan_strict_target_alignment_and_bound_compact_notes():
+    # Empty table rejected
+    empty_table = "# Plan\n\n## 4. Figs\n| fig_id | replicated_panels | total_panels | layout_note |\n|---|---:|---:|---|\n"
+    with pytest.raises(WikiError, match="为空"):
+        validate_plan_markdown(empty_table)
+
+    # Duplicate fig_id rejected
+    dup_table = (
+        "# Plan\n\n## 4. Figs\n"
+        "| fig_id | replicated_panels | total_panels | layout_note |\n"
+        "|---|---:|---:|---|\n"
+        "| fig01 | 2 | 2 | ok |\n"
+        "| fig01 | 2 | 2 | ok |\n"
+    )
+    with pytest.raises(WikiError, match="重复"):
+        validate_plan_markdown(dup_table)
+
+    # Missing target figure rejected when target_fig_ids provided
+    one_row = (
+        "# Plan\n\n## 4. Figs\n"
+        "| fig_id | replicated_panels | total_panels | layout_note |\n"
+        "|---|---:|---:|---|\n"
+        "| fig01 | 2 | 2 | ok |\n"
+    )
+    with pytest.raises(WikiError, match="1:1 对齐"):
+        validate_plan_markdown(one_row, target_fig_ids=["fig01", "fig02"])
+
+    # Generic unrelated prose ("其他统计缺口另记") must NOT satisfy fig06 partial gap
+    unbound_prose = (
+        "# Plan\n\n## 4. Figs\n"
+        "| fig_id | replicated_panels | total_panels | layout_note |\n"
+        "|---|---:|---:|---|\n"
+        "| fig06 | 5 | 11 | 待补充 |\n\n"
+        "其他统计缺口另记。\n"
+    )
+    with pytest.raises(WikiError, match="绑定到对应图 ID"):
+        validate_plan_markdown(unbound_prose, target_fig_ids=["fig06"])
+
+    # Legacy tableless plan remains 100% backward-compatible even when target_fig_ids is passed
+    legacy_plan = "# Legacy Plan\n\n## 1. Overview\nNo table here.\n"
+    assert validate_plan_markdown(legacy_plan, target_fig_ids=["fig01", "fig02"])["legacy_compatible"] is True

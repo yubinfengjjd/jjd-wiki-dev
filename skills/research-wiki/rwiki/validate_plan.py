@@ -2,12 +2,20 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from .errors import WikiError
 
 _HEADER_KEYS = ("replicated_panels", "replicated/total", "可复刻面板", "可复刻率", "total_panels")
-_COMPACT_RE = re.compile(r"紧凑|compact|单卡比例|原生比例|缺口|external\s+gap|重排", re.IGNORECASE)
+# Require explicit layout/rearrangement/aspect-lock semantics (not bare "缺口" alone).
+_COMPACT_LAYOUT_RE = re.compile(
+    r"紧凑|compact|单卡比例|原生比例|重排|压缩排版|收拢排版|card\s+aspect|compact\s+layout",
+    re.IGNORECASE,
+)
+_ALL_PARTIAL_SCOPE_RE = re.compile(
+    r"全部(?:部分|外部)?缺口图?|所有(?:部分|外部)?缺口图?|all\s+(?:partial|external[- ]gap)\s+figures?",
+    re.IGNORECASE,
+)
 _FRACTION_RE = re.compile(r"^(\d+)\s*/\s*(\d+)$")
 _INT_RE = re.compile(r"^\d+$")
 _PERCENT_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*%$")
@@ -37,6 +45,10 @@ def _header_is_replicability(cells: list[str]) -> bool:
 
 def _norm_header(cell: str) -> str:
     return re.sub(r"[\s_-]+", " ", cell.strip().strip("`").lower())
+
+
+def _norm_fig_id(fig_id: str) -> str:
+    return str(fig_id or "").strip().strip("`").lower()
 
 
 def _header_roles(cells: list[str]) -> dict[str, int]:
@@ -168,13 +180,23 @@ def parse_replicability_table(plan_text: str) -> dict[str, Any]:
     has_table = False
     idx = 0
     while idx < len(lines):
+        stripped = lines[idx].strip()
+        if stripped.startswith(("- ", "* ", "> ", "#")):
+            idx += 1
+            continue
         cells = _split_md_row(lines[idx])
         if cells is None or not _header_is_replicability(cells):
             idx += 1
             continue
+        # Require a standard GFM separator row on the next line so inline prose examples
+        # mentioning `fig_id | replicated_panels | total_panels` are never misparsed as a table.
+        next_cells = _split_md_row(lines[idx + 1]) if idx + 1 < len(lines) else None
+        if next_cells is None or not _is_separator_row(next_cells):
+            idx += 1
+            continue
         has_table = True
         roles = _header_roles(cells)
-        idx += 1
+        idx += 2
         while idx < len(lines):
             if lines[idx].strip().startswith("<!--") and lines[idx].strip().endswith("-->"):
                 idx += 1
@@ -220,12 +242,26 @@ def _validate_structural_markdown(plan_text: str) -> None:
         raise WikiError("plan.md 结构不完整（需包含非空标题 `# ...` 与至少一个决策小节 `## ...`）")
 
 
-def validate_plan_markdown(plan_text: str, *, require_replicability: bool = False) -> dict[str, Any]:
+def _line_binds_fig_compact_layout(line: str, fig_id: str) -> bool:
+    if not _COMPACT_LAYOUT_RE.search(line):
+        return False
+    if _ALL_PARTIAL_SCOPE_RE.search(line):
+        return True
+    pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(fig_id)}(?![A-Za-z0-9_])", re.IGNORECASE)
+    return bool(pat.search(line))
+
+
+def validate_plan_markdown(
+    plan_text: str,
+    *,
+    require_replicability: bool = False,
+    target_fig_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Validate Gate 1 Markdown plus optional per-figure replicability disclosure.
 
     Legacy plans without the table remain valid by default. When a table is
-    present (or explicitly required), count consistency and compact-layout
-    disclosure for objective external gaps become hard validation rules.
+    present (or explicitly required), empty/duplicate/missing-figure rows,
+    invalid counts, and unbound compact-layout declarations become hard errors.
     """
     _validate_structural_markdown(plan_text)
     parsed = parse_replicability_table(plan_text)
@@ -236,8 +272,34 @@ def validate_plan_markdown(plan_text: str, *, require_replicability: bool = Fals
 
     if parsed["errors"]:
         raise WikiError("plan.md 可复刻率披露表解析失败：" + "；".join(parsed["errors"]))
-    if require_replicability and not parsed["rows"]:
-        raise WikiError("plan.md 逐图可复刻率披露表为空，至少需要一行 replicated_panels / total_panels")
+    if not parsed["rows"]:
+        raise WikiError("plan.md 逐图可复刻率披露表为空，禁止仅保留空表头而不填写逐图数据行")
+
+    seen: dict[str, int] = {}
+    duplicates: list[str] = []
+    for row in parsed["rows"]:
+        key = _norm_fig_id(row["fig_id"])
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] == 2:
+            duplicates.append(str(row["fig_id"]))
+    if duplicates:
+        raise WikiError("plan.md 可复刻率披露表存在重复 fig_id：" + ", ".join(duplicates))
+
+    if target_fig_ids is not None:
+        expected_map = {_norm_fig_id(fid): str(fid) for fid in target_fig_ids if str(fid).strip()}
+        actual_keys = set(seen.keys())
+        expected_keys = set(expected_map.keys())
+        missing_targets = [expected_map[k] for k in sorted(expected_keys - actual_keys)]
+        extra_targets = [
+            str(row["fig_id"]) for row in parsed["rows"] if _norm_fig_id(row["fig_id"]) not in expected_keys
+        ]
+        if missing_targets or extra_targets:
+            parts: list[str] = []
+            if missing_targets:
+                parts.append("缺少目标图: " + ", ".join(missing_targets))
+            if extra_targets:
+                parts.append("存在非目标图多余行: " + ", ".join(extra_targets))
+            raise WikiError("plan.md 可复刻率披露表与计划目标图清单未 1:1 对齐（" + "；".join(parts) + "）")
 
     count_errors: list[str] = []
     partial_rows: list[dict[str, Any]] = []
@@ -259,17 +321,22 @@ def validate_plan_markdown(plan_text: str, *, require_replicability: bool = Fals
     idx = plan_text.find(marker)
     decision_part = plan_text[:idx] if idx != -1 else plan_text
     decision_part = _HTML_COMMENT_RE.sub("", decision_part)
-    decision_part = "\n".join(
-        line for line in decision_part.splitlines() if _split_md_row(line) is None
-    )
+    non_table_lines = [
+        line.strip() for line in decision_part.splitlines()
+        if line.strip() and _split_md_row(line) is None
+    ]
     missing_compact: list[str] = []
     for row in partial_rows:
+        fig_id = str(row["fig_id"])
         note = str(row.get("layout_note") or "")
-        if not (_COMPACT_RE.search(note) or _COMPACT_RE.search(decision_part)):
-            missing_compact.append(str(row["fig_id"]))
+        if _COMPACT_LAYOUT_RE.search(note):
+            continue
+        if any(_line_binds_fig_compact_layout(line, fig_id) for line in non_table_lines):
+            continue
+        missing_compact.append(fig_id)
     if missing_compact:
         raise WikiError(
-            "plan.md 存在 replicated_panels < total_panels 的客观外部缺口，但缺少紧凑/原生比例/缺口重排声明: "
+            "plan.md 存在 replicated_panels < total_panels 的客观外部缺口，但缺少绑定到对应图 ID 的紧凑/单卡比例/原生比例/重排声明: "
             + ", ".join(missing_compact)
         )
 

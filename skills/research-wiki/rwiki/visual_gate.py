@@ -2,6 +2,8 @@
 
 The module is deliberately project-agnostic: every probe takes explicit paths or
 paper-local configuration and returns structured JSON-serializable evidence.
+Heavy optional dependencies (`numpy`, `pymupdf`) are imported lazily inside the
+probes that need them so unrelated CLI commands never fail on import.
 """
 from __future__ import annotations
 
@@ -16,24 +18,87 @@ from pathlib import Path
 from statistics import median
 from typing import Any, Sequence
 
-import numpy as np
-import pymupdf
 import yaml
 
 from .errors import WikiError
 
+# Reject R identifier/accessor prefixes (`my.wilcox.test`, `foo_t.test`, `obj$t.test`),
+# while matching bare `wilcox.test(...)`, namespace-qualified `stats::wilcox.test(...)`,
+# and multiline calls `(stats::wilcox.test\n  (x, y))`.
 STAT_FN_PAT = re.compile(
-    r"\b(wilcox\.test|t\.test|cor\.test|chisq\.test|fisher\.test|kruskal\.test)\s*\("
+    r"(?<![A-Za-z0-9_.$@])(wilcox\.test|t\.test|cor\.test|chisq\.test|fisher\.test|kruskal\.test)\s*\("
 )
 STAT_ANNOTATION_RE = re.compile(
     r"(?:\b(?:P|p|FDR|fdr|padj|p\.adj|R|r|rho|ρ)\s*[=<>≤≥])",
     re.UNICODE,
 )
 _WHITE = (1.0, 1.0, 1.0)
+_KNOWN_GATE_CONFIG_KEYS = frozenset({
+    "schema_version",
+    "annotation_text_primitive_overlap",
+    "overlap_pdfs",
+    "cross_fig_scatter_dots",
+    "heatmap_checks",
+    "heatmap_check",
+    "card_aspect_and_canvas_gap",
+    "spatial_orientation_checks",
+    "spatial_orientation_check",
+    "stat_whitelist",
+    "allowed_stat_counts",
+    "prototype_calibration",
+    "orig_crop_manifest",
+    "tooling_only_notes",
+})
+_RAW_OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
+
+
+def _import_numpy() -> Any:
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise WikiError("缺少依赖 numpy，请先安装 skills/research-wiki/requirements.lock.txt") from exc
+    return np
+
+
+def _import_pymupdf() -> Any:
+    try:
+        import pymupdf  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise WikiError("缺少依赖 PyMuPDF (pymupdf)，请先安装 skills/research-wiki/requirements.lock.txt") from exc
+    return pymupdf
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_number(
+    value: Any,
+    name: str,
+    *,
+    positive: bool = False,
+    non_negative: bool = False,
+    integer: bool = False,
+) -> float | int:
+    if value is None or isinstance(value, bool):
+        raise WikiError(f"参数 {name} 必须是有效数值（收到: {value!r}）")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise WikiError(f"参数 {name} 必须是有效数值（收到: {value!r}）") from exc
+    if not math.isfinite(num):
+        raise WikiError(f"参数 {name} 必须是有限数值（收到: {value!r}）")
+    if integer:
+        if not float(num).is_integer():
+            raise WikiError(f"参数 {name} 必须是整数（收到: {value!r}）")
+        out: float | int = int(num)
+    else:
+        out = num
+    if positive and out <= 0:
+        raise WikiError(f"参数 {name} 必须为正数（收到: {value!r}）")
+    if non_negative and out < 0:
+        raise WikiError(f"参数 {name} 必须为非负数（收到: {value!r}）")
+    return out
 
 
 def _load_structured_file(path: Path) -> Any:
@@ -51,43 +116,68 @@ def _load_structured_file(path: Path) -> Any:
         raise WikiError(f"配置/白名单文件解析失败 {path}: {type(exc).__name__}") from exc
 
 
-def _strip_r_comments_and_strings(text: str) -> str:
-    """Blank R `#` comments and single/double quoted literals, preserving lines.
+def _try_consume_r_raw_string(text: str, start: int, out: list[str]) -> int | None:
+    """Consume an R 4.0+ raw string `r"(...)"` / `R"--[...]--"` preserving newlines."""
+    n = len(text)
+    if start + 2 >= n or text[start] not in ("r", "R"):
+        return None
+    if start > 0 and (text[start - 1].isalnum() or text[start - 1] in ("_", ".")):
+        return None
+    quote = text[start + 1]
+    if quote not in ('"', "'"):
+        return None
+    idx = start + 2
+    dashes = 0
+    while idx < n and text[idx] == "-":
+        dashes += 1
+        idx += 1
+    if idx >= n or text[idx] not in _RAW_OPEN_TO_CLOSE:
+        return None
+    closing_seq = _RAW_OPEN_TO_CLOSE[text[idx]] + ("-" * dashes) + quote
+    end_idx = text.find(closing_seq, idx + 1)
+    stop = (end_idx + len(closing_seq)) if end_idx != -1 else n
+    for pos in range(start, stop):
+        if text[pos] not in "\r\n":
+            out[pos] = " "
+    return stop
 
-    This deliberately uses a small lexer rather than a regex so `#` inside a
-    string and escaped quotes never create false positives or mask real calls.
-    """
+
+def _strip_r_comments_and_strings(text: str) -> str:
+    """Blank R `#` comments, multiline quotes, and R 4.0+ raw strings while preserving line numbers."""
     out = list(text)
-    quote: str | None = None
-    escaped = False
-    commented = False
-    for idx, ch in enumerate(text):
-        if commented:
-            if ch in "\r\n":
-                commented = False
-            else:
-                out[idx] = " "
-            continue
-        if quote is not None:
-            if ch in "\r\n":
-                quote = None
-                escaped = False
-                continue
-            out[idx] = " "
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == quote:
-                quote = None
-            continue
+    n = len(text)
+    idx = 0
+    while idx < n:
+        ch = text[idx]
         if ch == "#":
-            out[idx] = " "
-            commented = True
-        elif ch in ("'", '"'):
-            out[idx] = " "
+            while idx < n and text[idx] not in "\r\n":
+                out[idx] = " "
+                idx += 1
+            continue
+        if ch in ("r", "R"):
+            next_pos = _try_consume_r_raw_string(text, idx, out)
+            if next_pos is not None:
+                idx = next_pos
+                continue
+        if ch in ("'", '"', "`"):
             quote = ch
+            out[idx] = " "
+            idx += 1
             escaped = False
+            while idx < n:
+                cur = text[idx]
+                if cur not in "\r\n":
+                    out[idx] = " "
+                if escaped:
+                    escaped = False
+                elif cur == "\\":
+                    escaped = True
+                elif cur == quote:
+                    idx += 1
+                    break
+                idx += 1
+            continue
+        idx += 1
     return "".join(out)
 
 
@@ -127,9 +217,9 @@ def scan_static_stat_tests(
 ) -> dict[str, Any]:
     """Scan panel R scripts for unapproved statistical-test calls.
 
-    Comments and quoted string literals are stripped before matching, while
-    executable namespace-qualified calls such as `stats::wilcox.test(...)` are
-    still counted.
+    Comments, multiline quoted strings, and R 4.0+ raw strings are stripped
+    before matching across the full script so multiline calls are caught with
+    exact starting line numbers while `my.wilcox.test` / `foo_t.test` are ignored.
     """
     paper_dir = Path(paper_dir)
     panels_root = Path(panels_dir) if panels_dir is not None else paper_dir / "src" / "panels"
@@ -147,13 +237,15 @@ def scan_static_stat_tests(
         try:
             stripped = _strip_r_comments_and_strings(fp.read_text(encoding="utf-8", errors="ignore"))
         except OSError as exc:
-            violations.append({"script": rel, "actual": 0, "allowed": allowed_map.get(rel, 0),
-                               "hits": [], "error": f"无法读取: {type(exc).__name__}"})
+            violations.append({
+                "script": rel, "actual": 0, "allowed": allowed_map.get(rel, 0),
+                "hits": [], "error": f"无法读取: {type(exc).__name__}",
+            })
             continue
         hits: list[dict[str, Any]] = []
-        for lineno, line in enumerate(stripped.splitlines(), 1):
-            for match in STAT_FN_PAT.finditer(line):
-                hits.append({"line": lineno, "fn": match.group(1), "match": match.group(0)})
+        for match in STAT_FN_PAT.finditer(stripped):
+            lineno = stripped.count("\n", 0, match.start()) + 1
+            hits.append({"line": lineno, "fn": match.group(1), "match": match.group(0).strip()})
         per_file[rel] = hits
         actual = len(hits)
         allowed = allowed_map.get(rel, 0)
@@ -161,6 +253,7 @@ def scan_static_stat_tests(
             violations.append({"script": rel, "actual": actual, "allowed": allowed, "hits": hits})
 
     return {
+        "status": "checked",
         "total_panel_scripts_scanned": len(files),
         "scripts_with_stat_calls_count": sum(1 for hits in per_file.values() if hits),
         "per_file_inventory": per_file,
@@ -208,8 +301,9 @@ def _iter_vector_circles(
     *,
     min_diam_pt: float = 1.5,
     max_diam_pt: float = 20.0,
-) -> list[tuple[float, pymupdf.Rect]]:
-    found: list[tuple[float, pymupdf.Rect]] = []
+) -> list[tuple[float, Any]]:
+    pymupdf = _import_pymupdf()
+    found: list[tuple[float, Any]] = []
     with pymupdf.open(str(pdf_path)) as doc:
         for page in doc:
             for drawing in page.get_drawings():
@@ -229,20 +323,43 @@ def measure_pdf_vector_circles(
     min_count: int = 5,
 ) -> dict[str, Any]:
     """Measure vector scatter-dot diameters in a PDF."""
+    min_count_i = int(_parse_number(min_count, "min_count", integer=True))
+    if min_count_i < 1:
+        return {
+            "status": "missing_evidence",
+            "vector_circles_detected": 0,
+            "min_count": min_count_i,
+            "passed": False,
+            "error": f"min_count 必须 >= 1（收到: {min_count!r}），禁止以 0 个点放行空图",
+        }
+    tol_f = float(_parse_number(tol_rel, "tol_rel", non_negative=True))
+    min_d_f = float(_parse_number(min_diam_pt, "min_diam_pt", positive=True))
+    max_d_f = float(_parse_number(max_diam_pt, "max_diam_pt", positive=True))
+    if min_d_f > max_d_f:
+        raise WikiError("min_diam_pt 不能大于 max_diam_pt")
+    anchor_f: float | None = None
+    if anchor_diameter_pt is not None:
+        anchor_f = float(_parse_number(anchor_diameter_pt, "anchor_diameter_pt", positive=True))
+
     pdf_path = Path(pdf_path)
     if not pdf_path.is_file():
-        return {"passed": False, "error": f"Missing PDF: {pdf_path}"}
+        return {"status": "missing_evidence", "passed": False, "error": f"Missing PDF: {pdf_path}"}
     try:
-        circles = _iter_vector_circles(pdf_path, min_diam_pt=min_diam_pt, max_diam_pt=max_diam_pt)
-    except Exception as exc:  # PyMuPDF can raise several concrete parse exceptions.
-        return {"passed": False, "error": f"无法解析 PDF {pdf_path}: {type(exc).__name__}"}
+        circles = _iter_vector_circles(pdf_path, min_diam_pt=min_d_f, max_diam_pt=max_d_f)
+    except WikiError:
+        raise
+    except Exception as exc:
+        return {"status": "checked", "passed": False, "error": f"无法解析 PDF {pdf_path}: {type(exc).__name__}"}
+
     diameters = [item[0] for item in circles]
+    enough = len(diameters) >= min_count_i
     result: dict[str, Any] = {
+        "status": "checked" if enough else "missing_evidence",
         "vector_circles_detected": len(diameters),
-        "min_count": min_count,
-        "passed": len(diameters) >= min_count,
+        "min_count": min_count_i,
+        "passed": enough,
     }
-    if len(diameters) < min_count:
+    if not enough:
         result["error"] = f"Too few vector circles detected ({len(diameters)}) in {pdf_path.name}"
     if diameters:
         med_d = float(median(diameters))
@@ -251,20 +368,18 @@ def measure_pdf_vector_circles(
             "min_diameter_pt": round(float(min(diameters)), 4),
             "max_diameter_pt": round(float(max(diameters)), 4),
         })
-        if anchor_diameter_pt is not None:
-            if anchor_diameter_pt <= 0:
-                raise WikiError("anchor_diameter_pt 必须为正数")
-            rel = abs(med_d - float(anchor_diameter_pt)) / float(anchor_diameter_pt)
+        if anchor_f is not None:
+            rel = abs(med_d - anchor_f) / anchor_f
             result.update({
-                "anchor_diameter_pt": float(anchor_diameter_pt),
+                "anchor_diameter_pt": anchor_f,
                 "relative_deviation": round(rel, 5),
-                "tolerance": tol_rel,
+                "tolerance": tol_f,
             })
-            result["passed"] = len(diameters) >= min_count and rel <= tol_rel
-    elif anchor_diameter_pt is not None:
+            result["passed"] = enough and rel <= tol_f
+    elif anchor_f is not None:
         result.update({
-            "anchor_diameter_pt": float(anchor_diameter_pt),
-            "tolerance": tol_rel,
+            "anchor_diameter_pt": anchor_f,
+            "tolerance": tol_f,
         })
     return result
 
@@ -290,26 +405,56 @@ def check_cross_fig_scatter_dots(
     max_spread: float = 0.05,
 ) -> dict[str, Any]:
     """Check per-panel scatter diameter anchors and cross-figure diameter spread."""
+    tol_default = float(_parse_number(default_tol_rel, "default_tol_rel", non_negative=True))
+    spread_limit = float(_parse_number(max_spread, "max_spread", non_negative=True))
+    if not panel_specs:
+        return {
+            "status": "missing_evidence",
+            "panels": {},
+            "cross_figure_relative_spread": None,
+            "max_allowed_spread": spread_limit,
+            "passed": False,
+            "error": "cross_fig_scatter_dots 面板配置为空，缺少实测证据",
+        }
+
     panels: dict[str, Any] = {}
     medians: list[float] = []
-    individual_ok = bool(panel_specs)
-    for idx, spec in enumerate(panel_specs or []):
+    individual_ok = True
+    any_missing = False
+    for idx, spec in enumerate(panel_specs):
+        if not isinstance(spec, dict):
+            panels[f"panel_{idx + 1}"] = {"status": "missing_evidence", "passed": False, "error": "panel spec must be a mapping"}
+            individual_ok = False
+            any_missing = True
+            continue
         pid = str(spec.get("id") or f"panel_{idx + 1}")
         pdf_value = spec.get("pdf")
         if not pdf_value:
-            panels[pid] = {"passed": False, "error": "missing pdf path"}
+            panels[pid] = {"status": "missing_evidence", "passed": False, "error": "missing pdf path"}
             individual_ok = False
+            any_missing = True
+            continue
+        if spec.get("anchor_diameter_pt") is None:
+            panels[pid] = {
+                "status": "missing_evidence",
+                "passed": False,
+                "error": "缺少原图锚点 anchor_diameter_pt，禁止无锚点放行",
+            }
+            individual_ok = False
+            any_missing = True
             continue
         try:
             res = measure_pdf_vector_circles(
                 _path_with_base(base_dir, pdf_value),
                 anchor_diameter_pt=spec.get("anchor_diameter_pt"),
-                tol_rel=float(spec.get("tol_rel", default_tol_rel)),
-                min_count=int(spec.get("min_count", 5)),
+                tol_rel=float(_parse_number(spec.get("tol_rel", tol_default), "tol_rel", non_negative=True)),
+                min_count=int(_parse_number(spec.get("min_count", 5), "min_count", integer=True)),
             )
         except Exception as exc:
-            res = {"passed": False, "error": f"{type(exc).__name__}: {exc}"}
+            res = {"status": "checked", "passed": False, "error": f"{type(exc).__name__}: {exc}"}
         panels[pid] = res
+        if res.get("status") == "missing_evidence":
+            any_missing = True
         if not res.get("passed"):
             individual_ok = False
         med = res.get("median_diameter_pt")
@@ -320,12 +465,13 @@ def check_cross_fig_scatter_dots(
     spread_ok = True
     if len(medians) >= 2:
         spread = (max(medians) - min(medians)) / min(medians)
-        spread_ok = spread <= max_spread
+        spread_ok = spread <= spread_limit
     return {
+        "status": "missing_evidence" if any_missing else "checked",
         "panels": panels,
         "cross_figure_relative_spread": round(spread, 5) if spread is not None else None,
-        "max_allowed_spread": max_spread,
-        "passed": bool(individual_ok and spread_ok),
+        "max_allowed_spread": spread_limit,
+        "passed": bool(individual_ok and spread_ok and not any_missing),
     }
 
 
@@ -354,6 +500,14 @@ def _iter_rectangle_rects(drawing: dict[str, Any]) -> list[Any]:
     return []
 
 
+def _element_present_in_text(element: str, text: str) -> bool:
+    needle = str(element or "").strip()
+    if not needle:
+        return False
+    pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(needle)}(?![A-Za-z0-9_])", re.IGNORECASE)
+    return bool(pat.search(text))
+
+
 def check_heatmap_cell_and_coverage(
     pdf_path: Path,
     *,
@@ -366,13 +520,23 @@ def check_heatmap_cell_and_coverage(
     max_cell_pt: float = 80.0,
     min_cells: int = 4,
 ) -> dict[str, Any]:
-    """Measure heatmap cell aspect ratio and expected-element coverage."""
-    if orig_aspect <= 0:
-        raise WikiError("orig_aspect 必须为正数")
+    """Measure heatmap cell aspect ratio and PDF-verified expected-element coverage.
+
+    Element matching uses exact token/word boundaries so `CD4` never matches `CD4A`,
+    and `plotted_elements` from config cannot bypass real PDF text verification.
+    """
+    orig_ar = float(_parse_number(orig_aspect, "orig_aspect", positive=True))
+    tol_f = float(_parse_number(aspect_tol_rel, "aspect_tol_rel", non_negative=True))
+    min_cov_f = float(_parse_number(min_coverage, "min_coverage", non_negative=True))
+    min_c_pt = float(_parse_number(min_cell_pt, "min_cell_pt", positive=True))
+    max_c_pt = float(_parse_number(max_cell_pt, "max_cell_pt", positive=True))
+    min_cells_i = int(_parse_number(min_cells, "min_cells", positive=True, integer=True))
+
     pdf_path = Path(pdf_path)
     if not pdf_path.is_file():
-        return {"passed": False, "error": f"Missing PDF: {pdf_path}"}
+        return {"status": "missing_evidence", "passed": False, "error": f"Missing PDF: {pdf_path}"}
 
+    pymupdf = _import_pymupdf()
     cells: list[tuple[float, float]] = []
     text_parts: list[str] = []
     try:
@@ -386,7 +550,7 @@ def check_heatmap_cell_and_coverage(
                         continue
                     for rect in _iter_rectangle_rects(drawing):
                         w, h = float(rect.width), float(rect.height)
-                        if not (min_cell_pt <= w <= max_cell_pt and min_cell_pt <= h <= max_cell_pt):
+                        if not (min_c_pt <= w <= max_c_pt and min_c_pt <= h <= max_c_pt):
                             continue
                         if w > 0.9 * pw or h > 0.9 * ph:
                             continue
@@ -395,26 +559,28 @@ def check_heatmap_cell_and_coverage(
                             continue
                         cells.append((w, h))
     except Exception as exc:
-        return {"passed": False, "error": f"无法解析 PDF {pdf_path}: {type(exc).__name__}"}
+        return {"status": "checked", "passed": False, "error": f"无法解析 PDF {pdf_path}: {type(exc).__name__}"}
 
+    enough_cells = len(cells) >= min_cells_i
     result: dict[str, Any] = {
+        "status": "checked" if enough_cells else "missing_evidence",
         "heatmap_cells_detected": len(cells),
         "cells_detected": len(cells),
-        "min_cells": min_cells,
+        "min_cells": min_cells_i,
     }
     aspect_ok = False
     if cells:
         med_w = float(median([cell[0] for cell in cells]))
         med_h = float(median([cell[1] for cell in cells]))
         aspect = med_w / max(med_h, 1e-9)
-        rel = abs(aspect - float(orig_aspect)) / float(orig_aspect)
-        aspect_ok = rel <= aspect_tol_rel
+        rel = abs(aspect - orig_ar) / orig_ar
+        aspect_ok = rel <= tol_f
         result.update({
             "median_cell_pt": [round(med_w, 3), round(med_h, 3)],
             "cell_aspect_w_over_h": round(aspect, 5),
-            "orig_anchor_aspect": float(orig_aspect),
+            "orig_anchor_aspect": orig_ar,
             "relative_deviation": round(rel, 5),
-            "tolerance": aspect_tol_rel,
+            "tolerance": tol_f,
         })
     else:
         result["error"] = f"Too few heatmap cells detected ({len(cells)}) in {pdf_path.name}"
@@ -424,26 +590,130 @@ def check_heatmap_cell_and_coverage(
     matched: list[str] = []
     missing: list[str] = []
     if expected_elements is not None:
-        plotted_text = "\n".join(str(item) for item in (plotted_elements or [])).casefold()
-        pdf_text = "\n".join(text_parts).casefold()
-        for element in expected_elements:
-            needle = str(element).casefold()
-            if needle and (needle in plotted_text or needle in pdf_text):
-                matched.append(str(element))
-            else:
-                missing.append(str(element))
-        coverage = len(matched) / len(expected_elements) if expected_elements else 1.0
-        coverage_ok = coverage >= min_coverage
-        result.update({
-            "expected_elements": list(expected_elements),
-            "matched_elements": matched,
-            "missing_elements": missing,
-            "element_coverage": round(coverage, 5),
-            "min_coverage": min_coverage,
-        })
+        if len(expected_elements) == 0:
+            result["status"] = "missing_evidence"
+            result["error"] = "expected_elements 为空列表，缺少点名元素清单"
+            coverage_ok = False
+        else:
+            pdf_text = "\n".join(text_parts)
+            # Only real PDF text counts; config-supplied plotted_elements cannot fake coverage.
+            for element in expected_elements:
+                if _element_present_in_text(str(element), pdf_text):
+                    matched.append(str(element))
+                else:
+                    missing.append(str(element))
+            coverage = len(matched) / len(expected_elements)
+            coverage_ok = coverage >= min_cov_f
+            result.update({
+                "expected_elements": list(expected_elements),
+                "matched_elements": matched,
+                "missing_elements": missing,
+                "element_coverage": round(coverage, 5),
+                "min_coverage": min_cov_f,
+                "evidence_source": "pdf_text",
+            })
+            if plotted_elements is not None:
+                result["ignored_unverified_plotted_elements_count"] = len(plotted_elements)
 
-    result["passed"] = bool(len(cells) >= min_cells and aspect_ok and coverage_ok)
+    result["passed"] = bool(enough_cells and aspect_ok and coverage_ok)
     return result
+
+
+def _extract_pdf_card_rects(page: Any) -> list[tuple[float, float, float, float]]:
+    """Extract distinct top-level card frame/box rectangles from a composite PDF page."""
+    pw, ph = float(page.rect.width), float(page.rect.height)
+    raw_rects: list[tuple[float, float, float, float]] = []
+    for drawing in page.get_drawings():
+        for rect in _iter_rectangle_rects(drawing):
+            x0, y0, x1, y1 = float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)
+            w, h = x1 - x0, y1 - y0
+            if w < 0.10 * pw or h < 0.10 * ph:
+                continue
+            if w > 0.95 * pw and h > 0.95 * ph:
+                continue
+            raw_rects.append((x0, y0, x1, y1))
+
+    # Deduplicate near-identical rects (e.g. fill + stroke of same card)
+    deduped: list[tuple[float, float, float, float]] = []
+    for cand in sorted(raw_rects, key=lambda r: (-(r[2] - r[0]) * (r[3] - r[1]), r[1], r[0])):
+        if any(
+            abs(cand[0] - prev[0]) <= 2.0 and abs(cand[1] - prev[1]) <= 2.0
+            and abs(cand[2] - prev[2]) <= 2.0 and abs(cand[3] - prev[3]) <= 2.0
+            for prev in deduped
+        ):
+            continue
+        # Skip boxes strictly nested inside an already-selected outer card frame
+        if any(
+            prev[0] - 1.0 <= cand[0] and prev[1] - 1.0 <= cand[1]
+            and cand[2] <= prev[2] + 1.0 and cand[3] <= prev[3] + 1.0
+            for prev in deduped
+        ):
+            continue
+        deduped.append(cand)
+    deduped.sort(key=lambda r: (round(r[1], 1), round(r[0], 1)))
+    return deduped
+
+
+def _rect_union_area(rects: list[tuple[float, float, float, float]], canvas_w: float, canvas_h: float) -> float:
+    """Exact 2D union area of axis-aligned rectangles clipped to [0, canvas_w] x [0, canvas_h]."""
+    clipped: list[tuple[float, float, float, float]] = []
+    xs_set: set[float] = set()
+    for x0, y0, x1, y1 in rects:
+        cx0 = max(0.0, min(canvas_w, x0))
+        cy0 = max(0.0, min(canvas_h, y0))
+        cx1 = max(0.0, min(canvas_w, x1))
+        cy1 = max(0.0, min(canvas_h, y1))
+        if cx1 > cx0 and cy1 > cy0:
+            clipped.append((cx0, cy0, cx1, cy1))
+            xs_set.add(cx0)
+            xs_set.add(cx1)
+    if not clipped:
+        return 0.0
+    xs = sorted(xs_set)
+    area = 0.0
+    for i in range(len(xs) - 1):
+        xa, xb = xs[i], xs[i + 1]
+        dx = xb - xa
+        if dx <= 0:
+            continue
+        intervals = sorted((y0, y1) for x0, y0, x1, y1 in clipped if x0 <= xa and x1 >= xb)
+        if not intervals:
+            continue
+        cur_y0, cur_y1 = intervals[0]
+        covered_y = 0.0
+        for ny0, ny1 in intervals[1:]:
+            if ny0 <= cur_y1:
+                cur_y1 = max(cur_y1, ny1)
+            else:
+                covered_y += cur_y1 - cur_y0
+                cur_y0, cur_y1 = ny0, ny1
+        covered_y += cur_y1 - cur_y0
+        area += dx * covered_y
+    return area
+
+
+def _extract_panel_rect(panel: dict[str, Any]) -> tuple[tuple[float, float, float, float] | None, float]:
+    """Return (optional (x0,y0,x1,y1), positive area) for a panel or banner dict."""
+    if "bbox" in panel and isinstance(panel["bbox"], (list, tuple)) and len(panel["bbox"]) == 4:
+        x0 = float(_parse_number(panel["bbox"][0], "bbox[0]"))
+        y0 = float(_parse_number(panel["bbox"][1], "bbox[1]"))
+        x1 = float(_parse_number(panel["bbox"][2], "bbox[2]"))
+        y1 = float(_parse_number(panel["bbox"][3], "bbox[3]"))
+        if x1 <= x0 or y1 <= y0:
+            raise WikiError(f"panel bbox 宽/高必须为正数: {panel['bbox']!r}")
+        return (x0, y0, x1, y1), (x1 - x0) * (y1 - y0)
+
+    w_raw = panel.get("width_in", panel.get("w_in"))
+    h_raw = panel.get("height_in", panel.get("h_in"))
+    w = float(_parse_number(w_raw, "width_in", positive=True))
+    h = float(_parse_number(h_raw, "height_in", positive=True))
+    x_raw = panel.get("x_in", panel.get("x0", panel.get("x")))
+    y_raw = panel.get("y_in", panel.get("y0", panel.get("y")))
+    if x_raw is not None and y_raw is not None:
+        x0 = float(_parse_number(x_raw, "x_in"))
+        y0 = float(_parse_number(y_raw, "y_in"))
+        return (x0, y0, x0 + w, y0 + h), w * h
+    return None, w * h
 
 
 def check_card_aspect_and_canvas_gap(
@@ -454,105 +724,176 @@ def check_card_aspect_and_canvas_gap(
     card_tol_rel: float = 0.20,
     max_gap_ratio: float = 0.25,
 ) -> dict[str, Any]:
-    """Check composite single-card aspect and canvas gap/placeholder ratio."""
+    """Check composite single-card aspect (per-card PDF geometry) and exact canvas gap ratio."""
+    tol_default = float(_parse_number(card_tol_rel, "card_tol_rel", non_negative=True))
+    gap_default = float(_parse_number(max_gap_ratio, "max_gap_ratio", non_negative=True))
     card_results: dict[str, Any] = {}
     card_ok = True
     for idx, item in enumerate(card_checks or []):
-        cid = str(item.get("id") or f"card_{idx + 1}")
+        cid = str(item.get("id") or f"card_{idx + 1}") if isinstance(item, dict) else f"card_{idx + 1}"
         try:
+            if not isinstance(item, dict):
+                raise WikiError("card check 必须是对象")
+            cards_x = int(_parse_number(item.get("cards_x", 1), "cards_x", positive=True, integer=True))
+            cards_y = int(_parse_number(item.get("cards_y", 1), "cards_y", positive=True, integer=True))
+            orig_aspect = float(_parse_number(item.get("orig_aspect"), "orig_aspect", positive=True))
+            tol = float(_parse_number(item.get("tol_rel", tol_default), "tol_rel", non_negative=True))
+
+            measured_cards: list[dict[str, Any]] = []
             if item.get("pdf"):
                 pdf_path = _path_with_base(base_dir, item["pdf"])
                 if not pdf_path.is_file():
                     raise WikiError(f"Missing PDF: {pdf_path}")
+                pymupdf = _import_pymupdf()
                 with pymupdf.open(str(pdf_path)) as doc:
-                    rect = doc[0].rect
+                    page = doc[0]
+                    rect = page.rect
                     width_in = float(rect.width) / 72.0
                     height_in = float(rect.height) / 72.0
+                    if cards_x * cards_y > 1 or item.get("measure_individual_cards"):
+                        card_rects = _extract_pdf_card_rects(page)
+                        if len(card_rects) >= 2:
+                            for c_idx, (x0, y0, x1, y1) in enumerate(card_rects, 1):
+                                cw_in = (x1 - x0) / 72.0
+                                ch_in = (y1 - y0) / 72.0
+                                c_ar = cw_in / ch_in
+                                c_rel = abs(c_ar - orig_aspect) / orig_aspect
+                                measured_cards.append({
+                                    "card_index": c_idx,
+                                    "size_in": [round(cw_in, 4), round(ch_in, 4)],
+                                    "aspect": round(c_ar, 5),
+                                    "relative_deviation": round(c_rel, 5),
+                                    "passed": c_rel <= tol,
+                                })
             else:
-                width_in = float(item.get("width_in"))
-                height_in = float(item.get("height_in"))
-            cards_x = int(item.get("cards_x", 1))
-            cards_y = int(item.get("cards_y", 1))
-            orig_aspect = float(item.get("orig_aspect"))
-            if cards_x < 1 or cards_y < 1 or height_in <= 0 or orig_aspect <= 0:
-                raise WikiError("cards_x/cards_y/height_in/orig_aspect 必须为正值")
-            single_w = width_in / cards_x
-            single_h = height_in / cards_y
-            aspect = single_w / single_h
-            tol = float(item.get("tol_rel", card_tol_rel))
-            rel = abs(aspect - orig_aspect) / orig_aspect
-            passed = rel <= tol
-            card_results[cid] = {
-                "rendered_size_in": [round(width_in, 4), round(height_in, 4)],
-                "single_card_size_in": [round(single_w, 4), round(single_h, 4)],
-                "single_card_aspect": round(aspect, 5),
-                "orig_anchor_aspect": orig_aspect,
-                "relative_deviation": round(rel, 5),
-                "tolerance": tol,
-                "passed": passed,
-            }
+                width_in = float(_parse_number(item.get("width_in"), "width_in", positive=True))
+                height_in = float(_parse_number(item.get("height_in"), "height_in", positive=True))
+
+            if measured_cards:
+                max_rel = max(c["relative_deviation"] for c in measured_cards)
+                passed = all(c["passed"] for c in measured_cards)
+                card_results[cid] = {
+                    "status": "checked",
+                    "rendered_size_in": [round(width_in, 4), round(height_in, 4)],
+                    "measurement_mode": "per_card_pdf_geometry",
+                    "measured_cards": measured_cards,
+                    "single_card_aspect": measured_cards[0]["aspect"],
+                    "orig_anchor_aspect": orig_aspect,
+                    "max_relative_deviation": round(max_rel, 5),
+                    "relative_deviation": round(max_rel, 5),
+                    "tolerance": tol,
+                    "passed": passed,
+                }
+            else:
+                single_w = width_in / cards_x
+                single_h = height_in / cards_y
+                aspect = single_w / single_h
+                rel = abs(aspect - orig_aspect) / orig_aspect
+                passed = rel <= tol
+                card_results[cid] = {
+                    "status": "checked",
+                    "rendered_size_in": [round(width_in, 4), round(height_in, 4)],
+                    "measurement_mode": "page_grid_division",
+                    "single_card_size_in": [round(single_w, 4), round(single_h, 4)],
+                    "single_card_aspect": round(aspect, 5),
+                    "orig_anchor_aspect": orig_aspect,
+                    "relative_deviation": round(rel, 5),
+                    "tolerance": tol,
+                    "passed": passed,
+                }
         except Exception as exc:
-            card_results[cid] = {"passed": False, "error": f"{type(exc).__name__}: {exc}"}
-            passed = False
+            card_results[cid] = {"status": "checked", "passed": False, "error": f"{type(exc).__name__}: {exc}"}
         card_ok = card_ok and bool(card_results[cid].get("passed"))
 
     canvas_results: dict[str, Any] = {}
     canvas_ok = True
     for idx, item in enumerate(canvas_checks or []):
-        cid = str(item.get("id") or f"canvas_{idx + 1}")
+        cid = str(item.get("id") or f"canvas_{idx + 1}") if isinstance(item, dict) else f"canvas_{idx + 1}"
         try:
-            canvas_w = float(item.get("canvas_width_in"))
-            canvas_h = float(item.get("canvas_height_in"))
+            if not isinstance(item, dict):
+                raise WikiError("canvas check 必须是对象")
+            canvas_w = float(_parse_number(item.get("canvas_width_in"), "canvas_width_in", positive=True))
+            canvas_h = float(_parse_number(item.get("canvas_height_in"), "canvas_height_in", positive=True))
             total_area = canvas_w * canvas_h
-            if total_area <= 0:
-                raise WikiError("canvas_width_in/canvas_height_in 必须为正数")
             panels = item.get("panels") if isinstance(item.get("panels"), dict) else {}
-            real_area = 0.0
-            placeholder_area = 0.0
+            if not panels:
+                raise WikiError("canvas_checks.panels 不能为空")
+
+            real_rects: list[tuple[float, float, float, float]] = []
+            real_area_unpositioned = 0.0
+            placeholder_rects: list[tuple[float, float, float, float]] = []
+            placeholder_area_unpositioned = 0.0
             placeholder_panels: list[str] = []
+
             for pid, panel in panels.items():
                 if not isinstance(panel, dict):
-                    continue
-                area = float(panel.get("width_in", 0.0)) * float(panel.get("height_in", 0.0))
+                    raise WikiError(f"panel {pid!r} 必须是对象")
+                rect, area = _extract_panel_rect(panel)
                 marker = (str(panel.get("wiki_skeleton", "")) + " " + str(panel.get("native_fn", ""))).lower()
-                if "placeholder" in marker or "make_minimal_gap_panel" in marker:
-                    placeholder_area += area
+                is_ph = "placeholder" in marker or "make_minimal_gap_panel" in marker
+                if is_ph:
                     placeholder_panels.append(str(pid))
+                    if rect is not None:
+                        placeholder_rects.append(rect)
+                    else:
+                        placeholder_area_unpositioned += area
                 else:
-                    real_area += area
-            banner_area = 0.0
+                    if rect is not None:
+                        real_rects.append(rect)
+                    else:
+                        real_area_unpositioned += area
+
             for banner in item.get("banners") or []:
                 if isinstance(banner, dict):
-                    bw = float(banner.get("w_in", banner.get("width_in", 0.0)))
-                    bh = float(banner.get("h_in", banner.get("height_in", 0.0)))
-                    banner_area += bw * bh
-            occupied = real_area + banner_area
-            gap_ratio = 1.0 - occupied / total_area
-            limit = float(item.get("max_gap_ratio", max_gap_ratio))
+                    rect, area = _extract_panel_rect(banner)
+                    if rect is not None:
+                        real_rects.append(rect)
+                    else:
+                        real_area_unpositioned += area
+
+            if real_rects:
+                occupied_real = _rect_union_area(real_rects, canvas_w, canvas_h) + real_area_unpositioned
+                occupied_real = min(occupied_real, total_area)
+                area_mode = "union_clipped"
+            else:
+                occupied_real = min(real_area_unpositioned, total_area)
+                area_mode = "sum_clamped"
+
+            placeholder_area = (
+                min(_rect_union_area(placeholder_rects, canvas_w, canvas_h) + placeholder_area_unpositioned, total_area)
+                if placeholder_rects else min(placeholder_area_unpositioned, total_area)
+            )
+            gap_ratio = max(0.0, 1.0 - occupied_real / total_area)
+            limit = float(_parse_number(item.get("max_gap_ratio", gap_default), "max_gap_ratio", non_negative=True))
             passed = len(placeholder_panels) == 0 and gap_ratio <= limit
             canvas_results[cid] = {
+                "status": "checked",
                 "canvas_in": [canvas_w, canvas_h],
+                "area_calculation_mode": area_mode,
                 "rendered_real_panels": len(panels) - len(placeholder_panels),
                 "placeholder_panels": placeholder_panels,
                 "placeholder_panels_on_canvas": placeholder_panels,
                 "placeholder_area_ratio": round(placeholder_area / total_area, 5),
-                "occupied_real_area_ratio": round(occupied / total_area, 5),
+                "occupied_real_area_ratio": round(occupied_real / total_area, 5),
                 "gap_and_placeholder_area_ratio": round(gap_ratio, 5),
                 "max_allowed_gap_ratio": limit,
                 "passed": passed,
             }
         except Exception as exc:
-            canvas_results[cid] = {"passed": False, "error": f"{type(exc).__name__}: {exc}"}
+            canvas_results[cid] = {"status": "checked", "passed": False, "error": f"{type(exc).__name__}: {exc}"}
         canvas_ok = canvas_ok and bool(canvas_results[cid].get("passed"))
 
+    has_any = bool(card_results or canvas_results)
     return {
+        "status": "checked" if has_any else "missing_evidence",
         "card_checks": card_results,
         "canvas_checks": canvas_results,
-        "passed": bool((card_results or canvas_results) and card_ok and canvas_ok),
+        "passed": bool(has_any and card_ok and canvas_ok),
+        **({} if has_any else {"error": "card_checks 与 canvas_checks 均为空，缺少实测证据"}),
     }
 
 
-def _line_annotation_entries(page: pymupdf.Page) -> list[dict[str, Any]]:
+def _line_annotation_entries(page: Any) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     try:
         data = page.get_text("dict")
@@ -595,9 +936,58 @@ def _circle_overlap_bbox(drawing: dict[str, Any]) -> list[float] | None:
     return None
 
 
-def _data_primitive_bboxes(page: pymupdf.Page) -> list[list[float]]:
+def _intersects(a: list[float], b: list[float]) -> bool:
+    return not (a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1])
+
+
+def _segment_intersects_rect(
+    x1: float, y1: float, x2: float, y2: float, rect: list[float],
+) -> bool:
+    """Liang-Barsky exact line-segment vs axis-aligned rectangle intersection."""
+    rx0, ry0, rx1, ry1 = rect
+    dx = x2 - x1
+    dy = y2 - y1
+    p = (-dx, dx, -dy, dy)
+    q = (x1 - rx0, rx1 - x1, y1 - ry0, ry1 - y1)
+    u1, u2 = 0.0, 1.0
+    for pi, qi in zip(p, q):
+        if abs(pi) <= 1e-12:
+            if qi < 0.0:
+                return False
+        else:
+            t = qi / pi
+            if pi < 0.0:
+                if t > u2:
+                    return False
+                if t > u1:
+                    u1 = t
+            else:
+                if t < u1:
+                    return False
+                if t < u2:
+                    u2 = t
+    return u1 <= u2
+
+
+def _bezier_chords(p0: Any, p1: Any, p2: Any, p3: Any, steps: int = 12) -> list[tuple[float, float, float, float]]:
+    pts: list[tuple[float, float]] = []
+    x0, y0 = float(p0.x), float(p0.y)
+    x1, y1 = float(p1.x), float(p1.y)
+    x2, y2 = float(p2.x), float(p2.y)
+    x3, y3 = float(p3.x), float(p3.y)
+    for i in range(steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        bx = mt**3 * x0 + 3 * mt**2 * t * x1 + 3 * mt * t**2 * x2 + t**3 * x3
+        by = mt**3 * y0 + 3 * mt**2 * t * y1 + 3 * mt * t**2 * y2 + t**3 * y3
+        pts.append((bx, by))
+    return [(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) for i in range(steps)]
+
+
+def _data_primitives(page: Any) -> list[dict[str, Any]]:
+    """Extract typed data primitives (rects + exact segments/curve chords)."""
     pw, ph = float(page.rect.width), float(page.rect.height)
-    primitives: list[list[float]] = []
+    primitives: list[dict[str, Any]] = []
     for drawing in page.get_drawings():
         rect = drawing.get("rect")
         if rect is None:
@@ -612,24 +1002,59 @@ def _data_primitive_bboxes(page: pymupdf.Page) -> list[list[float]]:
         if fill is None and len(items) == 1 and items[0][0] == "re":
             if w * h > 0.5 * pw * ph:
                 continue
-        keep = False
-        if any(item and item[0] == "c" for item in items):
-            keep = True
-        elif fill is not None and not _is_white_fill(fill):
-            keep = True
-        elif drawing.get("color") is not None:
-            if len(items) > 1 or any(item and item[0] in ("c", "qu", "re") for item in items):
-                keep = True
-            elif len(items) == 1 and items[0][0] == "l" and w >= 1.5 and h >= 1.5:
-                keep = True
-        if keep:
-            circle_bbox = _circle_overlap_bbox(drawing)
-            primitives.append(circle_bbox if circle_bbox is not None else [float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)])
+
+        # 1. Vector circles (compact tight square bbox)
+        circle_bbox = _circle_overlap_bbox(drawing)
+        if circle_bbox is not None:
+            primitives.append({"kind": "circle", "bbox": circle_bbox})
+            continue
+
+        # 2. Filled non-white rectangles/quads/bars
+        if fill is not None and not _is_white_fill(fill):
+            rects = _iter_rectangle_rects(drawing)
+            if rects:
+                for r in rects:
+                    primitives.append({"kind": "rect", "bbox": [float(r.x0), float(r.y0), float(r.x1), float(r.y1)]})
+            else:
+                primitives.append({"kind": "rect", "bbox": [float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)]})
+            continue
+
+        # 3. Stroked curves/lines/polylines -> exact segments (avoid diagonal bbox false positives)
+        if drawing.get("color") is not None:
+            segs: list[tuple[float, float, float, float]] = []
+            for item in items:
+                if not item:
+                    continue
+                op = item[0]
+                if op == "l" and len(item) >= 3:
+                    p0, p1 = item[1], item[2]
+                    segs.append((float(p0.x), float(p0.y), float(p1.x), float(p1.y)))
+                elif op == "c" and len(item) >= 5:
+                    segs.extend(_bezier_chords(item[1], item[2], item[3], item[4]))
+                elif op == "re" and len(item) >= 2:
+                    r = item[1]
+                    primitives.append({"kind": "rect", "bbox": [float(r.x0), float(r.y0), float(r.x1), float(r.y1)]})
+                elif op == "qu" and len(item) >= 2 and hasattr(item[1], "rect"):
+                    r = item[1].rect
+                    primitives.append({"kind": "rect", "bbox": [float(r.x0), float(r.y0), float(r.x1), float(r.y1)]})
+            if segs:
+                primitives.append({
+                    "kind": "segments",
+                    "bbox": [float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)],
+                    "segments": segs,
+                })
     return primitives
 
 
-def _intersects(a: list[float], b: list[float]) -> bool:
-    return not (a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1])
+def _primitive_hits_rect(primitive: dict[str, Any], rect: list[float]) -> bool:
+    if not _intersects(rect, primitive["bbox"]):
+        return False
+    if primitive["kind"] == "segments":
+        return any(
+            _segment_intersects_rect(x1, y1, x2, y2, rect)
+            for x1, y1, x2, y2 in primitive["segments"]
+        )
+    return True
 
 
 def check_annotation_text_primitive_overlap(
@@ -638,30 +1063,43 @@ def check_annotation_text_primitive_overlap(
     padding_pt: float = 0.5,
 ) -> dict[str, Any]:
     """Detect statistical annotation text colliding with vector data primitives."""
+    pad = float(_parse_number(padding_pt, "padding_pt", non_negative=True))
+    if not pdf_paths:
+        return {
+            "status": "missing_evidence",
+            "pdfs_scanned": 0,
+            "stat_annotations_found": 0,
+            "collisions": [],
+            "passed": False,
+            "error": "未提供任何矢量 PDF 供统计文本防重叠检测",
+        }
+    pymupdf = _import_pymupdf()
     collisions: list[dict[str, Any]] = []
     annotation_count = 0
     scanned = 0
-    for raw_path in pdf_paths or []:
+    for raw_path in pdf_paths:
         pdf_path = Path(raw_path)
         if not pdf_path.is_file():
             raise WikiError(f"Missing PDF for overlap probe: {pdf_path}")
         scanned += 1
         with pymupdf.open(str(pdf_path)) as doc:
             for page in doc:
-                primitives = _data_primitive_bboxes(page)
+                primitives = _data_primitives(page)
                 for entry in _line_annotation_entries(page):
                     annotation_count += 1
                     x0, y0, x1, y1 = entry["bbox"]
-                    padded = [x0 - padding_pt, y0 - padding_pt, x1 + padding_pt, y1 + padding_pt]
+                    padded = [x0 - pad, y0 - pad, x1 + pad, y1 + pad]
                     for primitive in primitives:
-                        if _intersects(padded, primitive):
+                        if _primitive_hits_rect(primitive, padded):
                             collisions.append({
                                 "pdf": str(pdf_path),
                                 "text": entry["text"],
                                 "text_bbox": entry["bbox"],
-                                "primitive_bbox": primitive,
+                                "primitive_bbox": primitive["bbox"],
+                                "primitive_kind": primitive["kind"],
                             })
     return {
+        "status": "checked",
         "pdfs_scanned": scanned,
         "stat_annotations_found": annotation_count,
         "collisions": collisions,
@@ -732,13 +1170,18 @@ def check_spatial_orientation(
     expected_angle_deg: float = 0.0,
     max_angle_diff_deg: float = 30.0,
     expected_orientation: str | None = None,
+    min_anisotropy_ratio: float = 1.15,
 ) -> dict[str, Any]:
     """Check spatial-slice orientation using coordinates, a table, or vector dots."""
+    exp_ang = float(_parse_number(expected_angle_deg, "expected_angle_deg"))
+    max_diff = float(_parse_number(max_angle_diff_deg, "max_angle_diff_deg", non_negative=True))
+    min_aniso = float(_parse_number(min_anisotropy_ratio, "min_anisotropy_ratio", positive=True))
+
     source = "direct"
     try:
         if x is not None and y is not None:
-            xs = [float(v) for v in x]
-            ys = [float(v) for v in y]
+            xs = [float(_parse_number(v, "x")) for v in x]
+            ys = [float(_parse_number(v, "y")) for v in y]
         elif table_path is not None:
             source = "table"
             xs, ys = _read_coordinate_table(
@@ -758,35 +1201,56 @@ def check_spatial_orientation(
             raise WikiError("x/y 坐标长度不一致")
         xs, ys = _transform_points(xs, ys, transform)
     except WikiError as exc:
-        return {"passed": False, "error": str(exc), "source": source}
+        return {"status": "missing_evidence", "passed": False, "error": str(exc), "source": source}
 
     result: dict[str, Any] = {
+        "status": "checked",
         "source": source,
         "transform": transform,
         "n_points": len(xs),
-        "expected_angle_deg": float(expected_angle_deg),
-        "max_angle_diff_deg": float(max_angle_diff_deg),
+        "expected_angle_deg": exp_ang,
+        "max_angle_diff_deg": max_diff,
     }
     if len(xs) < 2:
+        result["status"] = "missing_evidence"
         result["error"] = f"坐标点不足（{len(xs)} < 2）"
         result["passed"] = False
         return result
 
+    np = _import_numpy()
     bbox_w = float(max(xs) - min(xs))
     bbox_h = float(max(ys) - min(ys))
-    pts = np.column_stack([np.asarray(xs, dtype=float) - float(np.mean(xs)),
-                           np.asarray(ys, dtype=float) - float(np.mean(ys))])
+    pts = np.column_stack([
+        np.asarray(xs, dtype=float) - float(np.mean(xs)),
+        np.asarray(ys, dtype=float) - float(np.mean(ys)),
+    ])
     cov = np.cov(pts.T)
     if not np.isfinite(cov).all() or float(np.max(np.abs(cov))) <= 1e-12:
         result.update({
+            "status": "indeterminate",
             "bbox_w": round(bbox_w, 4), "bbox_h": round(bbox_h, 4),
             "error": "坐标协方差退化，无法估计主轴角度", "passed": False,
         })
         return result
     eigvals, eigvecs = np.linalg.eigh(cov)
+    lam_min = float(min(eigvals))
+    lam_max = float(max(eigvals))
+    anisotropy = (lam_max / lam_min) if lam_min > 1e-12 else float("inf")
+    if lam_min > 1e-12 and anisotropy < min_aniso:
+        result.update({
+            "status": "indeterminate",
+            "bbox_w": round(bbox_w, 4),
+            "bbox_h": round(bbox_h, 4),
+            "anisotropy_ratio": round(anisotropy, 4),
+            "min_anisotropy_ratio": min_aniso,
+            "error": f"点阵近似各向同性（λ1/λ2 = {anisotropy:.3f} < {min_aniso}），无唯一主轴方向，无法判定朝向",
+            "passed": False,
+        })
+        return result
+
     major = eigvecs[:, int(np.argmax(eigvals))]
     angle = math.degrees(math.atan2(float(major[1]), float(major[0]))) % 180.0
-    raw_diff = abs(angle - float(expected_angle_deg)) % 180.0
+    raw_diff = abs(angle - exp_ang) % 180.0
     angle_diff = min(raw_diff, 180.0 - raw_diff)
     is_horizontal = bbox_w > bbox_h
     orientation_ok = True
@@ -796,10 +1260,11 @@ def check_spatial_orientation(
         orientation_ok = bbox_h > bbox_w
     elif expected_orientation is not None:
         return {**result, "error": f"未知 expected_orientation: {expected_orientation!r}", "passed": False}
-    passed = angle_diff <= max_angle_diff_deg and orientation_ok
+    passed = angle_diff <= max_diff and orientation_ok
     result.update({
         "bbox_w": round(bbox_w, 4),
         "bbox_h": round(bbox_h, 4),
+        "anisotropy_ratio": round(anisotropy, 4) if math.isfinite(anisotropy) else None,
         "is_horizontal": is_horizontal,
         "angle_deg": round(angle, 4),
         "angle_diff_deg": round(angle_diff, 4),
@@ -818,18 +1283,33 @@ def _resolve_list(value: Any) -> list[Any]:
     return [value]
 
 
+def _check_not_applicable(section: Any) -> dict[str, Any] | None:
+    if not isinstance(section, dict):
+        return None
+    if section.get("status") == "not_applicable" or section.get("not_applicable") is True:
+        reason = str(section.get("reason") or "").strip()
+        if not reason:
+            return {
+                "status": "missing_evidence",
+                "passed": False,
+                "error": "声明 not_applicable 时必须提供非空 reason 说明",
+            }
+        return {"status": "not_applicable", "reason": reason, "passed": True}
+    return None
+
+
 def _pdf_list_from_config(section: Any, cfg: dict[str, Any]) -> tuple[list[Any], float]:
     padding = 0.5
     paths: list[Any] = []
     if isinstance(section, dict):
-        padding = float(section.get("padding_pt", padding))
+        padding = float(_parse_number(section.get("padding_pt", padding), "padding_pt", non_negative=True))
         for key in ("pdfs", "pdf_paths", "overlap_pdfs"):
-            if section.get(key):
+            if key in section:
                 paths = _resolve_list(section.get(key))
                 break
     elif section:
         paths = _resolve_list(section)
-    if not paths and cfg.get("overlap_pdfs"):
+    if not paths and "overlap_pdfs" in cfg:
         paths = _resolve_list(cfg.get("overlap_pdfs"))
     return paths, padding
 
@@ -889,9 +1369,20 @@ def _auto_panel_spec_requested(value: Any) -> bool:
 
 def _safe_check(fn, *args, **kwargs) -> dict[str, Any]:
     try:
-        return fn(*args, **kwargs)
+        res = fn(*args, **kwargs)
+        if isinstance(res, dict) and "status" not in res:
+            res["status"] = "checked"
+        return res
     except Exception as exc:
-        return {"passed": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"status": "checked", "passed": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _write_report(target: Path, report: dict[str, Any]) -> None:
+    report["report_path"] = str(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp, target)
 
 
 def run_visual_gate_on_dir(
@@ -903,141 +1394,416 @@ def run_visual_gate_on_dir(
     out_path: Path | None = None,
     no_write: bool = False,
 ) -> dict[str, Any]:
-    """Run all configured Plan A visual-fidelity probes for one paper directory."""
+    """Run all configured Plan A visual-fidelity probes for one paper directory.
+
+    Enforces strict three-state evidence semantics (`checked`, `not_applicable`,
+    `missing_evidence`): empty configs, missing anchors, unknown check keys, or
+    invalid numeric parameters never silently exit 0.
+    """
     paper_dir = Path(paper_dir).resolve()
-    cfg_path = _existing_input_path_with_base(paper_dir, gate_config_path) if gate_config_path is not None else paper_dir / "src" / "figures" / "visual_gate.yaml"
-    cfg: dict[str, Any] = {}
-    if cfg_path.is_file():
-        loaded = _load_structured_file(cfg_path)
-        if loaded is not None and not isinstance(loaded, dict):
-            raise WikiError(f"visual_gate 配置必须是对象: {cfg_path}")
-        cfg = loaded or {}
-    elif gate_config_path is not None:
-        raise WikiError(f"visual_gate 配置不存在: {cfg_path}")
-
-    wl_path = _existing_input_path_with_base(paper_dir, whitelist_path) if whitelist_path is not None else paper_dir / "src" / "figures" / "stat_whitelist.json"
-    effective_whitelist = wl_path if wl_path.is_file() or whitelist_path is not None else None
-    checks: dict[str, Any] = {}
-    checks["static_stat_test_scan"] = _safe_check(
-        scan_static_stat_tests, paper_dir, whitelist_path=effective_whitelist,
+    cfg_path = (
+        _existing_input_path_with_base(paper_dir, gate_config_path)
+        if gate_config_path is not None
+        else paper_dir / "src" / "figures" / "visual_gate.yaml"
     )
+    cfg: dict[str, Any] = {}
+    config_errors: list[str] = []
+    if cfg_path.is_file():
+        try:
+            loaded = _load_structured_file(cfg_path)
+            if loaded is not None and not isinstance(loaded, dict):
+                config_errors.append(f"visual_gate 配置必须是对象: {cfg_path}")
+            else:
+                cfg = loaded or {}
+        except WikiError as exc:
+            config_errors.append(str(exc))
+    elif gate_config_path is not None:
+        config_errors.append(f"visual_gate 配置不存在: {cfg_path}")
 
-    overlap_section = cfg.get("annotation_text_primitive_overlap")
-    overlap_values, padding = _pdf_list_from_config(overlap_section, cfg)
-    auto_discovered = False
-    if not overlap_values:
-        panels_pdf_root = paper_dir / "runs" / "panels"
-        if panels_pdf_root.is_dir():
-            overlap_values = [p for p in sorted(panels_pdf_root.rglob("*.pdf"))]
-            auto_discovered = bool(overlap_values)
-    if overlap_values:
-        overlap_paths = [_path_with_base(paper_dir, value) for value in overlap_values]
-        checks["annotation_text_primitive_overlap"] = _safe_check(
-            check_annotation_text_primitive_overlap, overlap_paths, padding_pt=padding,
-        )
-        checks["annotation_text_primitive_overlap"]["auto_discovered"] = auto_discovered
-    else:
-        checks["annotation_text_primitive_overlap"] = {
-            "pdfs_scanned": 0, "stat_annotations_found": 0, "collisions": [],
-            "skipped": True, "passed": True,
+    unknown_keys = sorted(str(k) for k in cfg.keys() if k not in _KNOWN_GATE_CONFIG_KEYS)
+    if unknown_keys:
+        config_errors.append(f"visual_gate 配置包含未知检查项/键名: {', '.join(unknown_keys)}")
+
+    wl_path = (
+        _existing_input_path_with_base(paper_dir, whitelist_path)
+        if whitelist_path is not None
+        else paper_dir / "src" / "figures" / "stat_whitelist.json"
+    )
+    effective_whitelist = wl_path if wl_path.is_file() or whitelist_path is not None else None
+    inline_wl = cfg.get("stat_whitelist") or cfg.get("allowed_stat_counts")
+
+    checks: dict[str, Any] = {}
+    if config_errors:
+        checks["config_validation"] = {
+            "status": "missing_evidence",
+            "passed": False,
+            "unknown_keys": unknown_keys,
+            "errors": config_errors,
+            "error": "；".join(config_errors),
         }
 
-    scatter_section = cfg.get("cross_fig_scatter_dots")
-    if scatter_section:
-        if isinstance(scatter_section, dict):
-            default_tol = float(scatter_section.get("default_tol_rel", 0.15))
-            spread = float(scatter_section.get("max_spread", 0.05))
-            if "panels" in scatter_section or "panel_specs" in scatter_section:
-                panel_specs = _normalize_check_items(scatter_section.get("panels") or scatter_section.get("panel_specs") or [])
-            else:
-                panel_specs = _normalize_check_items(scatter_section)
+    checks["static_stat_test_scan"] = _safe_check(
+        scan_static_stat_tests,
+        paper_dir,
+        whitelist=inline_wl if isinstance(inline_wl, dict) and effective_whitelist is None else None,
+        whitelist_path=effective_whitelist,
+    )
+
+    geometry_evidence_keys: list[str] = []
+
+    # 1. Annotation text vs data primitive overlap
+    overlap_explicit = "annotation_text_primitive_overlap" in cfg or "overlap_pdfs" in cfg
+    overlap_section = cfg.get("annotation_text_primitive_overlap")
+    na = _check_not_applicable(overlap_section)
+    if na is not None:
+        checks["annotation_text_primitive_overlap"] = na
+        if na["passed"]:
+            geometry_evidence_keys.append("annotation_text_primitive_overlap")
+    else:
+        try:
+            overlap_values, padding = _pdf_list_from_config(overlap_section, cfg)
+            auto_discovered = False
+            if not overlap_values and not overlap_explicit:
+                panels_pdf_root = paper_dir / "runs" / "panels"
+                if panels_pdf_root.is_dir():
+                    overlap_values = [p for p in sorted(panels_pdf_root.rglob("*.pdf"))]
+                    auto_discovered = bool(overlap_values)
+            if overlap_values:
+                overlap_paths = [_path_with_base(paper_dir, value) for value in overlap_values]
+                checks["annotation_text_primitive_overlap"] = _safe_check(
+                    check_annotation_text_primitive_overlap, overlap_paths, padding_pt=padding,
+                )
+                checks["annotation_text_primitive_overlap"]["auto_discovered"] = auto_discovered
+                geometry_evidence_keys.append("annotation_text_primitive_overlap")
+            elif overlap_explicit:
+                checks["annotation_text_primitive_overlap"] = {
+                    "status": "missing_evidence",
+                    "pdfs_scanned": 0,
+                    "stat_annotations_found": 0,
+                    "collisions": [],
+                    "passed": False,
+                    "error": "annotation_text_primitive_overlap 配置为空列表，缺少 PDF 证据",
+                }
+        except Exception as exc:
+            checks["annotation_text_primitive_overlap"] = {
+                "status": "checked",
+                "passed": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            geometry_evidence_keys.append("annotation_text_primitive_overlap")
+
+    # 2. Cross-figure scatter dots
+    if "cross_fig_scatter_dots" in cfg:
+        scatter_section = cfg.get("cross_fig_scatter_dots")
+        na = _check_not_applicable(scatter_section)
+        if na is not None:
+            checks["cross_fig_scatter_dots"] = na
+            if na["passed"]:
+                geometry_evidence_keys.append("cross_fig_scatter_dots")
         else:
-            panel_specs = _normalize_check_items(scatter_section)
-            default_tol = 0.15
-            spread = 0.05
-        checks["cross_fig_scatter_dots"] = _safe_check(
-            check_cross_fig_scatter_dots, panel_specs, base_dir=paper_dir,
-            default_tol_rel=default_tol, max_spread=spread,
-        )
+            def _run_scatter() -> dict[str, Any]:
+                if isinstance(scatter_section, dict):
+                    default_tol = float(_parse_number(scatter_section.get("default_tol_rel", 0.15), "default_tol_rel", non_negative=True))
+                    spread = float(_parse_number(scatter_section.get("max_spread", 0.05), "max_spread", non_negative=True))
+                    if "panels" in scatter_section or "panel_specs" in scatter_section:
+                        raw_panels = scatter_section.get("panels") if "panels" in scatter_section else scatter_section.get("panel_specs")
+                        panel_specs = _normalize_check_items(raw_panels)
+                    else:
+                        panel_specs = _normalize_check_items(scatter_section)
+                else:
+                    panel_specs = _normalize_check_items(scatter_section)
+                    default_tol = 0.15
+                    spread = 0.05
+                return check_cross_fig_scatter_dots(
+                    panel_specs, base_dir=paper_dir, default_tol_rel=default_tol, max_spread=spread,
+                )
 
-    heatmap_section = cfg.get("heatmap_checks") or cfg.get("heatmap_check")
-    if heatmap_section:
-        heatmap_items = _normalize_check_items(heatmap_section)
-        heatmap_results: dict[str, Any] = {}
-        heatmap_ok = bool(heatmap_items)
-        for idx, item in enumerate(heatmap_items):
-            if not isinstance(item, dict):
-                heatmap_results[f"heatmap_{idx + 1}"] = {"passed": False, "error": "heatmap check must be a mapping"}
-                heatmap_ok = False
-                continue
-            hid = str(item.get("id") or f"heatmap_{idx + 1}")
-            kwargs = {k: v for k, v in item.items() if k not in {"id", "pdf", "pdf_path"}}
-            pdf_value = item.get("pdf") or item.get("pdf_path")
-            heatmap_results[hid] = _safe_check(
-                check_heatmap_cell_and_coverage, _path_with_base(paper_dir, pdf_value or ""), **kwargs,
-            )
-            heatmap_ok = heatmap_ok and bool(heatmap_results[hid].get("passed"))
-        checks["heatmap_checks"] = {"checks": heatmap_results, "passed": heatmap_ok}
+            checks["cross_fig_scatter_dots"] = _safe_check(_run_scatter)
+            geometry_evidence_keys.append("cross_fig_scatter_dots")
 
-    card_section = cfg.get("card_aspect_and_canvas_gap")
-    if card_section:
-        if card_section is True:
-            card_section = {}
-        if not isinstance(card_section, dict):
-            raise WikiError("card_aspect_and_canvas_gap 配置必须是对象或 true")
-        card_checks = card_section.get("card_checks")
-        canvas_checks = card_section.get("canvas_checks")
-        auto_panel_spec = bool(card_section.get("auto_panel_spec") or card_section.get("use_panel_spec") or card_section.get("enabled"))
-        if (canvas_checks is None and auto_panel_spec) or _auto_panel_spec_requested(canvas_checks):
-            canvas_checks = _panel_spec_canvas_checks(paper_dir)
-        card_checks = _normalize_check_items(card_checks)
-        canvas_checks = _normalize_check_items(canvas_checks)
-        checks["card_aspect_and_canvas_gap"] = _safe_check(
-            check_card_aspect_and_canvas_gap,
-            card_checks=card_checks,
-            canvas_checks=canvas_checks,
-            base_dir=paper_dir,
-            card_tol_rel=float(card_section.get("card_tol_rel", 0.20)),
-            max_gap_ratio=float(card_section.get("max_gap_ratio", 0.25)),
-        )
+    # 3. Heatmap checks
+    if "heatmap_checks" in cfg or "heatmap_check" in cfg:
+        heatmap_section = cfg.get("heatmap_checks") if "heatmap_checks" in cfg else cfg.get("heatmap_check")
+        na = _check_not_applicable(heatmap_section)
+        if na is not None:
+            checks["heatmap_checks"] = na
+            if na["passed"]:
+                geometry_evidence_keys.append("heatmap_checks")
+        else:
+            heatmap_items = _normalize_check_items(heatmap_section)
+            if not heatmap_items:
+                checks["heatmap_checks"] = {
+                    "status": "missing_evidence",
+                    "checks": {},
+                    "passed": False,
+                    "error": "heatmap_checks 配置为空，缺少热图实测证据",
+                }
+            else:
+                heatmap_results: dict[str, Any] = {}
+                heatmap_ok = True
+                any_missing = False
+                for idx, item in enumerate(heatmap_items):
+                    if not isinstance(item, dict):
+                        heatmap_results[f"heatmap_{idx + 1}"] = {"status": "missing_evidence", "passed": False, "error": "heatmap check must be a mapping"}
+                        heatmap_ok = False
+                        any_missing = True
+                        continue
+                    hid = str(item.get("id") or f"heatmap_{idx + 1}")
+                    kwargs = {k: v for k, v in item.items() if k not in {"id", "pdf", "pdf_path"}}
+                    pdf_value = item.get("pdf") or item.get("pdf_path")
+                    if not pdf_value:
+                        heatmap_results[hid] = {"status": "missing_evidence", "passed": False, "error": "missing pdf path"}
+                    else:
+                        heatmap_results[hid] = _safe_check(
+                            check_heatmap_cell_and_coverage, _path_with_base(paper_dir, pdf_value), **kwargs,
+                        )
+                    if heatmap_results[hid].get("status") == "missing_evidence":
+                        any_missing = True
+                    heatmap_ok = heatmap_ok and bool(heatmap_results[hid].get("passed"))
+                checks["heatmap_checks"] = {
+                    "status": "missing_evidence" if any_missing else "checked",
+                    "checks": heatmap_results,
+                    "passed": bool(heatmap_ok and not any_missing),
+                }
+            geometry_evidence_keys.append("heatmap_checks")
 
-    spatial_section = cfg.get("spatial_orientation_checks") or cfg.get("spatial_orientation_check")
-    if spatial_section:
-        spatial_items = _normalize_check_items(spatial_section)
-        spatial_results: dict[str, Any] = {}
-        spatial_ok = bool(spatial_items)
-        for idx, item in enumerate(spatial_items):
-            if not isinstance(item, dict):
-                spatial_results[f"spatial_{idx + 1}"] = {"passed": False, "error": "spatial check must be a mapping"}
-                spatial_ok = False
-                continue
-            sid = str(item.get("id") or f"spatial_{idx + 1}")
-            kwargs = dict(item)
-            kwargs.pop("id", None)
-            for key in ("table_path", "pdf_path"):
-                if kwargs.get(key):
-                    kwargs[key] = _path_with_base(paper_dir, kwargs[key])
-            spatial_results[sid] = _safe_check(check_spatial_orientation, **kwargs)
-            spatial_ok = spatial_ok and bool(spatial_results[sid].get("passed"))
-        checks["spatial_orientation_checks"] = {"checks": spatial_results, "passed": spatial_ok}
+    # 4. Card aspect & canvas gap
+    if "card_aspect_and_canvas_gap" in cfg:
+        card_section = cfg.get("card_aspect_and_canvas_gap")
+        na = _check_not_applicable(card_section)
+        if na is not None:
+            checks["card_aspect_and_canvas_gap"] = na
+            if na["passed"]:
+                geometry_evidence_keys.append("card_aspect_and_canvas_gap")
+        else:
+            def _run_card_canvas() -> dict[str, Any]:
+                sec = {} if card_section is True else card_section
+                if not isinstance(sec, dict):
+                    raise WikiError("card_aspect_and_canvas_gap 配置必须是对象或 true")
+                card_checks = sec.get("card_checks")
+                canvas_checks = sec.get("canvas_checks")
+                auto_panel_spec = bool(sec.get("auto_panel_spec") or sec.get("use_panel_spec") or sec.get("enabled"))
+                if (canvas_checks is None and auto_panel_spec) or _auto_panel_spec_requested(canvas_checks):
+                    canvas_checks = _panel_spec_canvas_checks(paper_dir)
+                return check_card_aspect_and_canvas_gap(
+                    card_checks=_normalize_check_items(card_checks),
+                    canvas_checks=_normalize_check_items(canvas_checks),
+                    base_dir=paper_dir,
+                    card_tol_rel=float(_parse_number(sec.get("card_tol_rel", 0.20), "card_tol_rel", non_negative=True)),
+                    max_gap_ratio=float(_parse_number(sec.get("max_gap_ratio", 0.25), "max_gap_ratio", non_negative=True)),
+                )
 
-    passed = all(bool(check.get("passed")) for check in checks.values())
+            checks["card_aspect_and_canvas_gap"] = _safe_check(_run_card_canvas)
+            geometry_evidence_keys.append("card_aspect_and_canvas_gap")
+
+    # 5. Spatial orientation
+    if "spatial_orientation_checks" in cfg or "spatial_orientation_check" in cfg:
+        spatial_section = cfg.get("spatial_orientation_checks") if "spatial_orientation_checks" in cfg else cfg.get("spatial_orientation_check")
+        na = _check_not_applicable(spatial_section)
+        if na is not None:
+            checks["spatial_orientation_checks"] = na
+            if na["passed"]:
+                geometry_evidence_keys.append("spatial_orientation_checks")
+        else:
+            spatial_items = _normalize_check_items(spatial_section)
+            if not spatial_items:
+                checks["spatial_orientation_checks"] = {
+                    "status": "missing_evidence",
+                    "checks": {},
+                    "passed": False,
+                    "error": "spatial_orientation_checks 配置为空，缺少空间朝向证据",
+                }
+            else:
+                spatial_results: dict[str, Any] = {}
+                spatial_ok = True
+                any_missing = False
+                for idx, item in enumerate(spatial_items):
+                    if not isinstance(item, dict):
+                        spatial_results[f"spatial_{idx + 1}"] = {"status": "missing_evidence", "passed": False, "error": "spatial check must be a mapping"}
+                        spatial_ok = False
+                        any_missing = True
+                        continue
+                    sid = str(item.get("id") or f"spatial_{idx + 1}")
+                    kwargs = dict(item)
+                    kwargs.pop("id", None)
+                    for key in ("table_path", "pdf_path"):
+                        if kwargs.get(key):
+                            kwargs[key] = _path_with_base(paper_dir, kwargs[key])
+                    spatial_results[sid] = _safe_check(check_spatial_orientation, **kwargs)
+                    if spatial_results[sid].get("status") == "missing_evidence":
+                        any_missing = True
+                    spatial_ok = spatial_ok and bool(spatial_results[sid].get("passed"))
+                checks["spatial_orientation_checks"] = {
+                    "status": "missing_evidence" if any_missing else "checked",
+                    "checks": spatial_results,
+                    "passed": bool(spatial_ok and not any_missing),
+                }
+            geometry_evidence_keys.append("spatial_orientation_checks")
+
+    # Prevent silent exit 0 when zero geometry evidence was evaluated
+    if not geometry_evidence_keys and "annotation_text_primitive_overlap" not in checks:
+        checks["annotation_text_primitive_overlap"] = {
+            "status": "missing_evidence",
+            "pdfs_scanned": 0,
+            "stat_annotations_found": 0,
+            "collisions": [],
+            "passed": False,
+            "error": "未配置任何几何门禁探针且 runs/panels/ 无矢量 PDF 证据，禁止空证据静默放行",
+        }
+
+    # Optional Stage 6 5-prototype calibration & orig_panels crop_manifest metadata
+    proto_info = _inspect_prototype_calibration(paper_dir, cfg.get("prototype_calibration"))
+    if proto_info is not None:
+        checks["prototype_calibration"] = proto_info
+
+    manifest_info = _inspect_orig_crop_manifest(paper_dir, cfg.get("orig_crop_manifest"))
+    tooling_notes: list[str] = []
+    if isinstance(cfg.get("tooling_only_notes"), list):
+        tooling_notes.extend(str(item) for item in cfg["tooling_only_notes"] if str(item).strip())
+    if manifest_info.get("tooling_warning"):
+        tooling_notes.append(str(manifest_info["tooling_warning"]))
+
+    passed = bool(checks) and all(
+        bool(check.get("passed")) and check.get("status") in {"checked", "not_applicable"}
+        for check in checks.values()
+    )
     report: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "paper_id": paper_id or paper_dir.name,
         "generated_utc": _utc_now(),
         "passed": bool(passed),
         "checks": checks,
+        "orig_crop_manifest": manifest_info,
+        "tooling_only_notes": tooling_notes,
         "report_path": None,
     }
     target = Path(out_path) if out_path is not None else paper_dir / "runs" / "visual_fidelity_gate.json"
     if not no_write:
-        report["report_path"] = str(target)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-        os.replace(tmp, target)
+        _write_report(target, report)
     return report
+
+
+def _inspect_prototype_calibration(paper_dir: Path, cfg_section: Any) -> dict[str, Any] | None:
+    """Validate Stage 6 5-prototype calibration receipt & primitives.R when configured or present."""
+    receipt_path = paper_dir / "runs" / "prototype_calibration.json"
+    if cfg_section is None and not receipt_path.is_file():
+        return None
+    na = _check_not_applicable(cfg_section)
+    if na is not None:
+        return na
+    if isinstance(cfg_section, dict) and cfg_section.get("receipt"):
+        receipt_path = _path_with_base(paper_dir, cfg_section["receipt"])
+    if not receipt_path.is_file():
+        return {
+            "status": "missing_evidence",
+            "passed": False,
+            "error": f"缺少 Stage 6 五原型定标收据: {receipt_path.name}",
+        }
+    try:
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"status": "checked", "passed": False, "error": f"五原型定标收据 JSON 解析失败: {type(exc).__name__}"}
+    if not isinstance(data, dict):
+        return {"status": "checked", "passed": False, "error": "五原型定标收据必须是 JSON 对象"}
+    prim_rel = data.get("primitives_script") or (cfg_section.get("primitives_script") if isinstance(cfg_section, dict) else None)
+    prim_ok = True
+    if prim_rel:
+        prim_ok = _path_with_base(paper_dir, prim_rel).is_file()
+    passed = bool(data.get("passed") is True and prim_ok)
+    res: dict[str, Any] = {
+        "status": "checked",
+        "receipt": str(receipt_path.relative_to(paper_dir).as_posix()) if receipt_path.is_relative_to(paper_dir) else str(receipt_path),
+        "primitives_script_exists": prim_ok,
+        "passed": passed,
+    }
+    if not passed:
+        res["error"] = "五原型定标收据未通过或 primitives.R 缺失"
+    return res
+
+
+def _inspect_orig_crop_manifest(paper_dir: Path, cfg_section: Any) -> dict[str, Any]:
+    """Inspect Stage 4 review/orig_panels/crop_manifest.json for Stage 6 reuse."""
+    manifest_path = paper_dir / "review" / "orig_panels" / "crop_manifest.json"
+    if isinstance(cfg_section, dict) and cfg_section.get("path"):
+        manifest_path = _path_with_base(paper_dir, cfg_section["path"])
+    if not manifest_path.is_file():
+        return {"available": False, "path": "review/orig_panels/crop_manifest.json", "total_panels": 0}
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("figures"), dict):
+            return {"available": False, "path": "review/orig_panels/crop_manifest.json", "tooling_warning": "crop_manifest.json 格式异常"}
+        total_panels = sum(len((fig or {}).get("panels") or {}) for fig in data["figures"].values() if isinstance(fig, dict))
+        return {
+            "available": True,
+            "path": "review/orig_panels/crop_manifest.json",
+            "total_figures": len(data["figures"]),
+            "total_panels": total_panels,
+        }
+    except (OSError, ValueError) as exc:
+        return {"available": False, "path": "review/orig_panels/crop_manifest.json", "tooling_warning": f"crop_manifest.json 读取失败: {type(exc).__name__}"}
+
+
+def evaluate_gate3_visual_receipt(paper_dir: Path) -> dict[str, Any]:
+    """Consume Plan A visual gate receipt during Gate 3 when enabled for this paper.
+
+    100% backward-compatible: workspaces without `runs/visual_fidelity_gate.json`,
+    `src/figures/visual_gate.yaml`, or `runs/prototype_calibration.json` return
+    `enabled=False, passed=True` so historical papers are unaffected.
+    """
+    paper_dir = Path(paper_dir).resolve()
+    receipt_path = paper_dir / "runs" / "visual_fidelity_gate.json"
+    cfg_path = paper_dir / "src" / "figures" / "visual_gate.yaml"
+    proto_path = paper_dir / "runs" / "prototype_calibration.json"
+    manifest_info = _inspect_orig_crop_manifest(paper_dir, None)
+
+    if not (receipt_path.is_file() or cfg_path.is_file() or proto_path.is_file()):
+        return {
+            "enabled": False,
+            "passed": True,
+            "reasons": [],
+            "orig_crop_manifest": manifest_info,
+            "tooling_only_notes": [],
+        }
+
+    reasons: list[str] = []
+    tooling_notes: list[str] = []
+    if manifest_info.get("tooling_warning"):
+        tooling_notes.append(str(manifest_info["tooling_warning"]))
+
+    if not receipt_path.is_file():
+        reasons.append("已启用 Plan A 视觉门禁但缺少 runs/visual_fidelity_gate.json，请先运行 rwiki paper visual-gate")
+    else:
+        try:
+            data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            reasons.append(f"runs/visual_fidelity_gate.json 读取/解析失败: {type(exc).__name__}")
+            data = None
+        if isinstance(data, dict):
+            if isinstance(data.get("tooling_only_notes"), list):
+                tooling_notes.extend(str(item) for item in data["tooling_only_notes"] if str(item).strip())
+            checks = data.get("checks") if isinstance(data.get("checks"), dict) else {}
+            missing_checks = [k for k, v in checks.items() if isinstance(v, dict) and v.get("status") == "missing_evidence"]
+            if missing_checks:
+                reasons.append(f"visual_fidelity_gate.json 存在未补齐证据项: {', '.join(missing_checks)}")
+            if data.get("passed") is not True:
+                failed_checks = [k for k, v in checks.items() if isinstance(v, dict) and not v.get("passed")]
+                detail = f"（未通过: {', '.join(failed_checks)}）" if failed_checks else ""
+                reasons.append(f"runs/visual_fidelity_gate.json 机器视觉门禁未通过{detail}")
+        elif data is not None:
+            reasons.append("runs/visual_fidelity_gate.json 必须是 JSON 对象")
+
+    if proto_path.is_file():
+        proto = _inspect_prototype_calibration(paper_dir, None)
+        if proto is not None and not proto.get("passed"):
+            reasons.append(str(proto.get("error") or "Stage 6 五原型定标收据未通过"))
+
+    return {
+        "enabled": True,
+        "passed": len(reasons) == 0,
+        "reasons": reasons,
+        "orig_crop_manifest": manifest_info,
+        "tooling_only_notes": tooling_notes,
+    }
 
 
 def run_visual_gate(

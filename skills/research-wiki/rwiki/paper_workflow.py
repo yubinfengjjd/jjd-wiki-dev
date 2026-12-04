@@ -461,10 +461,10 @@ def build_plan_projection(pdir: Path, meta: dict, *, plan_text: str | None = Non
     }
 
 
-def _validate_plan_markdown(plan_text: str) -> None:
+def _validate_plan_markdown(plan_text: str, *, target_fig_ids: list[str] | None = None) -> None:
     """Ensure plan.md is structurally valid; replicability rules live in validate_plan.py."""
     from .validate_plan import validate_plan_markdown
-    validate_plan_markdown(plan_text)
+    validate_plan_markdown(plan_text, target_fig_ids=target_fig_ids)
 
 
 def _plan_upstream_drift(pdir: Path, meta: dict) -> list[tuple[str, str]]:
@@ -508,7 +508,7 @@ def compute_plan_digest(pdir: Path, meta: dict) -> tuple[str | None, bool]:
         return None, False
     try:
         plan_text = plan_path.read_text(encoding="utf-8")
-        _validate_plan_markdown(plan_text)
+        _validate_plan_markdown(plan_text, target_fig_ids=_target_figure_slugs(meta) if meta.get("figures") else None)
     except (OSError, UnicodeDecodeError, WikiError):
         return None, False
     if compute_parse_digest(pdir) is None:
@@ -1127,7 +1127,7 @@ def approve_gate(
                     plan_text = plan_path.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError) as exc:
                     raise WikiError(f"无法读取 plan.md: {type(exc).__name__}") from exc
-                _validate_plan_markdown(plan_text)
+                _validate_plan_markdown(plan_text, target_fig_ids=_target_figure_slugs(meta) if meta.get("figures") else None)
                 live_dec_sha = extract_plan_decision_sha256(plan_text)
                 meta["plan_decision_block_sha256"] = live_dec_sha
                 parsed_scale = parse_plan_scale_strategy(plan_text)
@@ -1828,7 +1828,17 @@ def _evaluate_gates_live(config: Config, pdir: Path, meta: dict) -> dict[str, An
                     "reasons": [],
                 }
 
-        all_passed = bool(per_figure) and all(v["passed"] for v in per_figure.values()) and not unreviewed_panels
+        from .visual_gate import evaluate_gate3_visual_receipt
+
+        plan_a_gate = evaluate_gate3_visual_receipt(pdir)
+        if plan_a_gate["enabled"] and not plan_a_gate["passed"]:
+            visual_reasons.extend(plan_a_gate["reasons"])
+        all_passed = (
+            bool(per_figure)
+            and all(v["passed"] for v in per_figure.values())
+            and not unreviewed_panels
+            and bool(plan_a_gate["passed"])
+        )
         gate3 = {
             "status": "passed" if all_passed else "pending_or_failed",
             "passed": all_passed,
@@ -1838,6 +1848,8 @@ def _evaluate_gates_live(config: Config, pdir: Path, meta: dict) -> dict[str, An
             "total_count": len(target_figs),
             "per_figure": per_figure,
             "unreviewed_figure_scripts": unreviewed_panels,
+            "plan_a_visual_gate": plan_a_gate,
+            "tooling_only_notes": plan_a_gate.get("tooling_only_notes") or [],
             "reasons": [] if all_passed else visual_reasons,
         }
 

@@ -1183,12 +1183,14 @@ def build_plan(
         else:
             lines.append("- 未自动匹配到预设生信关键词，请结合 `extracted/methods_computational.md` 与 `extracted/supp_index.md` 手动拆分计算步骤。")
 
-        lines.extend(["", f"## 4. 全量目标数据图清单（含 {'Main + Supplementary' if include_supp else '仅 Main'} 生信图，分发 Figure Subagents）",
-                      "### Gate 1 逐图可复刻率披露（replicated_panels / total_panels，审批前必填）",
-                      "| fig_id | replicated_panels | total_panels | compact_layout_note |",
-                      "|---|---:|---:|---|",
-                      "<!-- 每张目标图一行；replicated < total 时必须写明紧凑/单卡比例/原生比例/缺口重排。 -->"])
+        lines.append("")
+        lines.append(f"## 4. 全量目标数据图清单（含 {'Main + Supplementary' if include_supp else '仅 Main'} 生信图，分发 Figure Subagents）")
         if target_figures:
+            lines.append(
+                "- **Gate 1 逐图可复刻率披露（Plan A）**：审批前可补充 Markdown 表"
+                "（`fig_id | replicated_panels | total_panels | compact_layout_note`），"
+                "须与下方目标图 1:1 对齐；凡 `replicated_panels < total_panels` 的外部缺口须逐图声明紧凑/单卡比例/原生比例/重排。"
+            )
             for fg in target_figures:
                 tag = "附图" if fg["kind"] == "supplementary" else "主图"
                 lines.append(f"- **[{tag}] {fg['figure']} (`{fg['fig_id']}`)**：{fg['legend_excerpt']}")
