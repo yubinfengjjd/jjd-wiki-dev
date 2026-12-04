@@ -247,6 +247,57 @@ def _method_impl_slot_errors(meta: dict) -> list[str]:
     return errors
 
 
+def _method_tier2_warnings(path: Path, meta: dict) -> list[str]:
+    """Tier-2 warnings on active analysis methods: orphan code, missing verify driver or params_used receipt."""
+    asset, warnings = path.with_suffix(""), []
+    impls = [it for it in (meta.get("implementations") or []) if isinstance(it, dict)]
+    raw_refs: list[str] = []
+    for it in impls:
+        ep = str(it.get("entrypoint") or "").strip()
+        if ep and not ep.startswith("external:"):
+            raw_refs.append(ep.partition(":")[0])
+        raw_refs.extend(f for f in (it.get("files") or []) if isinstance(f, str))
+    raw_code = meta.get("code")
+    for entry in (raw_code if isinstance(raw_code, list) else [raw_code] if isinstance(raw_code, str) else []):
+        if isinstance(entry, str) and entry.strip():
+            norm = entry.strip().replace("\\", "/")
+            raw_refs.extend((norm, norm if norm.startswith("code/") else f"code/{norm}"))
+    if (asset / "runtime.json").is_file():
+        try:
+            rt = read_json(asset / "runtime.json")
+            for ri in (rt.get("implementations") or []) if isinstance(rt, dict) else []:
+                if isinstance(ri, dict):
+                    if ri.get("entry_kind") != "external_program" and isinstance(ri.get("entry"), str):
+                        raw_refs.append(ri["entry"])
+                    raw_refs.extend(f for f in (ri.get("files") or []) if isinstance(f, str))
+        except (WikiError, OSError, ValueError):
+            pass
+    registered = {r.strip().replace("\\", "/") for r in raw_refs if r.strip()}
+    if (asset / "code").is_dir():
+        for src in sorted((asset / "code").rglob("*")):
+            if src.is_file() and "__pycache__" not in src.parts and src.suffix.lower() in (".r", ".py"):
+                rel = src.relative_to(asset).as_posix()
+                if rel not in registered:
+                    warnings.append(f"孤立源码文件未在 implementations/code 中登记: {rel}")
+    for it in impls:
+        iid = str(it.get("id") or "").strip()
+        if not iid or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", iid):
+            continue
+        if not ((asset / "example" / f"verify_{iid}.py").is_file() or (asset / "example" / f"verify_{iid}.R").is_file()):
+            warnings.append(f"实现 {iid} 缺少验证脚本 example/verify_{iid}.{{R,py}}")
+        rec_path = asset / "verification" / f"{iid}.json"
+        if not rec_path.is_file():
+            warnings.append(f"实现 {iid} 缺少校验收据 verification/{iid}.json（params_used 未校验）")
+        else:
+            try:
+                ok = isinstance(rec := read_json(rec_path), dict) and rec.get("params_used_verified") is True
+            except (WikiError, OSError, ValueError):
+                ok = False
+            if not ok:
+                warnings.append(f"实现 {iid} 收据 verification/{iid}.json 缺少 params_used_verified=true")
+    return warnings
+
+
 def _render_bridge_target_errors(root: Path, meta: dict) -> list[str]:
     if meta.get("type") != "method":
         return []
@@ -674,6 +725,8 @@ def lint(config: Config, ci: bool = False) -> list[str]:
                 families[name] = path.relative_to(root).as_posix()
                 if not meta.get('implementations'):
                     report('WARN', path, '未声明实现：笔记可确认，实现仍待实现')
+                for t2_warn in _method_tier2_warnings(path, meta):
+                    report('WARN', path, t2_warn)
             for item in implementation_status(path, meta):
                 if item['state'] != 'verified':
                     report('WARN', path, f"实现 {item['id']}：{item['state']}；当前不能推荐执行")

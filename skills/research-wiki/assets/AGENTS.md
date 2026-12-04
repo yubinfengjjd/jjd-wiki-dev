@@ -22,7 +22,7 @@
 
 ## 状态、验证与门禁口径
 
-- **状态与可执行分离**：`template`、`method`（及历史 `recipe`）状态为 `draft` / `ready` / `archived`，`ready` 仅表示作者确认；**能否执行只看当前版本收据**——模板看 `verify/` 回放收据（Windows R 4.5.0 `rlang` 退出崩溃但成图完整落盘须如实记录，禁伪造 `exit_code: 0`），分析方法逐分支看 `rwiki verify-method <method_id> --impl <impl_id>` 签发的 `verification/<impl_id>.json`（无机器绝对盘符路径，绑定 `runtime.json` 闭包 SHA256）。缺收据不得声称已验证可运行。
+- **状态与可执行分离**：`template`、`method`（及历史 `recipe`）状态为 `draft` / `ready` / `archived`，`ready` 仅表示作者确认；**能否执行只看当前版本收据**——模板看 `verify/` 回放收据（Windows R 4.5.0 `rlang` 退出崩溃但成图完整落盘须如实记录，禁伪造 `exit_code: 0`），分析方法逐分支看 `rwiki verify-method <method_id> --impl <impl_id> [--require-params-used]` 签发的 `verification/<impl_id>.json`（无机器绝对盘符路径，绑定 `runtime.json` 闭包 SHA256）。缺收据不得声称已验证可运行。
 - **槽位与拓扑硬门禁（由 `rwiki lint` 强拦）**：
   - 同一 `(primary_method, chart_types[0])` 输出槽位允许多套顶刊风格并存，同一 `analysis` 方法允许多模态/多语言 `implementations[]` 并存；单成员禁孤立标 `variant`，多成员须有且仅有 1 个 `default` 并齐备元数据与主标签对齐（细则以 `rwiki lint` 报错及 `references/method-families.md` 为准）。
   - 单 panel 约束：每个 `templates/<slug>/` 对应一个逻辑 panel，严禁整篇论文多 Panel 拼图直接做单模板。

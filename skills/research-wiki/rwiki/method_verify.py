@@ -42,6 +42,61 @@ _PROSE_SPLIT_RE = re.compile(
     r"|[ \t]+(?:is|are|was|were|has|have|will|should|failed|succeeded|continue|for details)\b)",
     re.I,
 )
+_PARAMS_ABS_PATH_RE = re.compile(
+    r"file://[^\s'\"<>)\]]*|(?<![A-Za-z0-9:])\\\\[^\s'\"<>|\\]+\\[^\s'\"<>|\\]+"
+    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]|(?<![\w.:/])/(?:Users|home|private/tmp|tmp|var/folders|mnt|opt|etc|srv|root|Volumes)(?:/|$)",
+    re.I,
+)
+
+
+def _has_abs_path(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(_PARAMS_ABS_PATH_RE.search(_URL_PROTECT_RE.sub("", value)))
+    if isinstance(value, dict):
+        return any(_has_abs_path(k) or _has_abs_path(v) for k, v in value.items())
+    return isinstance(value, (list, tuple)) and any(_has_abs_path(i) for i in value)
+
+
+def _is_nonempty(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, dict):
+        return any(_is_nonempty(v) for v in value.values())
+    return any(_is_nonempty(i) for i in value) if isinstance(value, (list, tuple)) else True
+
+
+def _inspect_params_used(tmp_out: Path, checks_payload: dict[str, Any]) -> dict[str, Any]:
+    params_file, source, raw_obj, error = tmp_out / "params_used.json", None, None, None
+    if os.path.lexists(params_file):
+        _assert_no_reparse_in_chain(params_file, tmp_out, "params_used.json")
+        if not confined(params_file, tmp_out, tmp_out) or not params_file.is_file():
+            raise WikiError("params_used.json 必须为输出目录内的常规文件")
+        source = "params_used.json"
+        try:
+            raw_obj = json.loads(params_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            error = _sanitize_text(f"params_used.json 解析失败: {exc}")
+    elif "params_used" in checks_payload and checks_payload["params_used"] is not None:
+        source, raw_obj = "checks.json", checks_payload["params_used"]
+    if error is None and source is not None and (not isinstance(raw_obj, dict) or not raw_obj):
+        error = f"{source} 必须为非空 JSON 对象"
+    valid = error is None and isinstance(raw_obj, dict) and bool(raw_obj)
+    has_abs = _has_abs_path(raw_obj) if valid else False
+    if has_abs:
+        error = f"{source} 包含本机绝对路径"
+    audit: dict[str, Any] = {
+        "params_used_verified": bool(valid and not has_abs),
+        "params_used_source": source,
+        "params_used_keys": sorted(_sanitize_text(str(k)) for k in raw_obj) if valid else [],
+        "has_version_field": valid and any("version" in str(k).lower() and _is_nonempty(v) for k, v in raw_obj.items()),
+        "has_estimator_field": valid and any(isinstance(raw_obj.get(k), str) and bool(raw_obj[k].strip()) for k in ("estimator", "estimator_scope")),
+        "params_used_has_abs_path": has_abs,
+    }
+    if error is not None:
+        audit["params_used_error"] = error
+    return audit
 
 
 def _is_reparse(path: Path) -> bool:
@@ -178,6 +233,7 @@ def verify_method(
     impl_id: str,
     *,
     timeout: int = 600,
+    require_params_used: bool = False,
 ) -> dict[str, Any]:
     """Execute `example/verify_<impl_id>.{py,R}` and write `verification/<impl_id>.json`."""
     if not isinstance(method_id, str) or not _SAFE_ID.fullmatch(method_id):
@@ -331,6 +387,17 @@ def verify_method(
         checks = [_sanitize_text(item.strip()) for item in raw_checks]
         scope = _sanitize_text(raw_scope.strip())
         child_env = checks_payload.get("environment") if isinstance(checks_payload.get("environment"), dict) else {}
+        params_audit = _inspect_params_used(tmp_out, checks_payload)
+        if require_params_used:
+            missing = []
+            if not params_audit["params_used_verified"]:
+                missing.append(params_audit.get("params_used_error") or "缺少 params_used.json 或 checks.json.params_used")
+            if not params_audit["has_version_field"]:
+                missing.append("缺少非空 version 字段")
+            if not params_audit["has_estimator_field"]:
+                missing.append("缺少非空 estimator/estimator_scope 字段")
+            if missing:
+                raise WikiError(f"--require-params-used 校验失败（{method_id}/{impl_id}）: " + "；".join(missing))
 
         output_hashes: dict[str, str] = {}
         for out_entry in sorted(tmp_out.rglob("*")):
@@ -381,6 +448,7 @@ def verify_method(
         "environment": environment,
         "files": file_hashes,
         "output_sha256": output_hashes,
+        **params_audit,
     }
 
     receipt_rel = f"verification/{impl_id}.json"
@@ -427,4 +495,5 @@ def verify_method(
         "environment": environment,
         "files": file_hashes,
         "output_sha256": output_hashes,
+        **params_audit,
     }
