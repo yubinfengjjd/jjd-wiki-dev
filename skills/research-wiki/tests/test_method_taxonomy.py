@@ -113,7 +113,7 @@ def test_purpose_vocabulary_and_errors(taxonomy_env):
     assert purpose_errors(meta) == []
     meta['method_kind'] = 'technical'
     assert any('analysis' in error for error in purpose_errors(meta))
-    assert '预处理与质量控制' in PURPOSES and len(PURPOSES) == 12
+    assert '预处理与质量控制' in PURPOSES and len(PURPOSES) == 14
 
 
 def test_lint_warns_missing_purpose_but_rejects_invalid_one(taxonomy_env):
@@ -218,6 +218,8 @@ def test_purpose_classification_does_not_invalidate_implementation_receipt(taxon
     '变异与表观调控',
     '生存与预后建模',
     '集合与通用统计',
+    '靶点发现与药敏重定位',
+    '分子对接与结构药物设计',
 ])
 def test_each_controlled_purpose_is_accepted(taxonomy_env, purpose):
     config, _ = taxonomy_env
@@ -268,11 +270,19 @@ def test_data_domains_and_purposes_vocabularies():
         ('clinical-prognosis', '临床与预后建模'),
         ('multi-omics', '多组学整合与泛癌'),
         ('general-viz-stats', '通用绘图与统计'),
+        ('drug-design', '药物设计与结构药理'),
     )
-    assert len(DATA_DOMAINS) == 7
+    assert len(DATA_DOMAINS) == 8
     assert DOMAIN_LABELS == dict(DATA_DOMAINS)
-    assert len(PURPOSES) == 12
-    for new_purpose in ('细胞通讯与微环境', '变异与表观调控', '生存与预后建模', '集合与通用统计'):
+    assert len(PURPOSES) == 14
+    for new_purpose in (
+        '细胞通讯与微环境',
+        '变异与表观调控',
+        '生存与预后建模',
+        '集合与通用统计',
+        '靶点发现与药敏重定位',
+        '分子对接与结构药物设计',
+    ):
         assert new_purpose in PURPOSES
         assert purpose_errors({
             'type': 'method',
@@ -283,12 +293,12 @@ def test_data_domains_and_purposes_vocabularies():
 
 def test_data_domain_errors_validation():
     for page_type in ('method', 'template', 'recipe', 'scenario'):
-        assert data_domain_errors({'type': page_type, 'data_domains': ['single-cell', 'multi-omics']}) == []
+        assert data_domain_errors({'type': page_type, 'data_domains': ['single-cell', 'multi-omics', 'drug-design']}) == []
         assert data_domain_errors({'type': page_type, 'data_domains': []}) == []
         assert data_domain_errors({'type': page_type}) == []
 
     for disallowed_type in ('layout', 'interface', 'project', 'source', 'chart-type'):
-        errors = data_domain_errors({'type': disallowed_type, 'data_domains': ['single-cell']})
+        errors = data_domain_errors({'type': disallowed_type, 'data_domains': ['drug-design']})
         assert errors and '只适用' in errors[0]
 
     assert data_domain_errors({'type': 'method', 'data_domains': 'single-cell'})
@@ -296,8 +306,12 @@ def test_data_domain_errors_validation():
     assert data_domain_errors({'type': 'method', 'data_domains': [' single-cell ']})
     bad = data_domain_errors({'type': 'method', 'data_domains': ['transcriptomics']})
     assert bad and '非法数据域' in bad[0] and 'transcriptomics' in bad[0]
+    bad_cadd = data_domain_errors({'type': 'method', 'data_domains': ['cadd', 'molecular-docking']})
+    assert bad_cadd and '非法数据域' in bad_cadd[0] and 'cadd' in bad_cadd[0]
     dup = data_domain_errors({'type': 'method', 'data_domains': ['single-cell', 'single-cell']})
     assert dup == ['data_domains 不得重复']
+    dup_drug = data_domain_errors({'type': 'method', 'data_domains': ['drug-design', 'drug-design']})
+    assert dup_drug == ['data_domains 不得重复']
 
 
 def test_domains_for_prefers_explicit_and_maps_tags_conservatively():
@@ -323,6 +337,25 @@ def test_domains_for_prefers_explicit_and_maps_tags_conservatively():
     assert domains_for({'tags': ['multi-omics', '多组学整合']}) == ['multi-omics']
     assert domains_for({'tags': ['机器学习', '实验统计']}) == ['general-viz-stats']
     assert domains_for({'tags': ['experimental-statistics']}) == ['general-viz-stats']
+    for legacy_cadd_tag in (
+        'drug-design',
+        'computational-drug-design',
+        'network-pharmacology',
+        'molecular-docking',
+        'structural-biology',
+        'cheminformatics',
+        'cadd',
+        '药物设计',
+        '分子对接',
+    ):
+        assert domains_for({'tags': [legacy_cadd_tag]}) == ['drug-design'], legacy_cadd_tag
+    assert domains_for({
+        'tags': ['computational-drug-design', 'molecular-docking', '药物设计', '分子对接'],
+    }) == ['drug-design']
+    assert domains_for({
+        'data_domains': ['bulk-transcriptomics'],
+        'tags': ['computational-drug-design', 'cadd'],
+    }) == ['bulk-transcriptomics']
 
 
 def test_taxonomy_data_domains_dedup_empty_zeros_and_backward_compat(taxonomy_env):
@@ -358,7 +391,7 @@ def test_taxonomy_data_domains_dedup_empty_zeros_and_backward_compat(taxonomy_en
     assert legacy_domains['单细胞分析']['count'] == 1
     assert legacy_domains['转录组']['count'] == 2
 
-    # All 7 canonical data_domains present in order, with empty ones explicitly count: 0.
+    # All 8 canonical data_domains present in order, with empty ones explicitly count: 0.
     assert [(item['value'], item['label']) for item in report['data_domains']] == list(DATA_DOMAINS)
     by_slug = {item['value']: item for item in report['data_domains']}
     assert by_slug['single-cell']['count'] == 1
@@ -368,7 +401,7 @@ def test_taxonomy_data_domains_dedup_empty_zeros_and_backward_compat(taxonomy_en
     ]
     assert by_slug['bulk-transcriptomics']['count'] == 1
     assert by_slug['clinical-prognosis']['count'] == 1
-    for empty_slug in ('spatial-omics', 'genomics-epigenomics', 'multi-omics', 'general-viz-stats'):
+    for empty_slug in ('spatial-omics', 'genomics-epigenomics', 'multi-omics', 'general-viz-stats', 'drug-design'):
         assert by_slug[empty_slug]['count'] == 0
         assert by_slug[empty_slug]['purposes'] == []
 
@@ -595,3 +628,80 @@ def test_lint_validates_method_render_bridges(taxonomy_env):
     assert any(line.startswith('ERROR methods/bad-schema.md:') and 'from_output' in line for line in report)
     assert any(line.startswith('ERROR methods/bad-type.md:') and 'render_bridges' in line for line in report)
     assert any(line.startswith('ERROR templates/bad-bridge-on-tmpl.md:') and 'render_bridges' in line for line in report)
+
+
+def test_drug_design_domain_and_cadd_purposes_end_to_end(taxonomy_env):
+    config, _ = taxonomy_env
+    _write_analysis(
+        config,
+        'protein-ligand-docking',
+        ['computational-drug-design'],
+        purposes=['分子对接与结构药物设计'],
+        data_domains=['drug-design'],
+    )
+    _write_analysis(
+        config,
+        'legacy-cadd-screen',
+        ['computational-drug-design'],
+        purposes=['靶点发现与药敏重定位'],
+    )
+
+    assert select_methods(config.wiki_root, domain='drug-design') == [
+        'methods/legacy-cadd-screen.md',
+        'methods/protein-ligand-docking.md',
+    ]
+    assert select_methods(
+        config.wiki_root,
+        domain='drug-design',
+        purpose='分子对接与结构药物设计',
+    ) == ['methods/protein-ligand-docking.md']
+    assert select_methods(
+        config.wiki_root,
+        domain='drug-design',
+        purpose='靶点发现与药敏重定位',
+    ) == ['methods/legacy-cadd-screen.md']
+
+    report = taxonomy(config.wiki_root)
+    by_slug = {item['value']: item for item in report['data_domains']}
+    assert by_slug['drug-design']['label'] == '药物设计与结构药理'
+    assert by_slug['drug-design']['count'] == 2
+    assert by_slug['drug-design']['purposes'] == [
+        {'value': '靶点发现与药敏重定位', 'count': 1},
+        {'value': '分子对接与结构药物设计', 'count': 1},
+    ]
+
+    with TestClient(create_app(config)) as client:
+        response = client.get('/api/method-taxonomy')
+    assert response.status_code == 200
+    assert response.json() == report
+
+    _write_analysis(
+        config,
+        'bad-cadd-dup-domain',
+        ['computational-drug-design'],
+        purposes=['分子对接与结构药物设计', '分子对接与结构药物设计'],
+        data_domains=['drug-design', 'drug-design'],
+    )
+    _write_analysis(
+        config,
+        'bad-cadd-alias-as-domain',
+        ['computational-drug-design'],
+        purposes=['靶点发现与药敏重定位'],
+        data_domains=['molecular-docking'],
+    )
+
+    lint_report = lint(config)
+    assert not any(line.startswith('ERROR methods/protein-ligand-docking.md:') for line in lint_report)
+    assert not any(line.startswith('ERROR methods/legacy-cadd-screen.md:') for line in lint_report)
+    assert any(
+        line.startswith('ERROR methods/bad-cadd-dup-domain.md:') and 'data_domains 不得重复' in line
+        for line in lint_report
+    )
+    assert any(
+        line.startswith('ERROR methods/bad-cadd-dup-domain.md:') and 'purposes 不得重复' in line
+        for line in lint_report
+    )
+    assert any(
+        line.startswith('ERROR methods/bad-cadd-alias-as-domain.md:') and 'molecular-docking' in line
+        for line in lint_report
+    )

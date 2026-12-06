@@ -14,6 +14,7 @@ DATA_DOMAINS = (
     ('clinical-prognosis', '临床与预后建模'),
     ('multi-omics', '多组学整合与泛癌'),
     ('general-viz-stats', '通用绘图与统计'),
+    ('drug-design', '药物设计与结构药理'),
 )
 DOMAIN_LABELS = dict(DATA_DOMAINS)
 _DATA_DOMAIN_SET = frozenset(DOMAIN_LABELS)
@@ -40,6 +41,15 @@ _LEGACY_TAG_TO_DOMAIN = {
     'general-viz-stats': 'general-viz-stats',
     'experimental-statistics': 'general-viz-stats',
     '实验统计': 'general-viz-stats',
+    'drug-design': 'drug-design',
+    'computational-drug-design': 'drug-design',
+    'network-pharmacology': 'drug-design',
+    'molecular-docking': 'drug-design',
+    'structural-biology': 'drug-design',
+    'cheminformatics': 'drug-design',
+    'cadd': 'drug-design',
+    '药物设计': 'drug-design',
+    '分子对接': 'drug-design',
 }
 
 # Controlled vocabulary. Adding a purpose requires updating this list, the tests,
@@ -57,6 +67,8 @@ PURPOSES = (
     '变异与表观调控',
     '生存与预后建模',
     '集合与通用统计',
+    '靶点发现与药敏重定位',
+    '分子对接与结构药物设计',
 )
 _PURPOSE_SET = frozenset(PURPOSES)
 
@@ -66,7 +78,7 @@ def _text(value) -> bool:
 
 
 def data_domain_errors(meta: dict) -> list[str]:
-    """Validate optional `data_domains` against the 7 canonical domain slugs."""
+    """Validate optional `data_domains` against the 8 canonical domain slugs."""
     if not isinstance(meta, dict) or 'data_domains' not in meta:
         return []
     if meta.get('type') not in _DATA_DOMAIN_ALLOWED_TYPES:

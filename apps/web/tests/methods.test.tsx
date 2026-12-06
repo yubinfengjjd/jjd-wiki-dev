@@ -9,7 +9,7 @@ import { matchNextResponse, resolvePlaybookQueryState } from '../src/views/Playb
 import { Flow } from '../src/flow';
 import { api, pageCache } from '../src/api';
 import { CodeBranchList } from '../src/CodeViewer';
-import { conditionFacts, filterAnalysisMethods, matchesMethodQuery, normalizeMethodSelection, packageFacts, parseMethodQuery, purposeOptionsFor } from '../src/methods';
+import { CANONICAL_DATA_DOMAINS, conditionFacts, DATA_DOMAIN_LABEL, domainsForMeta, filterAnalysisMethods, matchesMethodQuery, normalizeMethodSelection, packageFacts, parseMethodQuery, purposeOptionsFor } from '../src/methods';
 import { parseRoute } from '../src/route';
 
 const REAL_TAXONOMY = {
@@ -682,7 +682,7 @@ check('default/empty/malformed routes resolve to ops and explicit v4 routes stay
   assert.equal(parseRoute('#/studio?id=volcano').view, 'studio');
 });
 
-check('7x12 canonical data_domains and purposes drive MethodHubCard explorer without duplicates', () => {
+check('8x14 canonical data_domains and purposes drive MethodHubCard explorer without duplicates', () => {
   const canonicalTaxonomy = {
     total: 2,
     domains: [],
@@ -694,6 +694,7 @@ check('7x12 canonical data_domains and purposes drive MethodHubCard explorer wit
       { value: 'clinical-prognosis', label: '临床与预后建模', count: 0, purposes: [] },
       { value: 'multi-omics', label: '多组学整合与泛癌', count: 0, purposes: [] },
       { value: 'general-viz-stats', label: '通用绘图与统计', count: 0, purposes: [] },
+      { value: 'drug-design', label: '药物设计与结构药理', count: 0, purposes: [] },
     ],
     domain_labels: {
       'single-cell': '单细胞转录组',
@@ -703,6 +704,7 @@ check('7x12 canonical data_domains and purposes drive MethodHubCard explorer wit
       'clinical-prognosis': '临床与预后建模',
       'multi-omics': '多组学整合与泛癌',
       'general-viz-stats': '通用绘图与统计',
+      'drug-design': '药物设计与结构药理',
     },
     purposes: [{ value: '差异与功能分析', count: 1 }, { value: '轨迹与动态分析', count: 1 }],
     unclassified: [],
@@ -729,7 +731,7 @@ check('7x12 canonical data_domains and purposes drive MethodHubCard explorer wit
     implementation_status: [],
   };
   const html = renderToStaticMarkup(<MethodsView data={{ ...dataOf([deMethod, trajMethod]), taxonomy: canonicalTaxonomy } as any} />);
-  for (const label of ['单细胞转录组', '空间转录组', 'Bulk 转录组', '基因组与表观遗传', '临床与预后建模', '多组学整合与泛癌', '通用绘图与统计']) {
+  for (const label of ['单细胞转录组', '空间转录组', 'Bulk 转录组', '基因组与表观遗传', '临床与预后建模', '多组学整合与泛癌', '通用绘图与统计', '药物设计与结构药理']) {
     assert.ok(html.includes(label), `missing canonical domain ${label}`);
   }
   assert.ok(html.includes('进入方法与出图'));
@@ -963,6 +965,32 @@ check('HubMethodCard renders unified visualization strip without separate Figure
   );
   assert.ok(!html.includes('FigureYa 配方库（按方法域'));
   assert.ok(!html.includes('method-recipe-strip'));
+});
+
+check('drug-design canonical domain and legacy tag mapping align with backend taxonomy', () => {
+  assert.equal(CANONICAL_DATA_DOMAINS.length, 8);
+  assert.equal(DATA_DOMAIN_LABEL['drug-design'], '药物设计与结构药理');
+  for (const tag of [
+    'drug-design',
+    'computational-drug-design',
+    'network-pharmacology',
+    'molecular-docking',
+    'structural-biology',
+    'cheminformatics',
+    'cadd',
+    '药物设计',
+    '分子对接',
+  ]) {
+    assert.deepEqual(domainsForMeta({ tags: [tag] }), ['drug-design']);
+  }
+  assert.deepEqual(
+    domainsForMeta({ tags: ['computational-drug-design', 'molecular-docking', '药物设计'] }),
+    ['drug-design'],
+  );
+  assert.deepEqual(
+    domainsForMeta({ data_domains: ['drug-design', 'bulk-transcriptomics'], tags: ['cadd'] }),
+    ['drug-design', 'bulk-transcriptomics'],
+  );
 });
 if (failed) process.exitCode = 1;
 }
