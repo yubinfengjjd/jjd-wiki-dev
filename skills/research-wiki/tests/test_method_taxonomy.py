@@ -340,7 +340,9 @@ def test_domains_for_prefers_explicit_and_maps_tags_conservatively():
     for legacy_cadd_tag in (
         'drug-design',
         'computational-drug-design',
+        '计算药物设计',
         'network-pharmacology',
+        '网络药理与毒理',
         'molecular-docking',
         'structural-biology',
         'cheminformatics',
@@ -705,3 +707,106 @@ def test_drug_design_domain_and_cadd_purposes_end_to_end(taxonomy_env):
         line.startswith('ERROR methods/bad-cadd-alias-as-domain.md:') and 'molecular-docking' in line
         for line in lint_report
     )
+
+
+def test_drug_design_controlled_legacy_tags_four_pages_taxonomy_and_hubs(taxonomy_env):
+    config, _ = taxonomy_env
+    _write_analysis(
+        config,
+        'cadd-en-key',
+        ['computational-drug-design'],
+        purposes=['分子对接与结构药物设计'],
+    )
+    _write_analysis(
+        config,
+        'netpharm-en-key',
+        ['network-pharmacology'],
+        purposes=['靶点发现与药敏重定位'],
+    )
+    _write_analysis(
+        config,
+        'cadd-zh-label',
+        ['计算药物设计'],
+        purposes=['分子对接与结构药物设计'],
+    )
+    _write_analysis(
+        config,
+        'netpharm-zh-label',
+        ['网络药理与毒理'],
+        purposes=['靶点发现与药敏重定位'],
+    )
+
+    with TestClient(create_app(config)) as client:
+        tax_resp = client.get('/api/method-taxonomy')
+        assert tax_resp.status_code == 200
+        tax_payload = tax_resp.json()
+        by_slug = {item['value']: item for item in tax_payload['data_domains']}
+        assert by_slug['drug-design']['label'] == '药物设计与结构药理'
+        assert by_slug['drug-design']['count'] == 4
+        assert by_slug['drug-design']['purposes'] == [
+            {'value': '靶点发现与药敏重定位', 'count': 2},
+            {'value': '分子对接与结构药物设计', 'count': 2},
+        ]
+
+        hubs_all = client.get('/api/method-hubs', params={'domain': 'drug-design'})
+        assert hubs_all.status_code == 200
+        assert sorted(m['id'] for m in hubs_all.json()['methods']) == [
+            'cadd-en-key',
+            'cadd-zh-label',
+            'netpharm-en-key',
+            'netpharm-zh-label',
+        ]
+
+        hubs_target = client.get(
+            '/api/method-hubs',
+            params={'domain': 'drug-design', 'purpose': '靶点发现与药敏重定位'},
+        )
+        assert hubs_target.status_code == 200
+        assert sorted(m['id'] for m in hubs_target.json()['methods']) == [
+            'netpharm-en-key',
+            'netpharm-zh-label',
+        ]
+
+        hubs_dock = client.get(
+            '/api/method-hubs',
+            params={'domain': 'drug-design', 'purpose': '分子对接与结构药物设计'},
+        )
+        assert hubs_dock.status_code == 200
+        assert sorted(m['id'] for m in hubs_dock.json()['methods']) == [
+            'cadd-en-key',
+            'cadd-zh-label',
+        ]
+
+    # Single page with multiple CADD legacy tags deduplicates to one domain membership,
+    # and explicit data_domains takes precedence over CADD legacy tags.
+    _write_analysis(
+        config,
+        'cadd-multi-tag-dedup',
+        ['computational-drug-design', '计算药物设计', 'network-pharmacology', '网络药理与毒理'],
+        purposes=['分子对接与结构药物设计'],
+    )
+    _write_analysis(
+        config,
+        'explicit-override-bulk',
+        ['计算药物设计', '网络药理与毒理'],
+        purposes=['靶点发现与药敏重定位'],
+        data_domains=['bulk-transcriptomics'],
+    )
+
+    with TestClient(create_app(config)) as client:
+        tax2 = client.get('/api/method-taxonomy').json()
+        by_slug2 = {item['value']: item for item in tax2['data_domains']}
+        assert by_slug2['drug-design']['count'] == 5
+        assert by_slug2['bulk-transcriptomics']['count'] == 1
+
+        hubs_drug2 = client.get('/api/method-hubs', params={'domain': 'drug-design'}).json()
+        ids_drug2 = [m['id'] for m in hubs_drug2['methods']]
+        assert 'cadd-multi-tag-dedup' in ids_drug2
+        assert 'explicit-override-bulk' not in ids_drug2
+        assert len(ids_drug2) == 5
+
+        hubs_bulk2 = client.get(
+            '/api/method-hubs',
+            params={'domain': 'bulk-transcriptomics', 'purpose': '靶点发现与药敏重定位'},
+        ).json()
+        assert [m['id'] for m in hubs_bulk2['methods']] == ['explicit-override-bulk']

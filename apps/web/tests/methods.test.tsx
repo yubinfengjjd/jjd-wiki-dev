@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { methodHubsQueryKey, MethodsView, resolveRecipeLicense, selectMatchingHubs } from '../src/views/MethodsView';
+import { MethodsPapersView } from '../src/views/MethodsPapersView';
 import { MethodOverview } from '../src/views/MethodOverview';
 import { PageView } from '../src/views/PageView';
 import { InlineStudioDrawer } from '../src/views/InlineStudioDrawer';
@@ -9,7 +10,7 @@ import { matchNextResponse, resolvePlaybookQueryState } from '../src/views/Playb
 import { Flow } from '../src/flow';
 import { api, pageCache } from '../src/api';
 import { CodeBranchList } from '../src/CodeViewer';
-import { CANONICAL_DATA_DOMAINS, conditionFacts, DATA_DOMAIN_LABEL, domainsForMeta, filterAnalysisMethods, matchesMethodQuery, normalizeMethodSelection, packageFacts, parseMethodQuery, purposeOptionsFor } from '../src/methods';
+import { CANONICAL_DATA_DOMAINS, conditionFacts, DATA_DOMAIN_LABEL, dataDomainGroups, domainsForMeta, filterAnalysisMethods, matchesMethodQuery, normalizeMethodSelection, packageFacts, parseMethodQuery, purposeOptionsFor } from '../src/methods';
 import { parseRoute } from '../src/route';
 
 const REAL_TAXONOMY = {
@@ -973,7 +974,9 @@ check('drug-design canonical domain and legacy tag mapping align with backend ta
   for (const tag of [
     'drug-design',
     'computational-drug-design',
+    '计算药物设计',
     'network-pharmacology',
+    '网络药理与毒理',
     'molecular-docking',
     'structural-biology',
     'cheminformatics',
@@ -984,13 +987,88 @@ check('drug-design canonical domain and legacy tag mapping align with backend ta
     assert.deepEqual(domainsForMeta({ tags: [tag] }), ['drug-design']);
   }
   assert.deepEqual(
-    domainsForMeta({ tags: ['computational-drug-design', 'molecular-docking', '药物设计'] }),
+    domainsForMeta({ tags: ['computational-drug-design', '计算药物设计', 'network-pharmacology', '网络药理与毒理'] }),
     ['drug-design'],
   );
   assert.deepEqual(
-    domainsForMeta({ data_domains: ['drug-design', 'bulk-transcriptomics'], tags: ['cadd'] }),
-    ['drug-design', 'bulk-transcriptomics'],
+    domainsForMeta({ data_domains: ['bulk-transcriptomics'], tags: ['计算药物设计', '网络药理与毒理'] }),
+    ['bulk-transcriptomics'],
   );
+
+  // 4 single-tag pages (2 EN keys + 2 ZH controlled labels) + dedup + explicit override.
+  const mkPage = (id: string, tags: string[], purposes: string[], data_domains?: string[]) => ({
+    path: `methods/${id}.md`,
+    meta: {
+      type: 'method', id, title: id, method_kind: 'analysis', status: 'ready',
+      tags, ...(data_domains ? { data_domains } : {}), purposes, favorite: false,
+      inputs: [], outputs: [], summary: `${id} summary`,
+      source: { kind: 'written' }, license: 'MIT', cite: [],
+    },
+    implementation_status: [],
+  });
+  const fourPages = [
+    mkPage('cadd-en-key', ['computational-drug-design'], ['分子对接与结构药物设计']),
+    mkPage('netpharm-en-key', ['network-pharmacology'], ['靶点发现与药敏重定位']),
+    mkPage('cadd-zh-label', ['计算药物设计'], ['分子对接与结构药物设计']),
+    mkPage('netpharm-zh-label', ['网络药理与毒理'], ['靶点发现与药敏重定位']),
+  ];
+  const emptyTax: any = { total: 4, domains: [], data_domains: [], purposes: [], unclassified: [] };
+  const groups4 = dataDomainGroups(emptyTax, fourPages as any);
+  const drugGroup4 = groups4.find((g) => g.value === 'drug-design');
+  assert.equal(drugGroup4?.count, 4);
+  assert.equal(drugGroup4?.label, '药物设计与结构药理');
+
+  const derivedTax: any = {
+    total: 4,
+    domains: [],
+    data_domains: groups4,
+    domain_labels: DATA_DOMAIN_LABEL,
+    purposes: [
+      { value: '靶点发现与药敏重定位', count: 2 },
+      { value: '分子对接与结构药物设计', count: 2 },
+    ],
+    unclassified: [],
+  };
+  assert.deepEqual(
+    filterAnalysisMethods(fourPages as any, derivedTax, { domain: 'drug-design', purpose: '', q: '' }).map((p) => p.meta.id),
+    ['cadd-en-key', 'netpharm-en-key', 'cadd-zh-label', 'netpharm-zh-label'],
+  );
+  assert.deepEqual(
+    filterAnalysisMethods(fourPages as any, derivedTax, { domain: 'drug-design', purpose: '靶点发现与药敏重定位', q: '' }).map((p) => p.meta.id),
+    ['netpharm-en-key', 'netpharm-zh-label'],
+  );
+  assert.deepEqual(
+    filterAnalysisMethods(fourPages as any, derivedTax, { domain: 'drug-design', purpose: '分子对接与结构药物设计', q: '' }).map((p) => p.meta.id),
+    ['cadd-en-key', 'cadd-zh-label'],
+  );
+
+  const sixPages = [
+    ...fourPages,
+    mkPage('cadd-multi-tag-dedup', ['computational-drug-design', '计算药物设计', '网络药理与毒理'], ['分子对接与结构药物设计']),
+    mkPage('explicit-override-bulk', ['计算药物设计', '网络药理与毒理'], ['靶点发现与药敏重定位'], ['bulk-transcriptomics']),
+  ];
+  const groups6 = dataDomainGroups({ ...emptyTax, total: 6 }, sixPages as any);
+  assert.equal(groups6.find((g) => g.value === 'drug-design')?.count, 5);
+  assert.equal(groups6.find((g) => g.value === 'bulk-transcriptomics')?.count, 1);
+
+  // Production entrypoints render 8th domain, both new CADD purposes, and updated 8-domain aria-labels.
+  const methodsHtml = renderToStaticMarkup(
+    <MethodsView data={{ ...dataOf(fourPages), taxonomy: derivedTax } as any} query="domain=drug-design" />,
+  );
+  assert.ok(methodsHtml.includes('aria-label="八大数据类型域"'));
+  assert.ok(!methodsHtml.includes('七大数据类型域'));
+  assert.ok(methodsHtml.includes('药物设计与结构药理'));
+  assert.ok(methodsHtml.includes('靶点发现与药敏重定位'));
+  assert.ok(methodsHtml.includes('分子对接与结构药物设计'));
+
+  const mpHtml = renderToStaticMarkup(
+    <MethodsPapersView data={{ ...dataOf(fourPages), taxonomy: derivedTax } as any} section="methods" query="domain=drug-design" />,
+  );
+  assert.ok(mpHtml.includes('aria-label="八大数据域"'));
+  assert.ok(!mpHtml.includes('七大数据域'));
+  assert.ok(mpHtml.includes('药物设计与结构药理'));
+  assert.ok(mpHtml.includes('靶点发现与药敏重定位'));
+  assert.ok(mpHtml.includes('分子对接与结构药物设计'));
 });
 if (failed) process.exitCode = 1;
 }
