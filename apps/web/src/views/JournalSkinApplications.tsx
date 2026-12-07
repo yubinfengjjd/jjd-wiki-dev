@@ -270,6 +270,40 @@ function useCopyFeedback(): [string | null, (key: string, text: string) => void]
   return [copied, copy];
 }
 
+function SkinTokenCodeBlock({
+  token,
+  index,
+  total,
+  copied,
+  onCopy,
+}: {
+  token: { url: string; path: string };
+  index: number;
+  total: number;
+  copied: string | null;
+  onCopy: (key: string, text: string) => void;
+}) {
+  const resource = useTextResource(token.url);
+  const resourceLabel = resource.loading ? '正在载入…' : resource.error || resource.text || '暂无文本内容。';
+  const copyKey = `tokens-${index}`;
+  const basename = token.path.split('/').pop() || token.path;
+
+  return (
+    <div className="skin-token-block" data-token-order={index + 1}>
+      <div className="skin-source-toolbar">
+        <div className="skin-token-title">
+          {total > 1 && <span className="skin-token-order">#{index + 1} · {basename}</span>}
+          <code>{token.path}</code>
+        </div>
+        <button type="button" className="ed-btn small" disabled={!resource.text} onClick={() => onCopy(copyKey, resource.text)}>
+          {copied === copyKey ? '已复制' : '复制主题令牌'}
+        </button>
+      </div>
+      <pre className="skin-source-code"><code>{resourceLabel}</code></pre>
+    </div>
+  );
+}
+
 export function SkinSourceDrawer({ app }: { app: TemplateSkinApplication }) {
   const tokenPairs = useMemo(
     () => (app.theme_tokens_urls ?? []).map((url, index) => ({
@@ -279,13 +313,9 @@ export function SkinSourceDrawer({ app }: { app: TemplateSkinApplication }) {
     [app.theme_tokens_paths, app.theme_tokens_urls],
   );
   const [tab, setTab] = useState<'panel' | 'tokens'>(app.script_url ? 'panel' : 'tokens');
-  const [tokenIndex, setTokenIndex] = useState(0);
   const [copied, copy] = useCopyFeedback();
-  const safeTokenIndex = Math.min(tokenIndex, Math.max(0, tokenPairs.length - 1));
-  const activeToken = tokenPairs[safeTokenIndex] ?? null;
-  const activeUrl = tab === 'panel' ? app.script_url : activeToken?.url ?? null;
-  const resource = useTextResource(activeUrl);
-  const resourceLabel = resource.loading ? '正在载入…' : resource.error || resource.text || '暂无文本内容。';
+  const panelResource = useTextResource(tab === 'panel' ? app.script_url : null);
+  const panelLabel = panelResource.loading ? '正在载入…' : panelResource.error || panelResource.text || '暂无文本内容。';
 
   return (
     <div className="skin-source-drawer">
@@ -309,7 +339,7 @@ export function SkinSourceDrawer({ app }: { app: TemplateSkinApplication }) {
             className={`skin-source-tab${tab === 'tokens' ? ' active' : ''}`}
             onClick={() => setTab('tokens')}
           >
-            配套主题令牌
+            {tokenPairs.length > 1 ? `配套主题令牌（${tokenPairs.length}）` : '配套主题令牌'}
           </button>
         )}
       </div>
@@ -318,36 +348,31 @@ export function SkinSourceDrawer({ app }: { app: TemplateSkinApplication }) {
         <div className="skin-source-pane" role="tabpanel">
           <div className="skin-source-toolbar">
             <code>{app.script_path ?? '未记录脚本路径'}</code>
-            <button type="button" className="ed-btn small" disabled={!resource.text} onClick={() => copy('panel', resource.text)}>
+            <button type="button" className="ed-btn small" disabled={!panelResource.text} onClick={() => copy('panel', panelResource.text)}>
               {copied === 'panel' ? '已复制' : '复制源码'}
             </button>
           </div>
-          <pre className="skin-source-code"><code>{resourceLabel}</code></pre>
+          <pre className="skin-source-code"><code>{panelLabel}</code></pre>
         </div>
       ) : (
         <div className="skin-source-pane" role="tabpanel">
           {tokenPairs.length > 1 && (
-            <div className="skin-token-pills" role="group" aria-label="切换主题令牌文件">
-              {tokenPairs.map((token, index) => (
-                <button
-                  key={token.url}
-                  type="button"
-                  className={`skin-token-pill${index === safeTokenIndex ? ' active' : ''}`}
-                  aria-pressed={index === safeTokenIndex}
-                  onClick={() => setTokenIndex(index)}
-                >
-                  {token.path.split('/').pop()}
-                </button>
-              ))}
-            </div>
+            <p className="skin-token-chain small muted">
+              按执行载入顺序：{tokenPairs.map((token, idx) => `${idx + 1}. ${token.path.split('/').pop()}`).join(' → ')}
+            </p>
           )}
-          <div className="skin-source-toolbar">
-            <code>{activeToken?.path ?? '未记录主题令牌'}</code>
-            <button type="button" className="ed-btn small" disabled={!resource.text} onClick={() => copy('tokens', resource.text)}>
-              {copied === 'tokens' ? '已复制' : '复制主题令牌'}
-            </button>
+          <div className="skin-token-stack">
+            {tokenPairs.map((token, index) => (
+              <SkinTokenCodeBlock
+                key={token.url}
+                token={token}
+                index={index}
+                total={tokenPairs.length}
+                copied={copied}
+                onCopy={copy}
+              />
+            ))}
           </div>
-          <pre className="skin-source-code"><code>{resourceLabel}</code></pre>
         </div>
       )}
     </div>

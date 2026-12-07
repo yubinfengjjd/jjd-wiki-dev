@@ -425,3 +425,145 @@ def test_template_applications_aggregation_urls_sorting_security_and_cache_inval
         meta_path.write_text(json.dumps(meta), encoding="utf-8")
         changed = client.get("/api/templates/tpl-skin/applications")
         assert changed.json()["applications"][0]["figure_url"] == "/files/gallery/gal-wf-new/figures/changed.png"
+
+
+def test_theme_tokens_execution_chain_for_python_and_multi_source_r(wiki_repo, tmp_path, monkeypatch):
+    config, _, _ = wiki_repo
+    monkeypatch.setenv("RWIKI_THUMB_DIR", str(tmp_path / "thumbs"))
+    root = config.wiki_root
+    _write_method_fixture(root)
+    _write_template(root, "tpl-chain")
+
+    wf_id = "wf-sun-chain"
+    _write_workflow(root, wf_id, "Sun 2025 执行链测试工作流")
+    wf_dir = root / "methods" / wf_id
+    (wf_dir / "code" / "panels" / "fig04").mkdir(parents=True, exist_ok=True)
+    (wf_dir / "code" / "panels" / "fig08").mkdir(parents=True, exist_ok=True)
+    (wf_dir / "code" / "panels" / "fig09").mkdir(parents=True, exist_ok=True)
+    (wf_dir / "code" / "theme_tokens.R").write_text("INK_BLACK <- '#111111'\n", encoding="utf-8")
+    (wf_dir / "code" / "theme_tokens_wave2.R").write_text("PAL_CELLTYPE10 <- c(A='#E76F51')\n", encoding="utf-8")
+    (wf_dir / "code" / "theme_tokens_wave3.R").write_text("PAL_W3 <- c('#2A52BE')\n", encoding="utf-8")
+    (wf_dir / "code" / "theme_tokens_wave4.R").write_text("PAL_9_RISK <- c('#E31A1C')\n", encoding="utf-8")
+    (wf_dir / "code" / "panels" / "theme_tokens_nested.R").write_text("# nested ignored\n", encoding="utf-8")
+
+    (wf_dir / "code" / "panels" / "fig08" / "fig08_J.py").write_text("import pymupdf\nprint('ok')\n", encoding="utf-8")
+    (wf_dir / "code" / "panels" / "fig04" / "fig04_A.R").write_text(
+        'source(file.path(p_root, "src", "theme_tokens.R"))\n'
+        'source(file.path(p_root, "src", "theme_tokens_wave2.R"))\n',
+        encoding="utf-8",
+    )
+    (wf_dir / "code" / "panels" / "fig09" / "fig09_B.R").write_text(
+        'source(file.path(p_root, "src", "theme_tokens.R"))\n'
+        'source(file.path(p_root, "src", "theme_tokens_wave4.R"))\n',
+        encoding="utf-8",
+    )
+    (wf_dir / "code" / "panels" / "fig04" / "fig04_C.R").write_text("# legacy R panel without source()\n", encoding="utf-8")
+    (wf_dir / "code" / "panels" / "fig04" / "fig04_D.R").write_text("# explicit invalid path panel\n", encoding="utf-8")
+
+    (wf_dir / "panel-manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 2,
+                "paper_id": "2025-sun-chain",
+                "journal": "IJBM",
+                "year": 2025,
+                "gallery_entry": "gal-sun-chain",
+                "panels": [
+                    {
+                        "panel_key": "fig08/J",
+                        "figure": "Fig. 8",
+                        "figure_slug": "fig08",
+                        "panel": "8J",
+                        "panel_letter": "J",
+                        "evidence_tier": "local_recompute",
+                        "template_disposition": "paper_variant",
+                        "template_id": "tpl-chain",
+                        "script_path": "code/panels/fig08/fig08_J.py",
+                        "description": "Python docking composite panel",
+                    },
+                    {
+                        "panel_key": "fig04/A",
+                        "figure": "Fig. 4",
+                        "figure_slug": "fig04",
+                        "panel": "4A",
+                        "panel_letter": "A",
+                        "evidence_tier": "local_recompute",
+                        "template_disposition": "paper_variant",
+                        "template_id": "tpl-chain",
+                        "script_path": "code/panels/fig04/fig04_A.R",
+                        "theme_tokens_path": "code/theme_tokens_wave2.R",
+                        "description": "Dual-source R panel wave2",
+                    },
+                    {
+                        "panel_key": "fig09/B",
+                        "figure": "Fig. 9",
+                        "figure_slug": "fig09",
+                        "panel": "9B",
+                        "panel_letter": "B",
+                        "evidence_tier": "local_recompute",
+                        "template_disposition": "paper_variant",
+                        "template_id": "tpl-chain",
+                        "script_path": "code/panels/fig09/fig09_B.R",
+                        "theme_tokens_path": "code/theme_tokens_wave4.R",
+                        "description": "Dual-source R panel wave4",
+                    },
+                    {
+                        "panel_key": "fig04/C",
+                        "figure": "Fig. 4",
+                        "figure_slug": "fig04",
+                        "panel": "4C",
+                        "panel_letter": "C",
+                        "evidence_tier": "local_recompute",
+                        "template_disposition": "paper_variant",
+                        "template_id": "tpl-chain",
+                        "script_path": "code/panels/fig04/fig04_C.R",
+                        "description": "Legacy R panel fallback",
+                    },
+                    {
+                        "panel_key": "fig04/D",
+                        "figure": "Fig. 4",
+                        "figure_slug": "fig04",
+                        "panel": "4D",
+                        "panel_letter": "D",
+                        "evidence_tier": "local_recompute",
+                        "template_disposition": "paper_variant",
+                        "template_id": "tpl-chain",
+                        "script_path": "code/panels/fig04/fig04_D.R",
+                        "theme_tokens_path": "../secret.R",
+                        "description": "Out-of-bounds explicit path",
+                    },
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    time.sleep(0.05)
+
+    with TestClient(create_app(config)) as client:
+        res = client.get("/api/templates/tpl-chain/applications")
+        assert res.status_code == 200, res.text
+        by_key = {item["panel_key"]: item for item in res.json()["applications"]}
+
+        assert by_key["fig08/J"]["theme_tokens_paths"] == []
+        assert by_key["fig08/J"]["theme_tokens_urls"] == []
+
+        assert by_key["fig04/A"]["theme_tokens_paths"] == ["code/theme_tokens.R", "code/theme_tokens_wave2.R"]
+        assert by_key["fig04/A"]["theme_tokens_urls"] == [
+            f"/files/wiki/methods/{wf_id}/code/theme_tokens.R",
+            f"/files/wiki/methods/{wf_id}/code/theme_tokens_wave2.R",
+        ]
+
+        assert by_key["fig09/B"]["theme_tokens_paths"] == ["code/theme_tokens.R", "code/theme_tokens_wave4.R"]
+        assert by_key["fig09/B"]["theme_tokens_urls"] == [
+            f"/files/wiki/methods/{wf_id}/code/theme_tokens.R",
+            f"/files/wiki/methods/{wf_id}/code/theme_tokens_wave4.R",
+        ]
+
+        assert by_key["fig04/C"]["theme_tokens_paths"] == [
+            "code/theme_tokens.R",
+            "code/theme_tokens_wave2.R",
+            "code/theme_tokens_wave3.R",
+            "code/theme_tokens_wave4.R",
+        ]
+        assert by_key["fig04/D"]["theme_tokens_paths"] == []

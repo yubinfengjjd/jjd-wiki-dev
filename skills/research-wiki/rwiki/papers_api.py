@@ -253,6 +253,13 @@ def _is_standard_theme_tokens_fallback(rel: str) -> bool:
     return len(parts) == 3 and parts[0] == "code" and parts[1] == "figures"
 
 
+def _script_suffix(script_target: Path | None, item: dict[str, Any]) -> str:
+    if script_target is not None:
+        return script_target.suffix.lower()
+    raw = str(item.get("script_path") or "").strip()
+    return PurePosixPath(raw).suffix.lower() if raw else ""
+
+
 def _theme_tokens_for_panel(
     wiki_root: Path,
     workflow_dir: Path,
@@ -260,16 +267,36 @@ def _theme_tokens_for_panel(
     script_target: Path | None,
     token_files: list[str],
 ) -> list[str]:
-    if "theme_tokens_path" in item and item.get("theme_tokens_path") is not None:
+    explicit_declared = "theme_tokens_path" in item and item.get("theme_tokens_path") is not None
+    explicit_rel: str | None = None
+    if explicit_declared:
         explicit = _safe_workflow_relpath(item.get("theme_tokens_path"))
         if explicit is not None:
             rel_clean, parts = explicit
             if _confined_workflow_file(workflow_dir, wiki_root, parts) is not None:
-                return [rel_clean]
+                explicit_rel = rel_clean
+
+    suffix = _script_suffix(script_target, item)
+    is_r_script = suffix == ".r"
+    has_non_r_script = bool(suffix) and not is_r_script
+
+    if has_non_r_script:
+        return [explicit_rel] if explicit_rel is not None else []
+
+    if is_r_script:
+        merged = _parse_theme_tokens_from_script(script_target, token_files)
+        if explicit_rel is not None and explicit_rel not in merged:
+            merged.append(explicit_rel)
+        if merged:
+            return merged
+        if explicit_declared:
+            return []
+        return [rel for rel in token_files if _is_standard_theme_tokens_fallback(rel)]
+
+    if explicit_rel is not None:
+        return [explicit_rel]
+    if explicit_declared:
         return []
-    parsed = _parse_theme_tokens_from_script(script_target, token_files)
-    if parsed:
-        return parsed
     return [rel for rel in token_files if _is_standard_theme_tokens_fallback(rel)]
 
 

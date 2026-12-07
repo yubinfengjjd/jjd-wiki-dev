@@ -179,11 +179,46 @@ async function main() {
     assert.ok(tokenTab.includes('复制主题令牌'));
     assert.ok(tokenTab.includes('code/theme_tokens_wave2.R'));
 
-    const withoutTokens = renderToStaticMarkup(
-      <SkinApplicationCard app={applicationsPayload.applications[1]} defaultSourceOpen />,
+    const multiTokenTab = renderToStaticMarkup(
+      <SkinApplicationCard
+        app={{
+          ...applicationsPayload.applications[0],
+          script_path: null,
+          script_url: null,
+          theme_tokens_paths: ['code/theme_tokens.R', 'code/theme_tokens_wave2.R'],
+          theme_tokens_urls: [
+            '/files/wiki/methods/wf-nature/code/theme_tokens.R',
+            '/files/wiki/methods/wf-nature/code/theme_tokens_wave2.R',
+          ],
+        }}
+        defaultSourceOpen
+      />,
     );
-    assert.ok(withoutTokens.includes('面板完整源码'));
-    assert.ok(!withoutTokens.includes('配套主题令牌'), 'Tab 2 must be completely hidden when no theme token URLs exist');
+    assert.ok(multiTokenTab.includes('配套主题令牌（2）'));
+    assert.ok(multiTokenTab.includes('1. theme_tokens.R → 2. theme_tokens_wave2.R'));
+    assert.ok(multiTokenTab.includes('#1 · theme_tokens.R'));
+    assert.ok(multiTokenTab.includes('#2 · theme_tokens_wave2.R'));
+    assert.ok(
+      multiTokenTab.indexOf('code/theme_tokens.R') < multiTokenTab.indexOf('code/theme_tokens_wave2.R'),
+      'multi-token tab must render base theme_tokens.R before wave tokens in execution order',
+    );
+    assert.equal((multiTokenTab.match(/复制主题令牌/g) ?? []).length, 2, 'each token file must provide its own copy button');
+
+    const pythonWithoutTokens = renderToStaticMarkup(
+      <SkinApplicationCard
+        app={{
+          ...applicationsPayload.applications[1],
+          script_path: 'code/panels/fig08/fig08_J.py',
+          script_url: '/files/wiki/methods/wf-sun/code/panels/fig08/fig08_J.py',
+          theme_tokens_paths: [],
+          theme_tokens_urls: [],
+        }}
+        defaultSourceOpen
+      />,
+    );
+    assert.ok(pythonWithoutTokens.includes('面板完整源码'));
+    assert.ok(pythonWithoutTokens.includes('code/panels/fig08/fig08_J.py'));
+    assert.ok(!pythonWithoutTokens.includes('配套主题令牌'), 'Python panel without tokens must hide Tab 2 completely');
   });
 
   await check('TemplateInspectorDrawer and PageView mount the shared journal-skin applications block gracefully', () => {

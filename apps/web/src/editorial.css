@@ -1738,28 +1738,42 @@ body {
   font-size: 10.5px;
 }
 
-.skin-token-pills {
+.skin-token-chain {
+  margin: 0 0 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ed-ink-muted);
+}
+
+.skin-token-stack {
+  display: grid;
+  gap: 10px;
+}
+
+.skin-token-block {
+  min-width: 0;
+}
+
+.skin-token-title {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-  margin-bottom: 7px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
-.skin-token-pill {
-  border: 1px solid var(--ed-border);
+.skin-token-order {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
   border-radius: 999px;
-  padding: 2px 8px;
-  background: var(--ed-surface);
-  color: var(--ed-ink-2);
+  border: 1px solid var(--ed-gold-border);
+  background: var(--ed-gold-bg);
+  color: var(--ed-gold);
   font-family: var(--font-mono);
   font-size: 10px;
-  cursor: pointer;
-}
-
-.skin-token-pill.active {
-  color: var(--ed-gold);
-  background: var(--ed-gold-bg);
-  border-color: var(--ed-gold-border);
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .skin-source-code {
