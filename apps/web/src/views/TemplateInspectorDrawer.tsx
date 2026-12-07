@@ -13,6 +13,7 @@ import {
 } from '../api';
 import { LANGUAGE } from '../components';
 import { pageLink } from '../nav';
+import { JournalSkinApplications } from './JournalSkinApplications';
 
 export interface InspectorTarget {
   path: string;
@@ -208,6 +209,8 @@ export function TemplateInspectorDrawer({
                 </div>
               </section>
             )}
+
+            {isTemplate && <JournalSkinApplications templateId={meta.id} compact onNavigate={onClose} />}
 
             <div className="ed-drawer-actions">
               <a className="ed-btn primary" href={isTemplate ? studioHref(meta.id) : pageHref(target.path)}>

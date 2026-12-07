@@ -1,6 +1,7 @@
 """Load, validate, and summarize per-workflow panel coverage manifests (`panel-manifest.yaml`)."""
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,61 @@ def _is_safe_relative_path(value: str) -> bool:
         return False
     parts = value.split("/")
     return all(part not in ("", ".", "..") and part == part.rstrip(" .") for part in parts)
+
+
+def validate_normalized_bbox(value: Any) -> list[float] | None:
+    """Return normalized `[x, y, w, h]` floats when a panel bbox is valid, else `None`."""
+    if not isinstance(value, list) or len(value) != 4:
+        return None
+    vals: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        number = float(item)
+        if not math.isfinite(number):
+            return None
+        vals.append(number)
+    x, y, w, h = vals
+    if not (0.0 <= x < 1.0 and 0.0 <= y < 1.0 and w > 0.0 and h > 0.0):
+        return None
+    if x + w > 1.001 or y + h > 1.001:
+        return None
+    return vals
+
+
+def _optional_skin_field_errors(
+    item: dict[str, Any],
+    idx: int,
+    *,
+    prefix: str,
+    asset_dir: Path | None = None,
+    wiki_root: Path | None = None,
+) -> list[str]:
+    """Validate optional journal-skin metadata; absent/`None` fields remain legacy-compatible."""
+    errors: list[str] = []
+    if "skin_summary" in item and item.get("skin_summary") is not None:
+        if not _validate_nonempty_str(item.get("skin_summary")):
+            errors.append(f"{prefix} panels[{idx}].skin_summary 必须为非空字符串")
+
+    if "bbox" in item and item.get("bbox") is not None:
+        if validate_normalized_bbox(item.get("bbox")) is None:
+            errors.append(
+                f"{prefix} panels[{idx}].bbox 必须为 [x, y, w, h] 有限数值列表，"
+                "满足 0<=x<1、0<=y<1、w>0、h>0、x+w<=1.001、y+h<=1.001"
+            )
+
+    if "theme_tokens_path" in item and item.get("theme_tokens_path") is not None:
+        raw_path = item.get("theme_tokens_path")
+        valid_path = _validate_nonempty_str(raw_path) and _is_safe_relative_path(raw_path.strip())
+        if not valid_path:
+            errors.append(f"{prefix} panels[{idx}].theme_tokens_path 必须为安全的相对路径")
+        elif asset_dir is not None and wiki_root is not None:
+            target = asset_dir / raw_path.strip()
+            if not confined(target, asset_dir, wiki_root) or not target.is_file():
+                errors.append(
+                    f"{prefix} panels[{idx}].theme_tokens_path 指向的文件不存在或越界: {raw_path.strip()}"
+                )
+    return errors
 
 
 def _is_exempt_panel_helper(filename: str) -> bool:
@@ -119,6 +175,7 @@ def candidate_panel_manifest_errors(
         for idx, item in enumerate(data["panels"]):
             if not isinstance(item, dict):
                 continue
+            errors.extend(_optional_skin_field_errors(item, idx, prefix="候选 panel-manifest.yaml"))
             tier = item.get("evidence_tier")
             is_excluded = isinstance(tier, str) and tier in EXCLUDED_EVIDENCE_TIERS
             if not is_excluded and is_v2_plus:
@@ -261,6 +318,16 @@ def panel_manifest_errors(config: Config, method_path: Path | str) -> list[str]:
             itables = item["input_tables"]
             if not isinstance(itables, list) or any(not _validate_nonempty_str(t) for t in itables):
                 errors.append(f"panel-manifest.yaml panels[{idx}].input_tables 必须为非空字符串列表")
+
+        errors.extend(
+            _optional_skin_field_errors(
+                item,
+                idx,
+                prefix="panel-manifest.yaml",
+                asset_dir=asset_dir,
+                wiki_root=config.wiki_root,
+            )
+        )
 
         tier = item.get("evidence_tier")
         is_valid_tier = isinstance(tier, str) and tier in VALID_EVIDENCE_TIERS

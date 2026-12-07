@@ -9,6 +9,7 @@ import { Chain } from './Chain';
 import { DeleteTemplateModal } from '../DeleteTemplateModal';
 import { InlineStudioDrawer } from './InlineStudioDrawer';
 import { ItemActions, LayoutImages, MethodSource, NoteEditor, TagsEditor } from './ItemPanel';
+import { JournalSkinApplications } from './JournalSkinApplications';
 import { CodeButton } from '../CodeViewer';
 import { RelationList } from '../RelationList';
 import { adaptableTemplateRelations } from '../relations';
@@ -224,6 +225,7 @@ export function PageView({ path, data, query = '' }: { path: string; data: AppDa
 
         {meta.type === 'layout' && <LayoutImages page={page} meta={meta} />}
         {meta.type === 'template' && <figure className="viewer"><div className="plate"><FigureImage key={imageOf(meta)} meta={meta} /></div></figure>}
+        {meta.type === 'template' && <JournalSkinApplications templateId={meta.id} />}
         {meta.type === 'template' && page.runtime && <details className="method-details template-runtime">
           <summary>运行方式与依赖 <span className={`runtime-mode runtime-${page.runtime.mode}`}>{runtimeModeLabel(page.runtime)}</span> · <span className={`portability portability-${page.runtime.portability.state}`}>{portabilityLabel(page.runtime)}</span></summary>
           <p className="small">必要依赖：{allPackages(page.runtime).join('、') || '未声明'}。复制清单见下；课题使用课题自己的 R 环境，不在这里安装包。</p>

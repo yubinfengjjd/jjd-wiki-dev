@@ -134,10 +134,13 @@ export function Gallery({ data }: { data: AppData }) {
   const craftBadges = (item: GalleryItem) => {
     const craft = craftOf(item);
     const slugs = (item.interfaces ?? (item.meta.type === 'template' ? item.meta.interfaces : undefined) ?? []).slice(0, 2);
+    const skinCount = item.paper_origins?.length ?? 0;
     return (
       <>
         {craft === 'gold' && <span className="ed-craft-badge gold">★ GOLD</span>}
         {styleTierOf(item) === 'default' && <span className="ed-craft-badge tier">默认</span>}
+        {item.meta.type === 'template' && <span className="ed-demo-preview-badge">演示数据验证图</span>}
+        {item.meta.type === 'template' && skinCount > 0 && <span className="ed-skin-count-badge">{skinCount} 篇顶刊皮肤</span>}
         {slugs.map((slug) => (
           <span key={slug} className="ed-iface-pill" onClick={(e) => e.stopPropagation()}>{slug}</span>
         ))}

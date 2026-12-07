@@ -20,6 +20,7 @@ from .panel_manifest import (
     manifest_path_for,
     normalize_figure_slug,
     summarize_panel_manifest,
+    validate_normalized_bbox,
 )
 
 _EMPTY_STATS = {
@@ -139,6 +140,285 @@ def _resolve_panel_script(
         return target if target.is_file() else None
     except OSError:
         return None
+
+
+def _safe_workflow_relpath(raw: Any) -> tuple[str, tuple[str, ...]] | None:
+    if not isinstance(raw, str):
+        return None
+    rel_clean = raw.strip()
+    if not rel_clean or not _relative(rel_clean):
+        return None
+    parts = PurePosixPath(rel_clean).parts
+    if any(part.startswith(".") or part.lower() in _SKIP_DIRS for part in parts):
+        return None
+    return rel_clean, parts
+
+
+def _confined_workflow_file(workflow_dir: Path, wiki_root: Path, parts: tuple[str, ...]) -> Path | None:
+    target = workflow_dir.joinpath(*parts)
+    if not confined(target, workflow_dir, wiki_root) or not confined(target, wiki_root, wiki_root):
+        return None
+    cur = target
+    while cur != workflow_dir:
+        if _link(cur) and not _restricted_link(cur, wiki_root):
+            return None
+        cur = cur.parent
+    try:
+        return target if target.is_file() else None
+    except OSError:
+        return None
+
+
+def _scan_theme_token_files(wiki_root: Path, workflow_dir: Path) -> list[str]:
+    """Scan the workflow for candidate `theme_tokens*.R` files in deterministic path order."""
+    code_dir = workflow_dir / "code"
+    if not code_dir.is_dir() or (_link(code_dir) and not _restricted_link(code_dir, wiki_root)):
+        return []
+    out: list[str] = []
+    try:
+        candidates = sorted((path for path in code_dir.rglob("*") if path.is_file()), key=lambda path: path.as_posix())
+    except OSError:
+        return []
+    for target in candidates:
+        try:
+            rel_posix = target.relative_to(workflow_dir).as_posix()
+        except ValueError:
+            continue
+        parsed = _safe_workflow_relpath(rel_posix)
+        if parsed is None:
+            continue
+        rel_clean, parts = parsed
+        if len(parts) < 2 or parts[0] != "code" or not target.name.startswith("theme_tokens") or target.suffix != ".R":
+            continue
+        if _confined_workflow_file(workflow_dir, wiki_root, parts) is not None:
+            out.append(rel_clean)
+    return sorted(dict.fromkeys(out))
+
+
+def _parse_theme_tokens_from_script(script_target: Path | None, token_files: list[str]) -> list[str]:
+    """Resolve multi-line `source(file.path(..., "theme_tokens*.R"))` references by exact basename."""
+    if script_target is None or not token_files:
+        return []
+    try:
+        raw = script_target.read_bytes()[:MAX_PREVIEW_BYTES]
+    except OSError:
+        return []
+    text = raw.decode("utf-8", errors="replace")
+    names: list[str] = []
+    for source_start in re.finditer(r"\bsource\s*\(", text):
+        depth = 1
+        quote_char = ""
+        escaped = False
+        segment_end = -1
+        for pos in range(source_start.end(), len(text)):
+            ch = text[pos]
+            if escaped:
+                escaped = False
+                continue
+            if quote_char:
+                if ch == "\\":
+                    escaped = True
+                elif ch == quote_char:
+                    quote_char = ""
+                continue
+            if ch in ("'", '"'):
+                quote_char = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    segment_end = pos
+                    break
+        if segment_end < 0:
+            continue
+        segment = text[source_start.end():segment_end]
+        for name_match in re.finditer(r"theme_tokens[A-Za-z0-9_.-]*\.R", segment):
+            names.append(name_match.group(0))
+    resolved: list[str] = []
+    by_name: dict[str, list[str]] = {}
+    for rel in token_files:
+        by_name.setdefault(PurePosixPath(rel).name, []).append(rel)
+    for name in names:
+        for rel in by_name.get(name, []):
+            if rel not in resolved:
+                resolved.append(rel)
+    return resolved
+
+
+def _is_standard_theme_tokens_fallback(rel: str) -> bool:
+    parts = PurePosixPath(rel).parts
+    if len(parts) == 2 and parts[0] == "code":
+        return True
+    return len(parts) == 3 and parts[0] == "code" and parts[1] == "figures"
+
+
+def _theme_tokens_for_panel(
+    wiki_root: Path,
+    workflow_dir: Path,
+    item: dict[str, Any],
+    script_target: Path | None,
+    token_files: list[str],
+) -> list[str]:
+    if "theme_tokens_path" in item and item.get("theme_tokens_path") is not None:
+        explicit = _safe_workflow_relpath(item.get("theme_tokens_path"))
+        if explicit is not None:
+            rel_clean, parts = explicit
+            if _confined_workflow_file(workflow_dir, wiki_root, parts) is not None:
+                return [rel_clean]
+        return []
+    parsed = _parse_theme_tokens_from_script(script_target, token_files)
+    if parsed:
+        return parsed
+    return [rel for rel in token_files if _is_standard_theme_tokens_fallback(rel)]
+
+
+def _workflow_file_url(workflow_id: str, rel_path: str) -> str:
+    return "/files/wiki/methods/" + quote(workflow_id, safe="") + "/" + quote(rel_path, safe="/")
+
+
+def template_applications(config: Config, template_id: str) -> dict[str, Any] | None:
+    """Aggregate real computed panels that reuse one journal-skeleton template across paper workflows."""
+    wiki_root = config.wiki_root.resolve()
+    requested = str(template_id or "").strip()
+    if not requested:
+        return None
+    template_page = resolve_page_ref(wiki_root, requested, expected_type="template")
+    if (
+        template_page is None
+        or not _safe_existing(template_page, wiki_root)
+        or not confined(template_page, wiki_root, wiki_root)
+    ):
+        return None
+    try:
+        template_meta, _ = read_page(template_page)
+    except (WikiError, OSError, UnicodeDecodeError):
+        return None
+    if template_meta.get("type") != "template":
+        return None
+    canonical_template_id = str(template_meta.get("id") or template_page.stem).strip() or requested
+    raw_aliases = template_meta.get("aliases") or []
+    aliases = [
+        str(alias).strip()
+        for alias in (raw_aliases if isinstance(raw_aliases, list) else [])
+        if isinstance(alias, str) and str(alias).strip()
+    ]
+    match_ids = {canonical_template_id, requested, *aliases}
+
+    records = _iter_paper_workflows(config, include_receipts=False)
+    applications: list[dict[str, Any]] = []
+    for rec in records:
+        workflow_id = str(rec["workflow_id"])
+        method_page = rec["path"]
+        workflow_dir = _workflow_dir_confined(wiki_root, method_page)
+        if workflow_dir is None:
+            continue
+        gallery_entry = str(rec.get("gallery_entry") or "")
+        figure_url_by_slug: dict[str, str] = {}
+        figures_meta = rec.get("gallery_meta", {}).get("figures") or []
+        for fig in figures_meta:
+            if not isinstance(fig, dict):
+                continue
+            slug = str(fig.get("slug") or "").strip()
+            url = _gallery_url(config.gallery_root.resolve(), gallery_entry, fig.get("replica"))
+            if slug and url:
+                figure_url_by_slug[slug] = url
+        token_files = _scan_theme_token_files(wiki_root, workflow_dir)
+
+        for item in rec.get("manifest", {}).get("panels") or []:
+            if not isinstance(item, dict):
+                continue
+            tier = str(item.get("evidence_tier") or "").strip()
+            if tier in EXCLUDED_EVIDENCE_TIERS:
+                continue
+            refs: list[str] = []
+            primary_ref = str(item.get("template_id") or "").strip()
+            if primary_ref:
+                refs.append(primary_ref)
+            extra_refs = item.get("extra_templates") or []
+            if isinstance(extra_refs, list):
+                refs.extend(str(ref).strip() for ref in extra_refs if isinstance(ref, str) and str(ref).strip())
+            if not any(ref in match_ids for ref in refs):
+                continue
+
+            figure_slug = _derive_figure_slug(item)
+            panel_letter = _derive_panel_letter(item)
+            panel_key = str(item.get("panel_key") or f"{figure_slug}_{panel_letter}").strip()
+            raw_script = str(item.get("script_path") or "").strip().lstrip("/")
+            script_target = _resolve_panel_script(wiki_root, method_page, raw_script, workflow_dir=workflow_dir) if raw_script else None
+            script_path = raw_script or None
+            script_url = _workflow_file_url(workflow_id, raw_script) if script_target else None
+
+            notes_url = None
+            parsed_notes = _safe_workflow_relpath(item.get("notes_file"))
+            if parsed_notes is not None:
+                notes_clean, notes_parts = parsed_notes
+                if _confined_workflow_file(workflow_dir, wiki_root, notes_parts) is not None:
+                    notes_url = _workflow_file_url(workflow_id, notes_clean)
+
+            token_paths = _theme_tokens_for_panel(wiki_root, workflow_dir, item, script_target, token_files)
+            token_urls = [_workflow_file_url(workflow_id, rel) for rel in token_paths]
+            bbox_values = validate_normalized_bbox(item.get("bbox"))
+            quantized_bbox = [round(float(v), 4) for v in bbox_values] if bbox_values is not None else None
+            figure_url = figure_url_by_slug.get(figure_slug)
+            preview_url = None
+            if figure_url:
+                preview_url = figure_url + "?w=720"
+                if quantized_bbox is not None:
+                    bbox_param = ",".join(f"{value:.4f}" for value in quantized_bbox)
+                    preview_url += "&bbox=" + quote(bbox_param, safe=",")
+
+            skin_summary = str(item.get("skin_summary") or "").strip() or str(item.get("disposition_note") or "").strip()
+            year = rec.get("year") if isinstance(rec.get("year"), int) and not isinstance(rec.get("year"), bool) else None
+            applications.append({
+                "workflow_id": workflow_id,
+                "paper_id": str(rec.get("paper_id") or ""),
+                "paper_title": str(rec.get("meta", {}).get("title") or workflow_id),
+                "journal": str(rec.get("journal") or ""),
+                "year": year,
+                "doi": str(rec.get("doi") or ""),
+                "figure": str(item.get("figure") or figure_slug),
+                "figure_slug": figure_slug,
+                "panel": str(item.get("panel") or ""),
+                "panel_letter": panel_letter,
+                "panel_key": panel_key,
+                "evidence_tier": tier,
+                "description": str(item.get("description") or ""),
+                "skin_summary": skin_summary,
+                "bbox": quantized_bbox,
+                "preview_url": preview_url,
+                "figure_url": figure_url,
+                "script_path": script_path,
+                "script_url": script_url,
+                "notes_url": notes_url,
+                "template_disposition": str(item.get("template_disposition") or "").strip() or None,
+                "theme_tokens_paths": token_paths,
+                "theme_tokens_urls": token_urls,
+                "template_refs": refs,
+            })
+
+    applications.sort(key=lambda app: (
+        -(app["year"] or 0),
+        app["paper_id"] or "",
+        app["figure_slug"],
+        app["panel_letter"],
+    ))
+    return {
+        "template_id": canonical_template_id,
+        "requested_template_id": requested,
+        "template_title": str(template_meta.get("title") or canonical_template_id),
+        "title": str(template_meta.get("title") or canonical_template_id),
+        "aliases": aliases,
+        "count": len(applications),
+        "applications": applications,
+    }
+
+
+def template_applications_json(config: Config, template_id: str) -> bytes | None:
+    payload = template_applications(config, template_id)
+    if payload is None:
+        return None
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def _summarize_receipts(

@@ -788,6 +788,45 @@ export interface PaperOriginRef {
   panel_count?: number;
 }
 
+/** One real paper panel that reuses a journal-skeleton template. */
+export interface TemplateSkinApplication {
+  workflow_id: string;
+  paper_id: string;
+  paper_title: string;
+  journal: string;
+  year: number | null;
+  doi: string;
+  panel_key: string;
+  figure: string;
+  figure_slug: string;
+  panel: string;
+  panel_letter: string;
+  template_disposition: string | null;
+  evidence_tier: EvidenceTier | string;
+  description: string;
+  skin_summary: string;
+  figure_url: string | null;
+  bbox: number[] | null;
+  preview_url: string | null;
+  script_path: string | null;
+  script_url: string | null;
+  theme_tokens_paths: string[];
+  theme_tokens_urls: string[];
+  notes_url: string | null;
+  template_refs?: string[];
+}
+
+export interface TemplateApplicationsResponse {
+  template_id: string;
+  template_title: string;
+  count: number;
+  applications: TemplateSkinApplication[];
+  aliases?: string[];
+  /** Backward-compatible mirror emitted by the local engine. */
+  title?: string;
+  requested_template_id?: string;
+}
+
 export interface PaperStats {
   figures: number;
   panels: number;
@@ -1307,6 +1346,8 @@ export const api = {
   },
   methodHub: (id: string, signal?: AbortSignal) =>
     request<MethodHubDetail>(`/api/methods/${encodeURIComponent(id)}/hub`, { signal }),
+  templateApplications: (templateId: string, signal?: AbortSignal) =>
+    request<TemplateApplicationsResponse>(`/api/templates/${encodeURIComponent(templateId)}/applications`, { signal }),
   codeFiles: (kind: Kind, id: string, signal?: AbortSignal) => request<CodeListing>(act(kind, id, 'code-files'), { signal }),
   code: (kind: Kind, id: string, variant: CodeVariant, path: string, signal?: AbortSignal) =>
     request<CodeText>(`${act(kind, id, 'code')}?${new URLSearchParams({ variant, path })}`, { signal }),

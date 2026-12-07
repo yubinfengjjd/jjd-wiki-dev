@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -119,18 +120,44 @@ _THUMB_KEY_LOCKS: dict[str, threading.Lock] = {}
 _THUMB_MEM_CACHE: OrderedDict[str, bytes] = OrderedDict()
 
 
+def _parse_bbox(raw: str) -> tuple[float, float, float, float]:
+    """Parse and validate a normalized `[x,y,w,h]` bbox, quantized to 4 decimals."""
+    parts = raw.split(",")
+    if len(parts) != 4:
+        raise HTTPException(400, "bbox 必须为 x,y,w,h 四段归一化数值")
+    try:
+        vals = [float(part.strip()) for part in parts]
+    except ValueError as error:
+        raise HTTPException(400, "bbox 必须为有限数值") from error
+    if any(not math.isfinite(v) for v in vals):
+        raise HTTPException(400, "bbox 必须为有限数值")
+    x, y, w, h = vals
+    if not (0.0 <= x < 1.0 and 0.0 <= y < 1.0 and w > 0.0 and h > 0.0):
+        raise HTTPException(400, "bbox 必须满足 0<=x<1、0<=y<1、w>0、h>0")
+    if x + w > 1.001 or y + h > 1.001:
+        raise HTTPException(400, "bbox 越界：x+w 与 y+h 必须在 1.001 容差内")
+    qx, qy, qw, qh = round(x, 4), round(y, 4), round(w, 4), round(h, 4)
+    if qw <= 0.0 or qh <= 0.0 or qx >= 1.0 or qy >= 1.0 or qx + qw > 1.001 or qy + qh > 1.001:
+        raise HTTPException(400, "bbox 量化后越界或宽高为 0")
+    return qx, qy, qw, qh
+
+
 class _SafeGZipMiddleware:
     """Compress JSON/JS/CSS payloads while bypassing SSE streams and already-compressed /files/ assets."""
 
     def __init__(self, app, minimum_size: int = 500, compresslevel: int = 5) -> None:
         self.app = app
         self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+        self._gzip_small = GZipMiddleware(app, minimum_size=1, compresslevel=compresslevel)
 
     async def __call__(self, scope, receive, send) -> None:
         if scope.get("type") == "http":
             path = scope.get("path") or ""
             if path == "/api/events" or path.startswith("/files/"):
                 await self.app(scope, receive, send)
+                return
+            if path.startswith("/api/templates/") and path.endswith("/applications"):
+                await self._gzip_small(scope, receive, send)
                 return
             await self._gzip(scope, receive, send)
             return
@@ -1172,6 +1199,25 @@ def create_app(config: Config) -> FastAPI:
         from .project_tracker import list_projects
         return {"projects": list_projects(config)}
 
+    @app.get("/api/templates/{template_id}/applications")
+    def api_template_applications(template_id: str):
+        from .papers_api import template_applications_json
+
+        def _build() -> bytes | None:
+            return template_applications_json(config, template_id)
+
+        raw = cached_vault_value(
+            root,
+            "api_template_applications_json",
+            _build,
+            extra_key=template_id,
+            gallery_root=config.gallery_root,
+            copy_result=False,
+        )
+        if raw is None:
+            raise HTTPException(404, "模板不存在")
+        return Response(content=raw, media_type="application/json")
+
     @app.get("/api/papers")
     def api_papers():
         from .papers_api import list_papers
@@ -1291,27 +1337,53 @@ def create_app(config: Config) -> FastAPI:
         if not header_value:
             return False
         target = etag.removeprefix("W/").strip()
-        for raw_part in header_value.split(","):
-            part = raw_part.strip()
+        parts: list[str] = []
+        current: list[str] = []
+        in_quote = False
+        escaped = False
+        for ch in header_value:
+            if escaped:
+                current.append(ch)
+                escaped = False
+            elif ch == "\\" and in_quote:
+                current.append(ch)
+                escaped = True
+            elif ch == '"':
+                current.append(ch)
+                in_quote = not in_quote
+            elif ch == "," and not in_quote:
+                parts.append("".join(current).strip())
+                current = []
+            else:
+                current.append(ch)
+        parts.append("".join(current).strip())
+        for part in parts:
             if part == "*" or part.removeprefix("W/").strip() == target:
                 return True
         return False
 
     def _serve_file_or_thumb(path: Path, request: Request, w: int | None = None,
-                             crop: str | None = None, *, base_root: Path | None = None):
+                             crop: str | None = None, bbox: str | None = None, *, base_root: Path | None = None):
         st = path.stat()
         is_raster = path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
         if crop not in ("left", "right"):
             crop = None
-        etag = (
-            f'"{st.st_mtime_ns:x}-{st.st_size:x}-w{w}-c{crop or ""}-v2"'
-            if ((w is not None or crop) and is_raster)
-            else f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
-        )
+        bbox_norm = _parse_bbox(bbox) if bbox is not None else None
+        if crop and bbox_norm is not None:
+            raise HTTPException(400, "crop 与 bbox 不能同时使用")
+        if (w is not None or crop or bbox_norm is not None) and is_raster:
+            if bbox_norm is None:
+                etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}-w{w}-c{crop or ""}-v2"'
+            else:
+                qx, qy, qw, qh = bbox_norm
+                bbox_etag = f"{qx:.4f},{qy:.4f},{qw:.4f},{qh:.4f}"
+                etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}-w{w}-c{crop or ""}-b{bbox_etag}-v2"'
+        else:
+            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
         headers = {"ETag": etag, "Cache-Control": "public, max-age=60, must-revalidate"}
         if _etag_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers=headers)
-        if (w is not None or crop) and is_raster:
+        if (w is not None or crop or bbox_norm is not None) and is_raster:
             from PIL import Image
 
             thumb_dir = _thumb_cache_dir()
@@ -1326,7 +1398,12 @@ def create_app(config: Config) -> FastAPI:
                 except ValueError:
                     pass
             key_hash = hashlib.sha256(rel_key.encode("utf-8")).hexdigest()[:24]
-            cache_name = f"{key_hash}_{st.st_mtime_ns}_{st.st_size}_w{w}_c{crop or ''}_v2.webp"
+            if bbox_norm is None:
+                cache_name = f"{key_hash}_{st.st_mtime_ns}_{st.st_size}_w{w}_c{crop or ''}_v2.webp"
+            else:
+                qx, qy, qw, qh = bbox_norm
+                bbox_file = f"{qx:.4f}_{qy:.4f}_{qw:.4f}_{qh:.4f}"
+                cache_name = f"{key_hash}_{st.st_mtime_ns}_{st.st_size}_w{w}_c{crop or ''}_b{bbox_file}_v2.webp"
             thumb_path = thumb_dir / cache_name
             with _THUMB_LOCKS_GUARD:
                 mem_hit = _THUMB_MEM_CACHE.get(cache_name)
@@ -1357,6 +1434,15 @@ def create_app(config: Config) -> FastAPI:
                                     box = ((0, 0, half, im.height) if crop == "left"
                                            else (im.width - half, 0, im.width, im.height))
                                     im = im.crop(box)
+                                if bbox_norm is not None:
+                                    qx, qy, qw, qh = bbox_norm
+                                    x1 = max(0, min(im.width, round(qx * im.width)))
+                                    y1 = max(0, min(im.height, round(qy * im.height)))
+                                    x2 = max(0, min(im.width, round((qx + qw) * im.width)))
+                                    y2 = max(0, min(im.height, round((qy + qh) * im.height)))
+                                    if x2 <= x1 or y2 <= y1:
+                                        raise HTTPException(400, "bbox 裁剪区域像素宽高必须 >= 1")
+                                    im = im.crop((x1, y1, x2, y2))
                                 if w is not None:
                                     scale = min(w / im.width, _THUMB_MAX_HEIGHT / im.height, 1.0)
                                     target_w = max(1, round(im.width * scale))
@@ -1395,15 +1481,18 @@ def create_app(config: Config) -> FastAPI:
     @app.get("/files/wiki/{path:path}")
     def wiki_file(path: str, request: Request,
                   w: int | None = Query(default=None, ge=120, le=1600),
-                  crop: str | None = Query(default=None, pattern="^(left|right)$")):
-        return _serve_file_or_thumb(safe_file(root, path), request, w=w, crop=crop, base_root=root)
+                  crop: str | None = Query(default=None, pattern="^(left|right)$"),
+                  bbox: str | None = Query(default=None)):
+        return _serve_file_or_thumb(safe_file(root, path), request, w=w, crop=crop, bbox=bbox, base_root=root)
 
     @app.get("/files/gallery/{path:path}")
     def gallery_asset(path: str, request: Request,
                       w: int | None = Query(default=None, ge=120, le=1600),
-                      crop: str | None = Query(default=None, pattern="^(left|right)$")):
+                      crop: str | None = Query(default=None, pattern="^(left|right)$"),
+                      bbox: str | None = Query(default=None)):
         return _serve_file_or_thumb(
-            safe_file(config.gallery_root, path), request, w=w, crop=crop, base_root=config.gallery_root.resolve()
+            safe_file(config.gallery_root, path), request, w=w, crop=crop, bbox=bbox,
+            base_root=config.gallery_root.resolve()
         )
 
     @app.get("/{path:path}")
