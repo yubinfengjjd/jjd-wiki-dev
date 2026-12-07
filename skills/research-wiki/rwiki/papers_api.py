@@ -104,7 +104,13 @@ def _workflow_dir_confined(wiki_root: Path, method_page: Path) -> Path | None:
         return None
 
 
-def _resolve_panel_script(wiki_root: Path, method_page: Path, rel_path: str) -> Path | None:
+def _resolve_panel_script(
+    wiki_root: Path,
+    method_page: Path,
+    rel_path: str,
+    *,
+    workflow_dir: Path | None = None,
+) -> Path | None:
     """Shared validator for `detail.script_available` and `/api/papers/{id}/panel-code`."""
     if not isinstance(rel_path, str):
         return None
@@ -116,7 +122,8 @@ def _resolve_panel_script(wiki_root: Path, method_page: Path, rel_path: str) -> 
         part.startswith(".") or part.lower() in _SKIP_DIRS for part in parts
     ):
         return None
-    workflow_dir = _workflow_dir_confined(wiki_root, method_page)
+    if workflow_dir is None:
+        workflow_dir = _workflow_dir_confined(wiki_root, method_page)
     if workflow_dir is None:
         return None
     target = workflow_dir.joinpath(*parts)
@@ -138,6 +145,8 @@ def _summarize_receipts(
     wiki_root: Path,
     method_page: Path,
     receipts_meta: dict[str, Any],
+    *,
+    workflow_dir: Path | None = None,
 ) -> dict[str, Any] | None:
     if not receipts_meta:
         return None
@@ -148,6 +157,8 @@ def _summarize_receipts(
         items = [v for v in entries if isinstance(v, dict)]
     else:
         items = []
+    if workflow_dir is None:
+        workflow_dir = _workflow_dir_confined(wiki_root, method_page)
     status_counts: dict[str, int] = {}
     hash_checked = 0
     hash_matched = 0
@@ -158,7 +169,7 @@ def _summarize_receipts(
         status_counts[st] = status_counts.get(st, 0) + 1
         sp = str(item.get("script_path") or "").strip()
         expected_sha = str(item.get("script_sha256") or "").strip().lower()
-        target = _resolve_panel_script(wiki_root, method_page, sp) if sp else None
+        target = _resolve_panel_script(wiki_root, method_page, sp, workflow_dir=workflow_dir) if sp else None
         if sp and target is None:
             script_missing += 1
         if expected_sha and target is not None:
@@ -179,7 +190,12 @@ def _summarize_receipts(
     }
 
 
-def _iter_paper_workflows(config: Config) -> list[dict[str, Any]]:
+def _iter_paper_workflows(
+    config: Config,
+    *,
+    include_receipts: bool = True,
+    target_workflow_id: str | None = None,
+) -> list[dict[str, Any]]:
     wiki_root = config.wiki_root.resolve()
     gallery_root = config.gallery_root.resolve()
     by_workflow, by_entry = _index_paper_galleries(gallery_root)
@@ -187,120 +203,140 @@ def _iter_paper_workflows(config: Config) -> list[dict[str, Any]]:
     if not methods_dir.is_dir():
         return []
 
-    records: list[dict[str, Any]] = []
-    for path in sorted(methods_dir.glob("*.md")):
-        try:
-            meta, _ = read_page(path)
-        except (WikiError, OSError, UnicodeDecodeError):
-            continue
-        if meta.get("type") != "method" or meta.get("status") == "archived":
-            continue
-        wf_id = str(meta.get("id") or path.stem)
-        mpath = manifest_path_for(config, path)
-        has_manifest = mpath.is_file()
-        has_gallery = wf_id in by_workflow
-        if not has_manifest and not has_gallery:
-            continue
+    candidate_paths: list[Path]
+    if target_workflow_id:
+        direct = methods_dir / f"{target_workflow_id}.md"
+        if direct.is_file():
+            candidate_paths = [direct]
+        else:
+            candidate_paths = sorted(methods_dir.glob("*.md"))
+    else:
+        candidate_paths = sorted(methods_dir.glob("*.md"))
 
-        manifest_data: dict[str, Any] = {}
-        manifest_error: str | None = None
-        if has_manifest:
+    def _scan(paths: list[Path]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for path in paths:
             try:
-                manifest_data = load_panel_manifest(mpath)
-            except WikiError as exc:
-                manifest_data = {}
-                manifest_error = str(exc)
+                meta, _ = read_page(path)
+            except (WikiError, OSError, UnicodeDecodeError):
+                continue
+            if meta.get("type") != "method" or meta.get("status") == "archived":
+                continue
+            wf_id = str(meta.get("id") or path.stem)
+            if target_workflow_id and wf_id != target_workflow_id:
+                continue
+            mpath = manifest_path_for(config, path)
+            has_manifest = mpath.is_file()
+            has_gallery = wf_id in by_workflow
+            if not has_manifest and not has_gallery:
+                continue
 
-        gallery_entry = str(manifest_data.get("gallery_entry") or "").strip()
-        gmeta: dict[str, Any] = {}
-        if gallery_entry and gallery_entry in by_entry:
-            gmeta = by_entry[gallery_entry]
-        elif wf_id in by_workflow:
-            gallery_entry, gmeta = by_workflow[wf_id]
-        elif gallery_entry and _relative(gallery_entry):
-            cand = gallery_root / gallery_entry / "meta.json"
-            if cand.is_file() and _safe_existing(cand, gallery_root):
+            manifest_data: dict[str, Any] = {}
+            manifest_error: str | None = None
+            if has_manifest:
                 try:
-                    loaded = read_json(cand)
-                    if isinstance(loaded, dict):
-                        gmeta = loaded
-                except (WikiError, OSError, ValueError):
-                    pass
+                    manifest_data = load_panel_manifest(mpath)
+                except WikiError as exc:
+                    manifest_data = {}
+                    manifest_error = str(exc)
 
-        stats = summarize_panel_manifest(manifest_data) if manifest_data.get("panels") else dict(_EMPTY_STATS)
-        figures_meta = gmeta.get("figures") if isinstance(gmeta.get("figures"), list) else []
-        cover_url = None
-        for fig in figures_meta:
-            if isinstance(fig, dict):
-                cover_url = _gallery_url(gallery_root, gallery_entry, fig.get("replica"))
-                if cover_url:
-                    break
-        if not cover_url and gallery_entry:
-            cover_url = _gallery_url(gallery_root, gallery_entry, "figures/fig01_replica.png")
+            gallery_entry = str(manifest_data.get("gallery_entry") or "").strip()
+            gmeta: dict[str, Any] = {}
+            if gallery_entry and gallery_entry in by_entry:
+                gmeta = by_entry[gallery_entry]
+            elif wf_id in by_workflow:
+                gallery_entry, gmeta = by_workflow[wf_id]
+            elif gallery_entry and _relative(gallery_entry):
+                cand = gallery_root / gallery_entry / "meta.json"
+                if cand.is_file() and _safe_existing(cand, gallery_root):
+                    try:
+                        loaded = read_json(cand)
+                        if isinstance(loaded, dict):
+                            gmeta = loaded
+                    except (WikiError, OSError, ValueError):
+                        pass
 
-        year = manifest_data.get("year") or gmeta.get("year")
-        if year is None:
-            m_year = re.search(r"\b(19|20)\d{2}\b", " ".join(str(c) for c in (meta.get("cite") or [])))
-            if m_year:
-                year = int(m_year.group(0))
+            stats = summarize_panel_manifest(manifest_data) if manifest_data.get("panels") else dict(_EMPTY_STATS)
+            figures_meta = gmeta.get("figures") if isinstance(gmeta.get("figures"), list) else []
+            cover_url = None
+            for fig in figures_meta:
+                if isinstance(fig, dict):
+                    cover_url = _gallery_url(gallery_root, gallery_entry, fig.get("replica"))
+                    if cover_url:
+                        break
+            if not cover_url and gallery_entry:
+                cover_url = _gallery_url(gallery_root, gallery_entry, "figures/fig01_replica.png")
 
-        journal = str(manifest_data.get("journal") or gmeta.get("journal") or "").strip()
-        doi = str(manifest_data.get("doi") or gmeta.get("doi") or "").strip()
-        paper_id = str(manifest_data.get("paper_id") or gmeta.get("paper_id") or "").strip()
+            year = manifest_data.get("year") or gmeta.get("year")
+            if year is None:
+                m_year = re.search(r"\b(19|20)\d{2}\b", " ".join(str(c) for c in (meta.get("cite") or [])))
+                if m_year:
+                    year = int(m_year.group(0))
 
-        receipts_meta, _ = _load_receipts_index(path.with_suffix(""))
-        receipt_counts = _summarize_receipts(wiki_root, path, receipts_meta)
+            journal = str(manifest_data.get("journal") or gmeta.get("journal") or "").strip()
+            doi = str(manifest_data.get("doi") or gmeta.get("doi") or "").strip()
+            paper_id = str(manifest_data.get("paper_id") or gmeta.get("paper_id") or "").strip()
 
-        gallery_slugs = {
-            str(f.get("slug") or "").strip()
-            for f in figures_meta
-            if isinstance(f, dict) and str(f.get("slug") or "").strip()
-            and _gallery_url(gallery_root, gallery_entry, f.get("replica"))
-        }
-        manifest_figs: dict[str, dict[str, Any]] = {}
-        for item in manifest_data.get("panels") or []:
-            if not isinstance(item, dict):
-                continue
-            slug = _derive_figure_slug(item)
-            if not slug:
-                continue
-            info = manifest_figs.setdefault(
-                slug,
-                {"slug": slug, "label": str(item.get("figure") or slug), "has_computed": False},
-            )
-            tier = str(item.get("evidence_tier") or "")
-            if tier not in EXCLUDED_EVIDENCE_TIERS:
-                info["has_computed"] = True
-        reproduced_figure_count = len(gallery_slugs)
-        manifest_only_figures = [
-            {"slug": slug, "label": info["label"]}
-            for slug, info in manifest_figs.items()
-            if slug not in gallery_slugs and not info["has_computed"]
-        ]
+            receipt_counts = None
+            if include_receipts:
+                receipts_meta, _ = _load_receipts_index(path.with_suffix(""))
+                receipt_counts = _summarize_receipts(wiki_root, path, receipts_meta)
 
-        records.append({
-            "workflow_id": wf_id,
-            "path": path,
-            "meta": meta,
-            "manifest": manifest_data,
-            "manifest_error": manifest_error,
-            "gallery_entry": gallery_entry,
-            "gallery_meta": gmeta,
-            "cover_url": cover_url,
-            "paper_id": paper_id,
-            "doi": doi,
-            "journal": journal,
-            "year": year,
-            "license": str(manifest_data.get("license") or meta.get("license") or ""),
-            "upstream_repo": str(gmeta.get("upstream_repo") or ""),
-            "figure_count": len(figures_meta) or stats["figures"],
-            "reproduced_figure_count": reproduced_figure_count,
-            "manifest_only_figures": manifest_only_figures,
-            "manifest_only_figure_count": len(manifest_only_figures),
-            "stats": stats,
-            "has_receipts": (path.with_suffix("") / "panel-receipts.json").is_file(),
-            "receipt_counts": receipt_counts,
-        })
+            gallery_slugs = {
+                str(f.get("slug") or "").strip()
+                for f in figures_meta
+                if isinstance(f, dict) and str(f.get("slug") or "").strip()
+                and _gallery_url(gallery_root, gallery_entry, f.get("replica"))
+            }
+            manifest_figs: dict[str, dict[str, Any]] = {}
+            for item in manifest_data.get("panels") or []:
+                if not isinstance(item, dict):
+                    continue
+                slug = _derive_figure_slug(item)
+                if not slug:
+                    continue
+                info = manifest_figs.setdefault(
+                    slug,
+                    {"slug": slug, "label": str(item.get("figure") or slug), "has_computed": False},
+                )
+                tier = str(item.get("evidence_tier") or "")
+                if tier not in EXCLUDED_EVIDENCE_TIERS:
+                    info["has_computed"] = True
+            reproduced_figure_count = len(gallery_slugs)
+            manifest_only_figures = [
+                {"slug": slug, "label": info["label"]}
+                for slug, info in manifest_figs.items()
+                if slug not in gallery_slugs and not info["has_computed"]
+            ]
+
+            out.append({
+                "workflow_id": wf_id,
+                "path": path,
+                "meta": meta,
+                "manifest": manifest_data,
+                "manifest_error": manifest_error,
+                "gallery_entry": gallery_entry,
+                "gallery_meta": gmeta,
+                "cover_url": cover_url,
+                "paper_id": paper_id,
+                "doi": doi,
+                "journal": journal,
+                "year": year,
+                "license": str(manifest_data.get("license") or meta.get("license") or ""),
+                "upstream_repo": str(gmeta.get("upstream_repo") or ""),
+                "figure_count": len(figures_meta) or stats["figures"],
+                "reproduced_figure_count": reproduced_figure_count,
+                "manifest_only_figures": manifest_only_figures,
+                "manifest_only_figure_count": len(manifest_only_figures),
+                "stats": stats,
+                "has_receipts": (path.with_suffix("") / "panel-receipts.json").is_file(),
+                "receipt_counts": receipt_counts,
+            })
+        return out
+
+    records = _scan(candidate_paths)
+    if target_workflow_id and not records and len(candidate_paths) == 1:
+        records = _scan(sorted(methods_dir.glob("*.md")))
     return records
 
 
@@ -316,7 +352,7 @@ def paper_origins_by_template(config: Config) -> dict[str, list[dict[str, Any]]]
 
 def _build_paper_origins_by_template(config: Config) -> dict[str, list[dict[str, Any]]]:
     mapping: dict[str, list[dict[str, Any]]] = {}
-    for rec in _iter_paper_workflows(config):
+    for rec in _iter_paper_workflows(config, include_receipts=False):
         panels = rec["manifest"].get("panels")
         if not isinstance(panels, list):
             continue
@@ -487,7 +523,7 @@ def get_paper_detail(config: Config, workflow_id: str) -> dict[str, Any] | None:
     """Return full figure gallery + atomic panel details for a replicated paper workflow."""
     if not _relative(workflow_id):
         return None
-    matches = [rec for rec in _iter_paper_workflows(config) if rec["workflow_id"] == workflow_id]
+    matches = _iter_paper_workflows(config, include_receipts=False, target_workflow_id=workflow_id)
     if not matches:
         return None
     rec = matches[0]
@@ -495,6 +531,7 @@ def get_paper_detail(config: Config, workflow_id: str) -> dict[str, Any] | None:
     wiki_root = config.wiki_root.resolve()
     gallery_root = config.gallery_root.resolve()
     asset_dir = rec["path"].with_suffix("")
+    workflow_dir = _workflow_dir_confined(wiki_root, rec["path"])
     gmeta = rec["gallery_meta"]
     gallery_entry = rec["gallery_entry"]
 
@@ -536,7 +573,7 @@ def get_paper_detail(config: Config, workflow_id: str) -> dict[str, Any] | None:
         is_excluded = tier in EXCLUDED_EVIDENCE_TIERS
 
         raw_script = str(item.get("script_path") or "").strip().lstrip("/")
-        script_exists = _resolve_panel_script(wiki_root, rec["path"], raw_script) is not None
+        script_exists = _resolve_panel_script(wiki_root, rec["path"], raw_script, workflow_dir=workflow_dir) is not None
 
         tid = item.get("template_id")
         tpl_summary = tpl_summaries.get(tid.strip()) if isinstance(tid, str) and tid.strip() else None
@@ -605,7 +642,7 @@ def get_paper_detail(config: Config, workflow_id: str) -> dict[str, Any] | None:
         except (WikiError, OSError, ValueError):
             pass
 
-    receipt_counts = _summarize_receipts(wiki_root, rec["path"], receipts_meta) or {
+    receipt_counts = _summarize_receipts(wiki_root, rec["path"], receipts_meta, workflow_dir=workflow_dir) or {
         "total": 0,
         "generated": 0,
         "smoke_tested": 0,

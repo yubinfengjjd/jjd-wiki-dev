@@ -27,6 +27,17 @@ import { PapersView } from './PapersView';
 
 const MP_SPRING = { type: 'spring', stiffness: 440, damping: 34, mass: 0.75 } as const;
 
+const scenarioPagesCache = new WeakMap<PageSummary[], PageSummary[]>();
+
+function scenarioPagesOf(pages: PageSummary[]): PageSummary[] {
+  let scenarios = scenarioPagesCache.get(pages);
+  if (!scenarios) {
+    scenarios = pages.filter((page) => page.meta.type === 'scenario');
+    scenarioPagesCache.set(pages, scenarios);
+  }
+  return scenarios;
+}
+
 /** Step-scoped scientific redlines for one method: match strictly by step method_id / methods / templates. */
 export function scenarioPreconditions(hub: MethodHubCard, pages: PageSummary[]): { title: string; text: string }[] {
   const out: { title: string; text: string }[] = [];
@@ -38,8 +49,7 @@ export function scenarioPreconditions(hub: MethodHubCard, pages: PageSummary[]):
     out.push({ title, text });
   };
   const norm = (raw: string) => raw.trim().replace(/^methods\//, '').replace(/\.md$/, '');
-  for (const page of pages) {
-    if (page.meta.type !== 'scenario') continue;
+  for (const page of scenarioPagesOf(pages)) {
     const meta = page.meta as ScenarioMeta;
     if (page.preconditions_by_method) {
       const matched = page.preconditions_by_method[hub.id] ?? [];

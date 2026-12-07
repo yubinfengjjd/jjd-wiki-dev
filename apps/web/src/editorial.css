@@ -925,6 +925,12 @@ body {
   min-width: 0;
 }
 
+.ed-plate-grid .plate-card,
+.method-hub-grid .method-hub-card {
+  content-visibility: auto;
+  contain-intrinsic-size: 320px 360px;
+}
+
 /* Craft badges on plates */
 .ed-craft-badge {
   display: inline-flex;

@@ -17,6 +17,17 @@ type SlotCandidate = {
   meta: FigureMeta;
 };
 
+const pageIndexCache = new WeakMap<PageSummary[], Map<string, PageSummary>>();
+
+function pageIndexOf(pages: PageSummary[]): Map<string, PageSummary> {
+  let index = pageIndexCache.get(pages);
+  if (!index) {
+    index = new Map(pages.map((p) => [p.path, p]));
+    pageIndexCache.set(pages, index);
+  }
+  return index;
+}
+
 function slotItemRank(meta: FigureMeta): [number, number, string] {
   const tierRank = meta.type === 'template' && meta.style_tier === 'default'
     ? 0
@@ -86,7 +97,7 @@ export function stylePillLabel(item: StylePillSubject, siblings: StylePillSubjec
 
 /** Search provenance as well as the display title; translated titles often omit the library name. */
 export function matchesFigureQuery(meta: FigureMeta, query: string, pages: PageSummary[]): boolean {
-  const byPath = new Map(pages.map(p => [p.path, p.meta]));
+  const byPath = pageIndexOf(pages);
   const words = [
     meta.id,
     meta.title,
@@ -98,11 +109,11 @@ export function matchesFigureQuery(meta: FigureMeta, query: string, pages: PageS
   if (meta.type === 'template') {
     for (const reference of meta.sources ?? []) {
       words.push(reference);
-      const source = byPath.get(reference.endsWith('.md') ? reference : `${reference}.md`);
+      const source = byPath.get(reference.endsWith('.md') ? reference : `${reference}.md`)?.meta;
       if (source) words.push(source.title);
       if (source?.type === 'recipe') {
         words.push(source.source?.id ?? '', source.source?.item ?? '');
-        const library = byPath.get(`sources/${source.source?.id}.md`);
+        const library = byPath.get(`sources/${source.source?.id}.md`)?.meta;
         if (library) words.push(library.title);
       }
     }
@@ -198,20 +209,24 @@ export function methodDisplayFigures(figures: MethodFigure[]): MethodFigure[] {
 
 export function templateSourceNote(meta: TemplateMeta, pages: PageSummary[], hiddenSources: Set<string> = new Set()): string {
   // v2 templates may carry no layouts at all; their provenance is a Wiki page in `sources`.
+  const byPath = pageIndexOf(pages);
   const sources = (meta.layouts ?? []).map((id) => `layouts/${id}.md`);
-  if (sources.some((path) => pages.some((p) => p.path === path && p.meta.type === 'layout' && !isWholeSource(p.meta)))) {
+  if (sources.some((path) => {
+    const page = byPath.get(path);
+    return page?.meta.type === 'layout' && !isWholeSource(page.meta);
+  })) {
     return '来源：已收录单 panel 图样';
   }
   if (sources.some((path) => hiddenSources.has(path))) return '历史单 panel 模板 · 整图来源已归档';
   const recipes = (meta.sources ?? []).filter((s) => s.startsWith('recipes/')).map((s) => (s.endsWith('.md') ? s : `${s}.md`));
-  if (recipes.some((path) => pages.some((p) => p.path === path && p.meta.type === 'recipe'))) return '来源：历史归档模板';
+  if (recipes.some((path) => byPath.get(path)?.meta.type === 'recipe')) return '来源：历史归档模板';
   const methodPaths = (meta.sources ?? []).filter((s) => s.startsWith('methods/')).map((s) => (s.endsWith('.md') ? s : `${s}.md`));
   for (const mpath of methodPaths) {
-    const methodPage = pages.find((p) => p.path === mpath);
+    const methodPage = byPath.get(mpath);
     if (methodPage) return `源自：${methodPage.meta.title}`;
   }
   if (meta.primary_method) {
-    const pm = pages.find((p) => p.path === `methods/${meta.primary_method}.md`);
+    const pm = byPath.get(`methods/${meta.primary_method}.md`);
     if (pm) return `源自：${pm.meta.title}`;
   }
   if (meta.journal_style) return `画风：${meta.journal_style}`;

@@ -7,6 +7,8 @@ from typing import Any
 
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 from .aliases import resolve_page_ref
 from .confine import confined
 from .config import Config, read_json
@@ -178,7 +180,7 @@ def load_panel_manifest(path: Path) -> dict[str, Any]:
     """Load and structurally parse `panel-manifest.yaml`, raising `WikiError` if malformed."""
     try:
         raw = path.read_text(encoding="utf-8")
-        data = yaml.safe_load(raw)
+        data = yaml.load(raw, Loader=_YAML_LOADER)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise WikiError(f"panel-manifest.yaml 读取失败: {exc}") from exc
     if not isinstance(data, dict):

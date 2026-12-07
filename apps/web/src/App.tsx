@@ -1,6 +1,6 @@
 import { Component, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
-import { cachePages, effectiveStatus, evictCachedPage, GraphData, isItem, loadLibrary, LiveOpsResponse, MethodTaxonomy, pageCache, PageSummary } from './api';
+import { cachePages, effectiveStatus, evictCachedPage, GraphData, isItem, loadLibrary, loadLibraryDirect, LiveOpsResponse, MethodTaxonomy, pageCache, PageSummary } from './api';
 import { Flow } from './flow';
 import { singlePanelKnowledge } from './figureModels';
 import { RenderEnv } from './markdown';
@@ -83,11 +83,12 @@ const SYNC_LABEL = { live: '实时同步', connecting: '连接中', offline: '�
 
 export function App() {
   const route = useRoute();
+  const isOpsRoute = route.view === 'ops' || LEGACY_OPS_VIEWS.has(route.view);
   const [pages, setPages] = useState<PageSummary[] | null>(null);
   const [graph, setGraph] = useState<GraphData>({ nodes: [], links: [] });
   const [taxonomy, setTaxonomy] = useState<MethodTaxonomy>({ total: 0, domains: [], purposes: [], unclassified: [] });
   const [error, setError] = useState('');
-  const [checking, setChecking] = useState(true);
+  const [checking, setChecking] = useState(() => !isOpsRoute);
   const [backgroundErrors, setBackgroundErrors] = useState<string[]>([]);
   const generation = useRef(0);
   /** Generation number of the full hydration in flight (0 = none). */
@@ -96,10 +97,11 @@ export function App() {
   const hydratedRef = useRef(false);
   const pagesRef = useRef<PageSummary[] | null>(null);
   pagesRef.current = pages;
+  const opsRef = useRef<LiveOpsResponse | null>(null);
   const [mutationRevision, setMutationRevision] = useState(0);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
-  const initialHydrateRef = useRef(route.view !== 'search' && route.view !== 'page');
+  const initialLightLoadRef = useRef(route.view === 'search' || route.view === 'page');
 
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
@@ -122,12 +124,15 @@ export function App() {
     setBackgroundErrors([]);
     let hydrated = false;
     try {
-      hydrated = await loadLibrary({
+      const observer = {
         pages: setPages,
         graph: setGraph,
         taxonomy: setTaxonomy,
-        error: (message) => setBackgroundErrors((previous) => [...previous, message]),
-      }, current, hydrate);
+        error: (message: string) => setBackgroundErrors((previous) => [...previous, message]),
+      };
+      hydrated = hydrate && opsRef.current !== null && pagesRef.current === null
+        ? await loadLibraryDirect(observer, current)
+        : await loadLibrary(observer, current, hydrate);
     } catch (failure) {
       if (current()) {
         if (silent) setBackgroundErrors((previous) => [...previous, (failure as Error).message]);
@@ -142,12 +147,6 @@ export function App() {
       if (current()) setChecking(false);
     }
   }, []);
-
-  const reload = useCallback(async () => {
-    pageCache.clear();
-    await syncLibrary(true);
-    setRefreshNonce((value) => value + 1);
-  }, [syncLibrary]);
 
   const removePageLocally = useCallback((targetPath: string) => {
     // Supersede any in-flight listing/hydration so a pre-delete response cannot republish the page.
@@ -204,22 +203,30 @@ export function App() {
     setMutationRevision((value) => value + 1);
   }, [syncLibrary]);
 
-  const { ops, rev, status, recentPaths } = useLiveSync({
+  const { ops, rev, status, opsFailed, recentPaths, refreshOps } = useLiveSync({
     onPageUpsert: handlePageUpsert,
     onPageDelete: handlePageDelete,
     onResync: handleResync,
   });
+  opsRef.current = ops;
+
+  const reload = useCallback(async () => {
+    pageCache.clear();
+    await syncLibrary(true);
+    if (isOpsRoute) refreshOps();
+    setRefreshNonce((value) => value + 1);
+  }, [syncLibrary, isOpsRoute, refreshOps]);
 
   useEffect(() => {
-    void syncLibrary(initialHydrateRef.current);
+    if (initialLightLoadRef.current) void syncLibrary(false);
     return () => { generation.current++; };
   }, [syncLibrary]);
 
   useEffect(() => {
-    if (!hydratedRef.current && !hydratingRef.current && route.view !== 'search' && route.view !== 'page') {
+    if (!hydratedRef.current && !hydratingRef.current && ((!isOpsRoute && route.view !== 'search' && route.view !== 'page') || spotlightOpen || opsFailed)) {
       void syncLibrary(true);
     }
-  }, [route.view, syncLibrary]);
+  }, [isOpsRoute, route.view, spotlightOpen, opsFailed, syncLibrary]);
 
   const visible = useMemo(() => singlePanelKnowledge(pages ?? [], graph), [pages, graph]);
   const displayedGraph = useMemo(() => withEffectiveStatus(visible.graph, visible.pages), [visible]);
@@ -229,26 +236,25 @@ export function App() {
   }), [visible]);
   const flow = useMemo(() => new Flow(displayedGraph), [displayedGraph]);
 
-  const isOpsRoute = route.view === 'ops' || LEGACY_OPS_VIEWS.has(route.view);
+  const data = useMemo<AppData>(() => ({
+    pages: visible.pages,
+    hiddenPages: (pages ?? []).filter((page) => visible.hiddenSources.has(page.path)),
+    graph: displayedGraph,
+    flow,
+    env,
+    taxonomy,
+    reload,
+    removePageLocally,
+    mutationRevision,
+    refreshNonce,
+    ops,
+    recentPaths,
+  }), [visible, pages, displayedGraph, flow, env, taxonomy, reload, removePageLocally, mutationRevision, refreshNonce, ops, recentPaths]);
+
   let content;
   if (error && !(isOpsRoute && ops)) content = <p className="notice error">连不上本地服务（{error}）。在终端运行 wiki.py serve 后刷新页面。</p>;
   else if (!pages && !(isOpsRoute && ops)) content = <p className="notice" role="status">正在读取目录…</p>;
   else {
-    const safePages = pages ?? [];
-    const data: AppData = {
-      pages: visible.pages,
-      hiddenPages: safePages.filter((page) => visible.hiddenSources.has(page.path)),
-      graph: displayedGraph,
-      flow,
-      env,
-      taxonomy,
-      reload,
-      removePageLocally,
-      mutationRevision,
-      refreshNonce,
-      ops,
-      recentPaths,
-    };
     if (route.view === 'page') content = <PageView key={route.arg} path={route.arg} query={route.query} data={data} />;
     else if (route.view === 'studio') content = <StudioView data={data} query={route.query} />;
     else if (route.view === 'search') content = <SearchView query={route.query} />;

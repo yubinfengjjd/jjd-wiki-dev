@@ -10,10 +10,12 @@ incrementally: only the changed page is re-parsed, never the whole vault.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import queue
 import secrets
+import stat
 import subprocess
 import sys
 import threading
@@ -36,8 +38,152 @@ _SSE_HARD_LIMIT = 4096
 _EVENT_RING = 128
 _SUB_QUEUE = 256
 _HEALTH_INTERVAL_S = 30.0
+_GIT_REFRESH_INTERVAL_S = 120.0
+_IDLE_WATCH_SAFETY_S = 5.0
 _MAX_FLUSH_DELAY_S = 0.25
 _GIT_TIMEOUT_S = 3
+
+# Windows kernel directory-change watcher (0% idle CPU, <1 ms wake on file writes).
+if os.name == "nt":
+    from ctypes import wintypes
+
+    _k32 = ctypes.windll.kernel32
+    _k32.FindFirstChangeNotificationW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD]
+    _k32.FindFirstChangeNotificationW.restype = wintypes.HANDLE
+    _k32.FindNextChangeNotification.argtypes = [wintypes.HANDLE]
+    _k32.FindNextChangeNotification.restype = wintypes.BOOL
+    _k32.FindCloseChangeNotification.argtypes = [wintypes.HANDLE]
+    _k32.FindCloseChangeNotification.restype = wintypes.BOOL
+    _k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    _k32.CreateEventW.restype = wintypes.HANDLE
+    _k32.SetEvent.argtypes = [wintypes.HANDLE]
+    _k32.SetEvent.restype = wintypes.BOOL
+    _k32.ResetEvent.argtypes = [wintypes.HANDLE]
+    _k32.ResetEvent.restype = wintypes.BOOL
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.CloseHandle.restype = wintypes.BOOL
+    _k32.WaitForMultipleObjects.argtypes = [
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+        wintypes.BOOL,
+        wintypes.DWORD,
+    ]
+    _k32.WaitForMultipleObjects.restype = wintypes.DWORD
+
+    _INVALID_HANDLE = ctypes.c_void_p(-1).value
+    _WIN_NOTIFY_MASK = 0x0001 | 0x0002 | 0x0008 | 0x0010  # FILE_NAME | DIR_NAME | SIZE | LAST_WRITE
+    _WAIT_OBJECT_0 = 0x00000000
+    _WAIT_TIMEOUT = 0x00000102
+
+
+class _WinDirWatcher:
+    """Zero-CPU blocking OS directory watcher for Windows using FindFirstChangeNotificationW."""
+
+    def __init__(self, dirs: Iterable[Path]) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
+        self._wake_handle: int | None = None
+        self._dir_handles: list[int] = []
+        if os.name != "nt":
+            return
+        wake = _k32.CreateEventW(None, True, False, None)
+        if not wake or wake == _INVALID_HANDLE:
+            return
+        handles: list[int] = []
+        seen: set[str] = set()
+        for d in dirs:
+            try:
+                resolved = str(Path(d).resolve())
+            except OSError:
+                continue
+            key = os.path.normcase(resolved)
+            if key in seen or not os.path.isdir(resolved):
+                continue
+            seen.add(key)
+            h = _k32.FindFirstChangeNotificationW(resolved, True, _WIN_NOTIFY_MASK)
+            if h and h != _INVALID_HANDLE:
+                handles.append(h)
+        if not handles:
+            _k32.CloseHandle(wake)
+            return
+        self._wake_handle = wake
+        self._dir_handles = handles
+        self._watched_dirs = seen
+
+    @property
+    def active(self) -> bool:
+        return bool(self._wake_handle and self._dir_handles and not self._closed)
+
+    def covers(self, path: Path) -> bool:
+        try:
+            key = os.path.normcase(str(Path(path).resolve()))
+        except OSError:
+            return False
+        with self._lock:
+            return not self._closed and key in self._watched_dirs
+
+    def poll_fs_dirty(self) -> bool:
+        """Non-blocking (0ms) read-only kernel peek: True if any watched directory handle is signaled.
+
+        Only the watcher thread calls FindNextChangeNotification to re-arm handles, avoiding cross-thread races.
+        """
+        with self._lock:
+            if self._closed or not self._dir_handles:
+                return True
+            handles = list(self._dir_handles)
+        n = len(handles)
+        arr = (wintypes.HANDLE * n)(*handles)
+        res = _k32.WaitForMultipleObjects(n, arr, False, 0)
+        return res != _WAIT_TIMEOUT
+
+    def wake(self) -> None:
+        with self._lock:
+            if not self._closed and self._wake_handle:
+                _k32.SetEvent(self._wake_handle)
+
+    def wait(self, timeout_s: float) -> str:
+        """Return 'wake', 'fs', or 'timeout'."""
+        with self._lock:
+            if self._closed or not self._wake_handle or not self._dir_handles:
+                return "timeout"
+            all_handles = [self._wake_handle, *self._dir_handles]
+        n = len(all_handles)
+        arr = (wintypes.HANDLE * n)(*all_handles)
+        ms = max(1, int(round(timeout_s * 1000)))
+        res = _k32.WaitForMultipleObjects(n, arr, False, ms)
+        if res == _WAIT_TIMEOUT:
+            return "timeout"
+        idx = res - _WAIT_OBJECT_0
+        if idx == 0:
+            with self._lock:
+                if not self._closed and self._wake_handle:
+                    _k32.ResetEvent(self._wake_handle)
+            return "wake"
+        if 1 <= idx < n:
+            with self._lock:
+                if not self._closed and idx - 1 < len(self._dir_handles):
+                    _k32.FindNextChangeNotification(self._dir_handles[idx - 1])
+            return "fs"
+        return "timeout"
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for h in self._dir_handles:
+                try:
+                    _k32.FindCloseChangeNotification(h)
+                except Exception:
+                    pass
+            self._dir_handles.clear()
+            if self._wake_handle:
+                try:
+                    _k32.SetEvent(self._wake_handle)
+                    _k32.CloseHandle(self._wake_handle)
+                except Exception:
+                    pass
+                self._wake_handle = None
 
 # Page dirs that may carry an asset sibling dir (`<dir>/<id>/`) with companion
 # files the index tracks. Companion changes re-parse only `<dir>/<id>.md`.
@@ -107,7 +253,7 @@ class WikiLiveIndex:
         all_pages_builder: Callable[[], list[dict]],
         *,
         debounce_ms: int = 80,
-        poll_interval_s: float = 0.025,
+        poll_interval_s: float | None = None,
         start_threads: bool = True,
     ) -> None:
         self.config = config
@@ -115,9 +261,12 @@ class WikiLiveIndex:
         self._page_builder = page_builder
         self._all_pages_builder = all_pages_builder
         self.debounce_s = max(0.0, debounce_ms / 1000.0)
-        self.poll_interval_s = max(0.01, poll_interval_s)
+        self._explicit_poll = poll_interval_s is not None
+        self.poll_interval_s = max(0.01, 0.5 if poll_interval_s is None else poll_interval_s)
 
         self.rev = 0
+        self._content_rev = 0
+        self._fs_epoch = 0
         self.instance_id = secrets.token_hex(4)
         self.lock = threading.RLock()
         self.pages_by_path: dict[str, dict] = {}
@@ -156,6 +305,7 @@ class WikiLiveIndex:
         self._stop = threading.Event()
         self._watch_event = threading.Event()
         self._health_event = threading.Event()
+        self._win_watcher: _WinDirWatcher | None = None
         self._threads: list[threading.Thread] = []
 
         # Stat-only baseline: the full page build is deferred to _ensure_built so
@@ -181,11 +331,17 @@ class WikiLiveIndex:
     def stop(self) -> None:
         self._stop.set()
         self._watch_event.set()
+        watcher = self._win_watcher
+        if watcher is not None:
+            watcher.wake()
         self._health_event.set()
         for thread in self._threads:
             if thread.is_alive():
                 thread.join(timeout=5.0)
         self._threads = []
+        if watcher is not None:
+            watcher.close()
+            self._win_watcher = None
         with self.lock:
             self.subscribers.clear()
 
@@ -241,20 +397,21 @@ class WikiLiveIndex:
         root = Path(sources).resolve() / "papers"
         return root if root.is_dir() else None
 
-    def _stat_file(self, p: Path) -> tuple[int, int] | None:
+    def _stat_file(self, p: str | Path) -> tuple[int, int] | None:
         try:
-            st = p.stat()
+            st = os.stat(p)
         except OSError:
             return None
         return (st.st_mtime_ns, st.st_size)
 
-    def _dir_mtime(self, p: Path) -> int | None:
+    def _dir_mtime(self, p: str | Path) -> int | None:
         try:
-            return p.stat().st_mtime_ns
+            st = os.stat(p)
         except OSError:
             return None
+        return st.st_mtime_ns if stat.S_ISDIR(st.st_mode) else None
 
-    def _scandir_names(self, dpath: Path, suffix: str | None = None) -> set[str]:
+    def _scandir_names(self, dpath: str | Path, suffix: str | None = None) -> set[str]:
         names: set[str] = set()
         try:
             with os.scandir(dpath) as it:
@@ -272,7 +429,7 @@ class WikiLiveIndex:
             pass
         return names
 
-    def _scan_asset_dir(self, top: str, dname: str, dpath: Path,
+    def _scan_asset_dir(self, top: str, dname: str, dpath: str,
                         files: dict[str, tuple[int, int]], dirs: dict[str, int]) -> None:
         """Track companion files under `<top>/<dname>/` (and `notes/` for methods)."""
         key = f"{top}/{dname}"
@@ -285,34 +442,38 @@ class WikiLiveIndex:
         if self._dir_mtimes.get(key) != dmt or known_key not in self._known_names:
             known: set[str] = set()
             for name in wanted:
-                if (dpath / name).is_file():
-                    known.add(name)
+                try:
+                    st = os.stat(os.path.join(dpath, name))
+                    if stat.S_ISREG(st.st_mode):
+                        known.add(name)
+                except OSError:
+                    continue
             self._known_names[known_key] = known
         else:
             known = self._known_names[known_key]
         for name in known:
-            sig = self._stat_file(dpath / name)
+            sig = self._stat_file(os.path.join(dpath, name))
             if sig is not None:
                 files[f"{key}/{name}"] = sig
         if top == "methods":
-            notes_dir = dpath / "notes"
-            nmt = self._dir_mtime(notes_dir) if notes_dir.is_dir() else None
+            notes_dir = os.path.join(dpath, "notes")
+            nmt = self._dir_mtime(notes_dir)
             if nmt is not None:
                 nkey = f"{key}/notes"
                 dirs[nkey] = nmt
                 if self._dir_mtimes.get(nkey) != nmt or nkey not in self._known_names:
                     self._known_names[nkey] = self._scandir_names(notes_dir, ".md")
                 for name in self._known_names[nkey]:
-                    sig = self._stat_file(notes_dir / name)
+                    sig = self._stat_file(os.path.join(notes_dir, name))
                     if sig is not None:
                         files[f"{nkey}/{name}"] = sig
 
     def _collect_tracked(self) -> tuple[dict[str, tuple[int, int]], dict[str, int]]:
         files: dict[str, tuple[int, int]] = {}
         dirs: dict[str, int] = {}
-        root = self.wiki_root
+        root_str = str(self.wiki_root)
         for top in PAGE_DIRS:
-            dpath = root / top
+            dpath = os.path.join(root_str, top)
             dmt = self._dir_mtime(dpath)
             if dmt is None:
                 self._known_names.pop(top, None)
@@ -340,24 +501,25 @@ class WikiLiveIndex:
                 names = self._known_names[top]
             if top in _ASSET_PAGE_DIRS:
                 for dname in self._known_names.get(f"dirs:{top}", set()):
-                    self._scan_asset_dir(top, dname, dpath / dname, files, dirs)
+                    self._scan_asset_dir(top, dname, os.path.join(dpath, dname), files, dirs)
             for name in names:
-                sig = self._stat_file(dpath / name)
+                sig = self._stat_file(os.path.join(dpath, name))
                 if sig is not None:
                     files[f"{top}/{name}"] = sig
-        cur = root / _CURATION_FILE
+        cur = os.path.join(root_str, _CURATION_FILE)
         sig = self._stat_file(cur)
         if sig is not None:
             files[_CURATION_FILE] = sig
         papers = self._papers_root()
         if papers is not None:
-            pmt = self._dir_mtime(papers)
+            papers_str = str(papers)
+            pmt = self._dir_mtime(papers_str)
             if pmt is not None:
                 dirs["@papers"] = pmt
                 if self._dir_mtimes.get("@papers") != pmt or "@papers" not in self._known_names:
                     sub: set[str] = set()
                     try:
-                        with os.scandir(papers) as it:
+                        with os.scandir(papers_str) as it:
                             for entry in it:
                                 if entry.name.startswith("."):
                                     continue
@@ -370,11 +532,11 @@ class WikiLiveIndex:
                         pass
                     self._known_names["@papers"] = sub
                 for pid in self._known_names["@papers"]:
-                    pdir = papers / pid
+                    pdir = os.path.join(papers_str, pid)
                     dmt = self._dir_mtime(pdir)
                     if dmt is not None:
                         dirs[f"@papers/{pid}"] = dmt
-                    sig = self._stat_file(pdir / "paper.json")
+                    sig = self._stat_file(os.path.join(pdir, "paper.json"))
                     if sig is not None:
                         files[f"{_PAPER_KEY_PREFIX}{pid}"] = sig
         return files, dirs
@@ -434,28 +596,89 @@ class WikiLiveIndex:
     # ---------- watch loop ----------
 
     def _watch_loop(self) -> None:
-        while not self._stop.is_set():
-            with self.lock:
-                dl = self._deadline
-            wait_s = self.poll_interval_s if dl is None else min(self.poll_interval_s, max(0.005, dl - time.monotonic()))
-            self._watch_event.wait(timeout=wait_s)
-            self._watch_event.clear()
-            if self._stop.is_set():
-                break
-            try:
-                changed, deleted = self._poll_once()
-            except Exception:
-                changed, deleted = set(), set()
-            if changed or deleted:
-                now = time.monotonic()
+        watch_dirs: list[Path] = [self.wiki_root]
+        gal_root = getattr(self.config, "gallery_root", None)
+        if gal_root:
+            gp = Path(gal_root)
+            if gp.is_dir():
+                watch_dirs.append(gp)
+        papers_root = self._papers_root()
+        if papers_root is not None:
+            watch_dirs.append(papers_root)
+        elif getattr(self.config, "sources_root", None):
+            src_root = Path(self.config.sources_root)
+            if src_root.is_dir():
+                watch_dirs.append(src_root)
+        watcher = _WinDirWatcher(watch_dirs) if os.name == "nt" else None
+        if watcher is not None and not watcher.active:
+            watcher.close()
+            watcher = None
+        self._win_watcher = watcher
+        last_activity = 0.0
+        try:
+            while not self._stop.is_set():
                 with self.lock:
-                    self._pending_changed |= changed
-                    self._pending_deleted |= deleted
-                    if self._first_seen is None:
-                        self._first_seen = now
-                    self._deadline = min(now + self.debounce_s,
-                                         self._first_seen + _MAX_FLUSH_DELAY_S)
-            self._drain_pending()
+                    dl = self._deadline
+                if dl is not None:
+                    wait_s = min(0.05 if watcher else self.poll_interval_s, max(0.005, dl - time.monotonic()))
+                elif watcher is not None:
+                    wait_s = _IDLE_WATCH_SAFETY_S
+                elif self._explicit_poll:
+                    wait_s = self.poll_interval_s
+                else:
+                    # Adaptive backoff on non-Windows: responsive after edits, low CPU when idle.
+                    wait_s = 0.15 if (time.monotonic() - last_activity) < 5.0 else 1.5
+
+                if watcher is not None:
+                    reason = watcher.wait(wait_s)
+                    self._watch_event.clear()
+                    if reason == "fs":
+                        with self.lock:
+                            self._fs_epoch += 1
+                else:
+                    woken = self._watch_event.wait(timeout=wait_s)
+                    self._watch_event.clear()
+                    reason = "wake" if woken else "timeout"
+
+                if self._stop.is_set():
+                    break
+                try:
+                    changed, deleted = self._poll_once()
+                except Exception:
+                    changed, deleted = set(), set()
+                if changed or deleted:
+                    last_activity = time.monotonic()
+                    now = last_activity
+                    with self.lock:
+                        self._fs_epoch += 1
+                        self._pending_changed |= changed
+                        self._pending_deleted |= deleted
+                        if self._first_seen is None:
+                            self._first_seen = now
+                        self._deadline = min(now + self.debounce_s,
+                                             self._first_seen + _MAX_FLUSH_DELAY_S)
+                elif reason == "wake":
+                    last_activity = time.monotonic()
+                self._drain_pending()
+        finally:
+            if watcher is not None:
+                watcher.close()
+                if self._win_watcher is watcher:
+                    self._win_watcher = None
+
+    def fs_token(self, gallery_root: Path | None = None) -> tuple[str, int] | None:
+        """Return a stable token for `read_cache` if an active kernel watcher covers the requested roots."""
+        watcher = self._win_watcher
+        if watcher is None or not watcher.active:
+            return None
+        if not watcher.covers(self.wiki_root):
+            return None
+        if gallery_root is not None and not watcher.covers(gallery_root):
+            return None
+        if watcher.poll_fs_dirty():
+            return None
+        with self.lock:
+            return (self.instance_id, self._fs_epoch)
 
     def _drain_pending(self) -> None:
         with self.lock:
@@ -488,6 +711,7 @@ class WikiLiveIndex:
             return
         running = self.threads_running()
         with self.lock:
+            self._fs_epoch += 1
             built = self._built
             if built or running:
                 for key in keys:
@@ -499,6 +723,9 @@ class WikiLiveIndex:
                                      self._first_seen + _MAX_FLUSH_DELAY_S)
         if running:
             self._watch_event.set()
+            watcher = self._win_watcher
+            if watcher is not None:
+                watcher.wake()
         elif built:
             with self.lock:
                 if self._deadline is not None:
@@ -581,6 +808,7 @@ class WikiLiveIndex:
                 self._refresh_hidden_locked()
             self._galleries = self._scan_galleries()
             self.rev += 1
+            self._content_rev += 1
             self._rebuild_pages_json_locked()
             self._set_ops_snapshot_locked(self.build_ops_snapshot())
             uniq_up = sorted(set(upserted), key=_page_order_key)
@@ -1219,7 +1447,7 @@ class WikiLiveIndex:
 
     def _run_lint_isolated(self) -> list[str]:
         """Run lint out-of-process on large vaults so it never contends for uvicorn's Python GIL."""
-        if len(self.pages_by_path) < 30:
+        if len(self._file_mtimes) < 30 and len(self.pages_by_path) < 30:
             from .lint import lint
             return lint(self.config)
         skill_root = str(Path(__file__).resolve().parents[1])
@@ -1271,23 +1499,91 @@ class WikiLiveIndex:
                 pass
         return {"git": git_info, "lint": lint_info, "computed_at": _now_iso(), "rev": self.rev}
 
+    def _git_state_sig(self, git_root: Path | None) -> tuple:
+        """Fast stat-only signature of `.git/` metadata to skip idle `git` subprocesses."""
+        if git_root is None:
+            return ()
+        git_dir = git_root / ".git"
+        if git_dir.is_file():
+            try:
+                text = git_dir.read_text(encoding="utf-8", errors="replace").strip()
+                if text.lower().startswith("gitdir:"):
+                    cand = Path(text.split(":", 1)[1].strip())
+                    git_dir = cand if cand.is_absolute() else (git_root / cand)
+            except OSError:
+                pass
+        sig: list[tuple[str, int, int]] = []
+        for rel in ("HEAD", "index", "packed-refs", "FETCH_HEAD"):
+            p = git_dir / rel
+            try:
+                st = os.stat(p)
+                sig.append((rel, st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+        head_file = git_dir / "HEAD"
+        try:
+            head_txt = head_file.read_text(encoding="utf-8", errors="replace").strip()
+            if head_txt.startswith("ref:"):
+                ref_rel = head_txt.split(":", 1)[1].strip()
+                st = os.stat(git_dir / ref_rel)
+                sig.append((ref_rel, st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
+        return tuple(sig)
+
     def _health_loop(self) -> None:
         # Phase 1: fast git snapshot immediately (<30ms) so UI shows branch/HEAD on first paint.
+        git_root = self._git_root()
+        last_git_sig = self._git_state_sig(git_root)
+        last_git_ts = time.monotonic()
+        last_lint_key: tuple[int, str, int] | None = None
         try:
             self._apply_health(self._compute_health(run_lint=False))
         except Exception:
             pass
-        # Phase 2: brief grace so startup HTTP traffic never contends with full lint under Python GIL.
-        self._stop.wait(timeout=1.5)
+        # Phase 2: brief grace so startup HTTP traffic never contends with initial lint.
+        self._stop.wait(timeout=2.0)
         while not self._stop.is_set():
-            try:
-                snap = self._compute_health(run_lint=True)
-            except Exception:
-                snap = None
-            if snap is not None:
-                self._apply_health(snap)
-            self._health_event.wait(timeout=_HEALTH_INTERVAL_S)
+            triggered = self._health_event.is_set()
             self._health_event.clear()
+            now = time.monotonic()
+            cur_git_sig = self._git_state_sig(git_root)
+            need_git = (
+                triggered
+                or last_lint_key is None
+                or cur_git_sig != last_git_sig
+                or (now - last_git_ts) >= _GIT_REFRESH_INTERVAL_S
+            )
+            if need_git:
+                try:
+                    git_info = self._compute_git()
+                except Exception:
+                    git_info = dict(self.health_snapshot.get("git") or {})
+                last_git_sig = cur_git_sig
+                last_git_ts = now
+                lint_key = (self._content_rev, str(git_info.get("local_head") or ""), int(git_info.get("dirty_count") or 0))
+                run_lint = last_lint_key is None or lint_key != last_lint_key
+                try:
+                    if run_lint:
+                        content_rev_before = self._content_rev
+                        snap = self._compute_health(run_lint=True)
+                        last_lint_key = (
+                            content_rev_before,
+                            str((snap.get("git") or {}).get("local_head") or ""),
+                            int((snap.get("git") or {}).get("dirty_count") or 0),
+                        )
+                    else:
+                        snap = {
+                            "git": git_info,
+                            "lint": dict(self.health_snapshot.get("lint") or {"ok": True, "error_count": 0, "warning_count": 0, "sample": []}),
+                            "computed_at": _now_iso(),
+                            "rev": self.rev,
+                        }
+                except Exception:
+                    snap = None
+                if snap is not None:
+                    self._apply_health(snap)
+            self._health_event.wait(timeout=_HEALTH_INTERVAL_S)
 
     def _apply_health(self, snap: dict) -> None:
         with self.lock:

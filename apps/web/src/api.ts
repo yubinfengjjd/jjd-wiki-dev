@@ -1499,3 +1499,25 @@ export async function loadLibrary(observer: {
   })));
   return current() && results.every(Boolean);
 }
+
+export async function loadLibraryDirect(observer: {
+  pages: (pages: PageSummary[]) => void;
+  graph: (graph: GraphData) => void;
+  taxonomy: (taxonomy: MethodTaxonomy) => void;
+  error?: (message: string) => void;
+}, current: () => boolean = () => true): Promise<boolean> {
+  const publish = (pages: PageSummary[]) => {
+    if (!current()) return;
+    cachePages(pages);
+    observer.pages(pages);
+  };
+  const results = await Promise.all([
+    api.pages(false, false).then(publish),
+    api.graph().then(graph => { if (current()) observer.graph(graph); }),
+    api.methodTaxonomy().then(taxonomy => { if (current()) observer.taxonomy(taxonomy); }),
+  ].map(promise => promise.then(() => true, (error: Error) => {
+    if (current()) observer.error?.(error.message);
+    return false;
+  })));
+  return current() && results.every(Boolean);
+}

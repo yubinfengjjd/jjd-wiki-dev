@@ -15,6 +15,7 @@ export interface LiveSyncState {
   ops: LiveOpsResponse | null;
   rev: number;
   status: LiveSyncStatus;
+  opsFailed: boolean;
   /** Paths hot-patched within the last 600ms; views pulse them once with a soft-gold border. */
   recentPaths: Set<string>;
   refreshOps: () => void;
@@ -220,6 +221,7 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
   const [status, setStatus] = useState<LiveSyncStatus>(() =>
     typeof EventSource === 'function' ? 'connecting' : 'offline',
   );
+  const [opsFailed, setOpsFailed] = useState(false);
   const [recentPaths, setRecentPaths] = useState<Set<string>>(() => new Set());
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const handlers = useRef({ onPageUpsert, onPageDelete, onResync });
@@ -293,11 +295,15 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
     if (typeof fetch === 'function') {
       api.liveOps()
         .then((res) => {
-          if (!mounted.current || !res) return;
+          if (!mounted.current) return;
+          setOpsFailed(false);
+          if (!res) return;
           setOps(res);
           if (typeof res.rev === 'number') setRev(res.rev);
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (mounted.current) setOpsFailed(true);
+        });
     }
 
     let source: EventSource | null = null;
@@ -349,5 +355,5 @@ export function useLiveSync({ onPageUpsert, onPageDelete, onResync }: LiveSyncHa
     };
   }, [applyDelta]);
 
-  return { ops, rev, status, recentPaths, refreshOps };
+  return { ops, rev, status, opsFailed, recentPaths, refreshOps };
 }

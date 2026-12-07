@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -118,10 +119,13 @@ def notify_live_indexes(root: Path, rel_paths: Iterable[str]) -> None:
 
 def _scan_tree_mtimes(base: str, out: list[tuple[str, int, int]]) -> None:
     """Collect (path, mtime_ns, size) for files under code/ or example/ directories."""
-    if not os.path.isdir(base):
-        return
     try:
         dir_st = os.stat(base)
+    except OSError:
+        return
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return
+    try:
         out.append((base, dir_st.st_mtime_ns, 0))
         with os.scandir(base) as it:
             for entry in sorted(it, key=lambda e: e.name):
@@ -144,10 +148,13 @@ def vault_fingerprint(root: Path, gallery_root: Path | None = None) -> tuple:
     items: list[tuple[str, int, int]] = []
     for d in _FINGERPRINT_DIRS:
         dp = os.path.join(resolved, d)
-        if not os.path.isdir(dp):
-            continue
         try:
             dst = os.stat(dp)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(dst.st_mode):
+            continue
+        try:
             items.append((d, dst.st_mtime_ns, 0))
             with os.scandir(dp) as it:
                 entries = sorted(it, key=lambda e: e.name)
@@ -158,33 +165,46 @@ def vault_fingerprint(root: Path, gallery_root: Path | None = None) -> tuple:
                 elif entry.is_dir(follow_symlinks=False) and not entry.name.startswith("."):
                     sub_prefix = f"{d}/{entry.name}"
                     try:
-                        sdst = entry.stat(follow_symlinks=False)
+                        sdst = os.stat(entry.path)
                         items.append((sub_prefix, sdst.st_mtime_ns, 0))
                     except OSError:
                         pass
                     for fname in _SUBDIR_FILES:
                         fp = os.path.join(entry.path, fname)
-                        if os.path.isfile(fp):
+                        try:
                             st = os.stat(fp)
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(st.st_mode):
                             items.append((f"{sub_prefix}/{fname}", st.st_mtime_ns, st.st_size))
                     vdir = os.path.join(entry.path, "verify")
                     if d in ("methods", "recipes"):
                         # Implementation receipts and run history: every file counts.
                         _scan_tree_mtimes(vdir, items)
-                    elif os.path.isdir(vdir):
-                        for vname in _VERIFY_FILES:
-                            vp = os.path.join(vdir, vname)
-                            if os.path.isfile(vp):
-                                st = os.stat(vp)
-                                items.append((f"{sub_prefix}/verify/{vname}", st.st_mtime_ns, st.st_size))
+                    else:
+                        try:
+                            vst = os.stat(vdir)
+                            is_vdir = stat.S_ISDIR(vst.st_mode)
+                        except OSError:
+                            is_vdir = False
+                        if is_vdir:
+                            for vname in _VERIFY_FILES:
+                                vp = os.path.join(vdir, vname)
+                                try:
+                                    st = os.stat(vp)
+                                except OSError:
+                                    continue
+                                if stat.S_ISREG(st.st_mode):
+                                    items.append((f"{sub_prefix}/verify/{vname}", st.st_mtime_ns, st.st_size))
                     if d == "templates":
                         _scan_tree_mtimes(os.path.join(entry.path, "code"), items)
                         _scan_tree_mtimes(os.path.join(entry.path, "example"), items)
                         _scan_tree_mtimes(os.path.join(entry.path, "verification"), items)
                     elif d == "methods":
-                        # In-place code edits change verified evidence; stat every file.
+                        # In-place code edits or reviewer notes change verified evidence/details.
                         _scan_tree_mtimes(os.path.join(entry.path, "code"), items)
                         _scan_tree_mtimes(os.path.join(entry.path, "verification"), items)
+                        _scan_tree_mtimes(os.path.join(entry.path, "notes"), items)
                     elif d == "recipes":
                         _scan_tree_mtimes(os.path.join(entry.path, "source"), items)
                         _scan_tree_mtimes(os.path.join(entry.path, "repair"), items)
@@ -193,18 +213,22 @@ def vault_fingerprint(root: Path, gallery_root: Path | None = None) -> tuple:
 
     for extra_rel in ("sources/figureya-curation.json", "recipes/method-map.json"):
         ep = os.path.join(resolved, extra_rel)
-        if os.path.isfile(ep):
-            try:
-                st = os.stat(ep)
+        try:
+            st = os.stat(ep)
+            if stat.S_ISREG(st.st_mode):
                 items.append((extra_rel, st.st_mtime_ns, st.st_size))
-            except OSError:
-                pass
+        except OSError:
+            pass
 
     if gallery_root is not None:
         gal_resolved = str(gallery_root.resolve())
-        if os.path.isdir(gal_resolved):
+        try:
+            gst = os.stat(gal_resolved)
+            is_gal_dir = stat.S_ISDIR(gst.st_mode)
+        except OSError:
+            is_gal_dir = False
+        if is_gal_dir:
             try:
-                gst = os.stat(gal_resolved)
                 items.append(("__gallery__", gst.st_mtime_ns, 0))
                 with os.scandir(gal_resolved) as it:
                     for entry in sorted(it, key=lambda e: e.name):
@@ -212,16 +236,38 @@ def vault_fingerprint(root: Path, gallery_root: Path | None = None) -> tuple:
                             # Entry/figures directory mtimes track referenced image appearance.
                             for sub in ("", "figures"):
                                 sp = os.path.join(entry.path, sub) if sub else entry.path
-                                if os.path.isdir(sp):
+                                try:
                                     sst = os.stat(sp)
+                                except OSError:
+                                    continue
+                                if stat.S_ISDIR(sst.st_mode):
                                     items.append((f"__gallery__/{entry.name}/{sub}", sst.st_mtime_ns, 0))
                             mp = os.path.join(entry.path, "meta.json")
-                            if os.path.isfile(mp):
+                            try:
                                 st = os.stat(mp)
+                            except OSError:
+                                continue
+                            if stat.S_ISREG(st.st_mode):
                                 items.append((f"__gallery__/{entry.name}/meta.json", st.st_mtime_ns, st.st_size))
             except OSError:
                 pass
     return tuple(items)
+
+
+def _live_fs_token(root_norm: str, gallery_root: Path | None) -> tuple[str, int] | None:
+    """Query a running WikiLiveIndex kernel watcher for `root_norm`; None if unavailable."""
+    with _LOCK:
+        indexes = list(_LIVE_INDEXES)
+    for index in indexes:
+        try:
+            if os.path.normcase(str(index.wiki_root)) != root_norm:
+                continue
+            token = index.fs_token(gallery_root)
+            if token is not None:
+                return token
+        except Exception:
+            continue
+    return None
 
 
 def cached_vault_value(
@@ -236,21 +282,39 @@ def cached_vault_value(
     """Return a cached vault computation if the vault fingerprint matches; recompute safely otherwise."""
     root_key = os.path.normcase(str(root.resolve()))
     gal_key = os.path.normcase(str(gallery_root.resolve())) if gallery_root is not None else ""
-    fp = remember(("vault-fingerprint", root_key, gal_key), lambda: vault_fingerprint(root, gallery_root))
     entry_key = (name, extra_key)
     # Gallery-aware and wiki-only reads have different fingerprints: give each its
     # own bucket so alternating /api/pages and /api/graph never evict each other.
     bucket_key = (root_key, gal_key)
-    with _LOCK:
-        bucket = _VAULT_CACHE.get(bucket_key)
-        if bucket is not None and bucket["fp"] == fp:
-            if entry_key in bucket["entries"]:
-                cached = bucket["entries"][entry_key]
-                return deepcopy(cached) if copy_result else cached
-            gen_before = bucket["gen"]
-        else:
-            gen_before = (bucket["gen"] + 1) if bucket is not None else (_GLOBAL_GEN + 1)
-            _VAULT_CACHE[bucket_key] = {"gen": gen_before, "fp": fp, "entries": {}}
+    fs_token = _live_fs_token(root_key, gallery_root)
+    if fs_token is not None:
+        with _LOCK:
+            bucket = _VAULT_CACHE.get(bucket_key)
+            if bucket is not None and bucket.get("fs_token") == fs_token and bucket["fp"] is not None:
+                if entry_key in bucket["entries"]:
+                    cached = bucket["entries"][entry_key]
+                    return deepcopy(cached) if copy_result else cached
+                fp = bucket["fp"]
+                gen_before = bucket["gen"]
+            else:
+                fp = None
+    else:
+        fp = None
+
+    if fp is None:
+        fp = remember(("vault-fingerprint", root_key, gal_key), lambda: vault_fingerprint(root, gallery_root))
+        with _LOCK:
+            bucket = _VAULT_CACHE.get(bucket_key)
+            if bucket is not None and bucket["fp"] == fp:
+                if fs_token is not None:
+                    bucket["fs_token"] = fs_token
+                if entry_key in bucket["entries"]:
+                    cached = bucket["entries"][entry_key]
+                    return deepcopy(cached) if copy_result else cached
+                gen_before = bucket["gen"]
+            else:
+                gen_before = (bucket["gen"] + 1) if bucket is not None else (_GLOBAL_GEN + 1)
+                _VAULT_CACHE[bucket_key] = {"gen": gen_before, "fp": fp, "fs_token": fs_token, "entries": {}}
 
     value = builder()
     stored = deepcopy(value) if copy_result else value
@@ -258,6 +322,8 @@ def cached_vault_value(
         bucket = _VAULT_CACHE.get(bucket_key)
         if bucket is not None and bucket["gen"] == gen_before and bucket["fp"] == fp:
             bucket["entries"][entry_key] = stored
+            if fs_token is not None:
+                bucket["fs_token"] = fs_token
     return deepcopy(stored) if copy_result else stored
 
 
@@ -280,6 +346,7 @@ def invalidate_cache(root: Path | None = None) -> None:
                 continue
             bucket["gen"] += 1
             bucket["fp"] = None
+            bucket["fs_token"] = None
             bucket["entries"].clear()
         prefix = root_norm.rstrip("\\/") + os.sep
         stale_pages = [

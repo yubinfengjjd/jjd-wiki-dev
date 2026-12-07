@@ -26,6 +26,7 @@ type GalleryItem = PageSummary<FigureMeta> & { sourceLinks?: { path: string; tit
 
 const EMPTY: Filters = { q: '', tier: '', method: '', chart: '', language: '', paperFilter: 'all' };
 const FLAT_PAGE_SIZE = 24;
+const SLOT_PAGE_SIZE = 24;
 
 const TIER_PILLS: [TierFilter, string][] = [
   ['', '全部'],
@@ -63,6 +64,7 @@ export function Gallery({ data }: { data: AppData }) {
   const [shelf, setShelf] = useState<Shelf>('single');
   const [viewMode, setViewMode] = useState<ViewMode>('slot');
   const [flatLimit, setFlatLimit] = useState(FLAT_PAGE_SIZE);
+  const [slotLimit, setSlotLimit] = useState(SLOT_PAGE_SIZE);
   const [selectedBySlot, setSelectedBySlot] = useState<Record<string, string>>({});
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string; path: string } | null>(null);
   const [deleteNotice, setDeleteNotice] = useState('');
@@ -96,6 +98,7 @@ export function Gallery({ data }: { data: AppData }) {
 
   useEffect(() => {
     setFlatLimit(FLAT_PAGE_SIZE);
+    setSlotLimit(SLOT_PAGE_SIZE);
   }, [shelf, viewMode, f.tier, f.method, f.chart, f.language, paperFilter, deferredQuery]);
 
   const set = <K extends keyof Filters>(key: K, value: Filters[K]) => setF({ ...f, [key]: value });
@@ -115,6 +118,8 @@ export function Gallery({ data }: { data: AppData }) {
 
   const flatShown = viewMode === 'flat' ? shown.slice(0, flatLimit) : shown;
   const remainingFlat = Math.max(0, shown.length - flatShown.length);
+  const slotShown = slotGroups.slice(0, slotLimit);
+  const remainingSlots = Math.max(0, slotGroups.length - slotShown.length);
   const codeShown = useMemo(
     () => codePages.filter((p) => matchesMethodQuery(p.meta, deferredQuery)),
     [codePages, deferredQuery],
@@ -296,8 +301,9 @@ export function Gallery({ data }: { data: AppData }) {
           {templates.length > 0 ? '没有符合当前筛选条件的图样，点击「清空筛选」试试。' : '本栏尚无图样。'}
         </p>
       ) : viewMode === 'slot' ? (
-        <div className="ed-plate-grid">
-          {slotGroups.map((group, i) => {
+        <>
+          <div className="ed-plate-grid">
+            {slotShown.map((group, i) => {
             const selectedPath = selectedBySlot[group.slotKey];
             const active = group.items.find((it) => it.path === selectedPath) ?? group.defaultItem;
             const siblingSubjects = group.items.map((it) => ({
@@ -348,7 +354,15 @@ export function Gallery({ data }: { data: AppData }) {
               />
             );
           })}
-        </div>
+          </div>
+          {remainingSlots > 0 && (
+            <div className="gallery-load-more">
+              <button type="button" className="ed-btn" onClick={() => setSlotLimit((prev) => prev + SLOT_PAGE_SIZE)}>
+                加载更多槽位（剩余 {remainingSlots} 个）
+              </button>
+            </div>
+          )}
+        </>
       ) : (
         <>
           <div className="ed-plate-grid">

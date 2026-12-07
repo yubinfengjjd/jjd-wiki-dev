@@ -6,6 +6,12 @@
 import os
 from pathlib import Path
 
+from .read_cache import remember
+
+
+def _resolved(path: Path) -> Path:
+    return remember(("confine-resolve", os.path.abspath(path)), lambda: Path(path).resolve())
+
 
 def _link(path: Path) -> bool:
     return os.path.islink(path) or os.path.isjunction(path)
@@ -43,7 +49,7 @@ def _restricted_link(link: Path, wiki_root: Path) -> bool:
 def confined(path: Path, root: Path, wiki_root: Path) -> bool:
     """path 是否在 root 内：解析后仍在 root 内，或只经过限制性目录的检出间联接。"""
     try:
-        if Path(path).resolve().is_relative_to(Path(root).resolve()):
+        if _resolved(path).is_relative_to(_resolved(root)):
             return True
         base = Path(os.path.abspath(root))
         current = Path(os.path.abspath(path))

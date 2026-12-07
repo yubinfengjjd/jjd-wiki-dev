@@ -177,8 +177,8 @@ export function SpotlightPalette({
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const allItems = useMemo(() => buildSpotlightItems(pages, onReload), [pages, onReload]);
-  const results = useMemo(() => filterSpotlightItems(allItems, query), [allItems, query]);
+  const allItems = useMemo(() => (open ? buildSpotlightItems(pages, onReload) : []), [open, pages, onReload]);
+  const results = useMemo(() => (open ? filterSpotlightItems(allItems, query) : []), [open, allItems, query]);
 
   useEffect(() => {
     if (!open) return;

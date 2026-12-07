@@ -14,6 +14,7 @@ import {
   safeUrl,
   studioHref,
   withCrop,
+  withThumbWidth,
 } from '../api';
 import type { AppData } from '../App';
 import { CodeTextView } from '../CodeViewer';
@@ -117,7 +118,7 @@ export function PaperListSection({ papers }: { papers: PaperSummary[] }) {
               <article key={paper.workflow_id} className="sheet paper-summary-card">
                 <a className="paper-card-cover" href={paperHref(paper.workflow_id)}>
                   {paper.cover_url ? (
-                    <img src={paper.cover_url} alt={`${paper.title} Fig. 1 封面`} loading="lazy" />
+                    <img src={withThumbWidth(paper.cover_url, 600) ?? paper.cover_url} alt={`${paper.title} Fig. 1 封面`} loading="lazy" decoding="async" />
                   ) : (
                     <span className="preview-empty">暂无封面预览图</span>
                   )}
@@ -523,8 +524,8 @@ export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
       ? currentFigure.side_by_side_url
       : currentFigure?.replica_url ?? null;
 
-  const sliderOriginal = withCrop(currentFigure?.side_by_side_url, 'left');
-  const sliderReplica = withCrop(currentFigure?.side_by_side_url, 'right');
+  const sliderOriginal = withCrop(withThumbWidth(currentFigure?.side_by_side_url, 1600), 'left');
+  const sliderReplica = withCrop(withThumbWidth(currentFigure?.side_by_side_url, 1600), 'right');
 
   const activePx =
     effectiveMode === 'slider'
@@ -751,9 +752,10 @@ export function PaperDetailSection({ detail }: { detail: PaperDetail }) {
                 >
                   <img
                     key={activeImageUrl}
-                    src={activeImageUrl}
+                    src={withThumbWidth(activeImageUrl, 1600) ?? activeImageUrl}
                     alt={`${currentFigure.label} (${effectiveMode})`}
                     loading="lazy"
+                    decoding="async"
                   />
                 </button>
               ) : currentIsManifestOnly ? (

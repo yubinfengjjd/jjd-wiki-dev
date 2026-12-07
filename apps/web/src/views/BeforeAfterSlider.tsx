@@ -85,9 +85,9 @@ export function BeforeAfterSlider({
         onDoubleClick={onOpenLightbox}
         data-testid="before-after-slider"
       >
-        <img className="ba-base" src={replicaUrl} alt={alt} draggable={false} />
+        <img className="ba-base" src={replicaUrl} alt={alt} draggable={false} decoding="async" />
         <div className="ba-overlay" style={{ clipPath: `inset(0 ${100 - pos}% 0 0)` }}>
-          <img src={originalUrl} alt="" draggable={false} />
+          <img src={originalUrl} alt="" draggable={false} decoding="async" />
         </div>
         <div className="ba-divider" style={{ left: `${pos}%` }} aria-hidden="true" />
         <div

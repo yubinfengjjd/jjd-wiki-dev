@@ -211,7 +211,7 @@ export function FigureImage({ meta, thumbWidth }: { meta: PageMeta; thumbWidth?:
   // A recipe's picture is only ever its latest passing as-is run; there is no stand-in.
   if (!src || failed) return <span className="preview-empty">{meta.type === 'recipe' ? '暂无运行图' : '暂无预览图'}</span>;
   return <>
-    <img key={src} src={src} alt={preview?.label ?? '图样预览'} loading="lazy" onError={() => setFailed(true)} />
+    <img key={src} src={src} alt={preview?.label ?? '图样预览'} loading="lazy" decoding="async" onError={() => setFailed(true)} />
     {(preview?.kind === 'pending' || (meta.type === 'template' && (preview?.kind === 'source' || preview?.kind === 'stale'))) && <span className="preview-label">{preview.label}</span>}
   </>;
 }
@@ -363,7 +363,7 @@ function ChainPlate({ outputs, figures }: Pick<MethodProps, 'outputs' | 'figures
     <div className="chain" aria-hidden="true">
       <span className="chain-fan">
         {pictured.map(({ f, src }, i) => (
-          <img key={f.path} src={src} alt={f.meta.title} loading="lazy" style={{ ['--i' as string]: i - (pictured.length - 1) / 2 }} />
+          <img key={f.path} src={src} alt={f.meta.title} loading="lazy" decoding="async" style={{ ['--i' as string]: i - (pictured.length - 1) / 2 }} />
         ))}
       </span>
       {figures.length === 0 && <span className="chain-empty">尚无关联图样<br />文字方法笔记</span>}

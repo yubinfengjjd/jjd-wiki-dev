@@ -14,6 +14,7 @@ from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, StrictBool, StrictStr
 
@@ -108,7 +109,7 @@ class ProjectStepBody(BaseModel):
 
 # Loopback names only; "testserver" is Starlette TestClient's default Host.
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "testserver"}
-_THUMB_MAX_DECODE_PIXELS = 40_000_000
+_THUMB_MAX_DECODE_PIXELS = 85_000_000
 _THUMB_MAX_HEIGHT = 2400
 _THUMB_MAX_FILES = 500
 _THUMB_MAX_BYTES = 150 * 1024 * 1024
@@ -116,6 +117,24 @@ _THUMB_SEMAPHORE = threading.Semaphore(4)
 _THUMB_LOCKS_GUARD = threading.Lock()
 _THUMB_KEY_LOCKS: dict[str, threading.Lock] = {}
 _THUMB_MEM_CACHE: OrderedDict[str, bytes] = OrderedDict()
+
+
+class _SafeGZipMiddleware:
+    """Compress JSON/JS/CSS payloads while bypassing SSE streams and already-compressed /files/ assets."""
+
+    def __init__(self, app, minimum_size: int = 500, compresslevel: int = 5) -> None:
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") == "http":
+            path = scope.get("path") or ""
+            if path == "/api/events" or path.startswith("/files/"):
+                await self.app(scope, receive, send)
+                return
+            await self._gzip(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 def _put_nowait(q: "asyncio.Queue[bytes]", frame: bytes) -> None:
@@ -170,6 +189,7 @@ def create_app(config: Config) -> FastAPI:
                 idx.stop()
 
     app = FastAPI(lifespan=_lifespan)
+    app.add_middleware(_SafeGZipMiddleware, minimum_size=500, compresslevel=5)
     root = config.wiki_root.resolve()
 
     # Any web page can send requests to localhost: reject foreign Host (DNS rebinding)
@@ -633,34 +653,39 @@ def create_app(config: Config) -> FastAPI:
     @app.get("/api/pages")
     async def list_pages(request: Request, light: bool = False):
         idx = getattr(app.state, "live_index", None)
+        if_none_match = request.headers.get("if-none-match")
         if not light and idx is not None and idx.is_hot() and not idx.is_light_profile():
             etag = idx.pages_etag()
             headers = {"ETag": etag, "Cache-Control": "no-cache"}
-            if _etag_matches(request.headers.get("if-none-match"), etag):
+            if _etag_matches(if_none_match, etag):
                 return Response(status_code=304, headers=headers)
             return Response(content=idx.get_pages_json(), media_type="application/json", headers=headers)
 
-        from .asset_checkout import profile
+        def _build_pages_sync() -> Response:
+            from .asset_checkout import profile
 
-        effective_light = light or profile(config) == 'light'
-        if not effective_light and idx is not None:
-            if not idx.is_hot():
-                idx.sync_once()
-            etag = idx.pages_etag()
-            headers = {"ETag": etag, "Cache-Control": "no-cache"}
-            if _etag_matches(request.headers.get("if-none-match"), etag):
-                return Response(status_code=304, headers=headers)
-            return Response(content=idx.get_pages_json(), media_type="application/json", headers=headers)
+            effective_light = light or profile(config) == 'light'
+            if not effective_light and idx is not None:
+                if not idx.is_hot():
+                    idx.sync_once()
+                etag = idx.pages_etag()
+                headers = {"ETag": etag, "Cache-Control": "no-cache"}
+                if _etag_matches(if_none_match, etag):
+                    return Response(status_code=304, headers=headers)
+                return Response(content=idx.get_pages_json(), media_type="application/json", headers=headers)
 
-        raw = cached_vault_value(
-            root,
-            "api_pages_json",
-            lambda: json.dumps(_list_pages_records(effective_light), ensure_ascii=False).encode("utf-8"),
-            extra_key=effective_light,
-            gallery_root=config.gallery_root,
-            copy_result=False,
-        )
-        return Response(content=raw, media_type="application/json")
+            with read_session():
+                raw = cached_vault_value(
+                    root,
+                    "api_pages_json",
+                    lambda: json.dumps(_list_pages_records(effective_light), ensure_ascii=False).encode("utf-8"),
+                    extra_key=effective_light,
+                    gallery_root=config.gallery_root,
+                    copy_result=False,
+                )
+            return Response(content=raw, media_type="application/json")
+
+        return await asyncio.to_thread(_build_pages_sync)
 
     @app.get("/api/live/ops")
     async def live_ops(request: Request):
@@ -668,7 +693,7 @@ def create_app(config: Config) -> FastAPI:
         if idx is None:
             raise HTTPException(503, "live index unavailable")
         if not idx.is_hot():
-            idx.sync_once()
+            await asyncio.to_thread(idx.sync_once)
         raw, etag = idx.get_ops_json()
         headers = {"ETag": etag, "Cache-Control": "no-cache"}
         if _etag_matches(request.headers.get("if-none-match"), etag):
@@ -683,6 +708,8 @@ def create_app(config: Config) -> FastAPI:
         raw_last = last_event_id if last_event_id is not None else request.headers.get("last-event-id")
 
         async def stream():
+            if not idx.is_hot():
+                await asyncio.to_thread(idx._ensure_built)
             loop = asyncio.get_running_loop()
             frames: asyncio.Queue[bytes] = asyncio.Queue(maxsize=256)
             sub = idx.subscribe(
@@ -1160,11 +1187,25 @@ def create_app(config: Config) -> FastAPI:
     @app.get("/api/papers/{workflow_id}")
     def api_paper_detail(workflow_id: str):
         from .papers_api import get_paper_detail
-        with read_session():
-            detail = get_paper_detail(config, workflow_id)
+
+        def _build() -> bytes | None:
+            with read_session():
+                detail = get_paper_detail(config, workflow_id)
             if detail is None:
-                raise HTTPException(404, "未找到已复刻论文")
-            return detail
+                return None
+            return json.dumps(detail, ensure_ascii=False).encode("utf-8")
+
+        raw = cached_vault_value(
+            root,
+            "api_paper_detail_json",
+            _build,
+            extra_key=workflow_id,
+            gallery_root=config.gallery_root,
+            copy_result=False,
+        )
+        if raw is None:
+            raise HTTPException(404, "未找到已复刻论文")
+        return Response(content=raw, media_type="application/json")
 
     @app.get("/api/papers/{workflow_id}/panel-code")
     def api_paper_panel_code(workflow_id: str, path: str):

@@ -606,6 +606,13 @@ def page_lint_errors(config: Config, path: Path, meta: dict, body: str) -> list[
 
 def lint(config: Config, ci: bool = False) -> list[str]:
     """ci=True：因被 git 忽略（GPL 托管块、画廊、维护记录）而缺失的引用报告为 LOCAL-ONLY。"""
+    from .read_cache import read_session
+
+    with read_session():
+        return _lint_inner(config, ci=ci)
+
+
+def _lint_inner(config: Config, ci: bool = False) -> list[str]:
     from .tags import load_vocabulary
     from .asset_checkout import profile
     if profile(config) == 'light':

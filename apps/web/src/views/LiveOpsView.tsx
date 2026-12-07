@@ -129,7 +129,7 @@ function LivePaperCard({ paper }: { paper: LivePaperState }) {
             return (
               <a key={fig.slug} className="ed-fig-plate" href={paperHref(target)} title={`${fig.label} — 进入 1:1 对照画廊`}>
                 <span className="ed-fig-stage">
-                  {src ? <img src={src} alt={fig.label} loading="lazy" /> : <span className="preview-empty">暂无预览</span>}
+                  {src ? <img src={src} alt={fig.label} loading="lazy" decoding="async" /> : <span className="preview-empty">暂无预览</span>}
                 </span>
                 <span className="ed-fig-cap">{fig.label}</span>
               </a>
