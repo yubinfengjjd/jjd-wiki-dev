@@ -228,6 +228,7 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
     r_from_rt: set[str] = set()
     py_from_rt: set[str] = set()
     cadd_py_from_rt: set[str] = set()
+    top_python_env: str | None = None
     bio_hint = False
     cadd_hint = False
     has_runtime_ssot = False
@@ -405,7 +406,8 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
             if found_r or opt_r:
                 sources_meta.append({"source": rel, "priority": "2_static_r"})
         elif ext in _PY_EXTS:
-            is_cadd_src = PurePosixPath(rel).parts[:2] == ("src", "cadd")
+            is_cadd_dir = PurePosixPath(rel).parts[:2] == ("src", "cadd")
+            is_cadd_src = is_cadd_dir or (base_name == "src" and top_python_env == "cadd-python")
             if is_cadd_src:
                 cadd_hint = True
             found_py = {m for m in _extract_py_imports_static(text) if m not in local_py_stems}
@@ -433,7 +435,7 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
             cadd_env = paper_meta.get("cadd_env")
             if isinstance(cadd_env, str) and cadd_env.strip().lower().replace("_", "-") == "cadd-python":
                 cadd_hint = True
-            if "python_env" in paper_meta and paper_meta.get("python_env") is not None:
+            if "python_env" in paper_meta:
                 meta_py_env = read_declared_python_env({"python_env": paper_meta.get("python_env")})
                 if meta_py_env == "cadd-python":
                     cadd_hint = True

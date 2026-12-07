@@ -359,7 +359,7 @@ def _implementation(asset: Path, item: dict, kind: str) -> dict:
         'source': _source(item.get('source'), 'source'),
         'evidence': {'portability': pointer} if pointer else {},
     }
-    if 'python_env' in item and item['python_env'] is not None:
+    if 'python_env' in item:
         from .config import ALLOWED_PYTHON_ENVS
         raw_env = item['python_env']
         if not isinstance(raw_env, str) or not raw_env.strip():

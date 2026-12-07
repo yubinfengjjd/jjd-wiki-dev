@@ -70,12 +70,12 @@ def read_declared_python_env(manifest_or_dir: Path | dict | None) -> str | None:
             data = parsed
     if not isinstance(data, dict):
         return None
-    if "python_env" in data and data["python_env"] is not None:
+    if "python_env" in data:
         value = data["python_env"]
         if not isinstance(value, str) or not value.strip():
             raise _unsupported_python_env(value)
         return _normalize_python_env_name(value)
-    if "env" in data and data["env"] is not None:
+    if "env" in data:
         candidate = data["env"]
         if isinstance(candidate, dict):
             return None

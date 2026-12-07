@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import venv
 from pathlib import Path, PureWindowsPath
@@ -673,3 +674,83 @@ def test_template_replay_receipt_binds_runtime_json_and_env_real_subprocess(
     assert legacy_receipt["environment"]["executable"] == "bio-python"
     assert legacy_receipt["environment"]["python_env"] == "bio-python"
     assert replay_available(legacy) is True
+
+
+def test_deps_check_top_level_cadd_overrides_plain_src_py_bidirectional_real_venvs(
+    tmp_path: Path,
+    dual_python_envs,
+):
+    config = _make_config(tmp_path, dual_python_envs["bio"])
+    paper_id = "2026-top-cadd-plain-src"
+    pdir = config.sources_root / "papers" / paper_id
+    (pdir / "src").mkdir(parents=True, exist_ok=True)
+    (pdir / "paper.json").write_text(
+        json.dumps({"schema_version": 1, "paper_id": paper_id, "title": "Top-level CADD plain src"}),
+        encoding="utf-8",
+    )
+    (pdir / "src" / "runtime.json").write_text(
+        json.dumps({"language": "Python", "python_env": "cadd-python", "required_packages": []}),
+        encoding="utf-8",
+    )
+
+    # Direction A: plain src/run.py imports bio-only module -> must block Gate 2 (matches real CADD failure).
+    run_py = pdir / "src" / "run.py"
+    run_py.write_text("import bioonly\nprint(bioonly.VALUE)\n", encoding="utf-8")
+    report_bio = paper_deps.deps_check(config, paper_id)
+    assert ("bioonly", "cadd-python") in {(item["name"], item.get("env")) for item in report_bio["missing"]}
+    assert "bio-python" not in report_bio["python_environments"]
+    assert paper_next(config, paper_id)["gates"]["deps"]["passed"] is False
+    proc_fail = subprocess.run([str(dual_python_envs["cadd"]), str(run_py)], capture_output=True, text=True)
+    assert proc_fail.returncode != 0
+    assert "ModuleNotFoundError" in proc_fail.stderr
+
+    # Direction B: plain src/run.py imports cadd-only module -> must pass Gate 2 without asking Bio to install it.
+    run_py.write_text("import rdkit\nprint(rdkit.VALUE)\n", encoding="utf-8")
+    report_cadd = paper_deps.deps_check(config, paper_id)
+    assert report_cadd["missing"] == []
+    assert report_cadd["unknown"] == []
+    assert "bio-python" not in report_cadd["python_environments"]
+    cadd_installed = {item["name"] for item in report_cadd["python_environments"]["cadd-python"]["installed"]}
+    assert "rdkit" in cadd_installed
+    assert paper_next(config, paper_id)["gates"]["deps"]["passed"] is True
+    proc_ok = subprocess.run([str(dual_python_envs["cadd"]), str(run_py)], capture_output=True, text=True)
+    assert proc_ok.returncode == 0
+    assert proc_ok.stdout.strip() == "1"
+
+
+def test_explicit_null_python_env_and_env_fail_closed_in_template_and_method(
+    tmp_path: Path,
+    dual_python_envs,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    config = _make_config(tmp_path, dual_python_envs["bio"])
+    monkeypatch.setattr(templates, "save", lambda *args, **kwargs: None)
+
+    assert config_mod.read_declared_python_env({}) is None
+    with pytest.raises(WikiError, match="不支持的 python_env"):
+        config_mod.read_declared_python_env({"python_env": None})
+    with pytest.raises(WikiError, match="不支持的 python_env"):
+        config_mod.read_declared_python_env({"env": None})
+
+    calls = _capture_render_calls(monkeypatch)
+    for tpl_id, payload in (
+        ("tpl-null-python-env", {"python_env": None}),
+        ("tpl-null-env", {"env": None}),
+    ):
+        tpl = _write_template(config, tpl_id, runtime=payload)
+        with pytest.raises(WikiError, match="不支持的 python_env"):
+            templates.render(config, tpl.name, tpl / "example", tmp_path / f"out-{tpl_id}")
+        with pytest.raises(WikiError, match="不支持的 python_env"):
+            templates.verify_template(config, tpl.name)
+    assert calls == []
+
+    asset = _seed_cadd_method(config, method_id="item220-null-impl-env", impl_id="dock-py")
+    rt_path = asset / "runtime.json"
+    rt_data = json.loads(rt_path.read_text(encoding="utf-8"))
+    rt_data["implementations"][0]["python_env"] = None
+    rt_path.write_text(json.dumps(rt_data), encoding="utf-8")
+    manifest, issues = read_manifest(asset, "item220-null-impl-env", "method")
+    assert manifest is None
+    assert any("python_env" in msg for msg in issues)
+    with pytest.raises(WikiError, match="runtime.json 无效或缺失"):
+        method_verify.verify_method(config, "item220-null-impl-env", "dock-py")
