@@ -746,11 +746,14 @@ def test_explicit_null_python_env_and_env_fail_closed_in_template_and_method(
 
     asset = _seed_cadd_method(config, method_id="item220-null-impl-env", impl_id="dock-py")
     rt_path = asset / "runtime.json"
-    rt_data = json.loads(rt_path.read_text(encoding="utf-8"))
-    rt_data["implementations"][0]["python_env"] = None
-    rt_path.write_text(json.dumps(rt_data), encoding="utf-8")
-    manifest, issues = read_manifest(asset, "item220-null-impl-env", "method")
-    assert manifest is None
-    assert any("python_env" in msg for msg in issues)
-    with pytest.raises(WikiError, match="runtime.json 无效或缺失"):
-        method_verify.verify_method(config, "item220-null-impl-env", "dock-py")
+    for field_name in ("python_env", "env"):
+        rt_data = json.loads(rt_path.read_text(encoding="utf-8"))
+        rt_data["implementations"][0].pop("python_env", None)
+        rt_data["implementations"][0].pop("env", None)
+        rt_data["implementations"][0][field_name] = None
+        rt_path.write_text(json.dumps(rt_data), encoding="utf-8")
+        manifest, issues = read_manifest(asset, "item220-null-impl-env", "method")
+        assert manifest is None
+        assert any("python_env" in msg for msg in issues)
+        with pytest.raises(WikiError, match="runtime.json 无效或缺失"):
+            method_verify.verify_method(config, "item220-null-impl-env", "dock-py")

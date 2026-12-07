@@ -70,19 +70,21 @@ def read_declared_python_env(manifest_or_dir: Path | dict | None) -> str | None:
             data = parsed
     if not isinstance(data, dict):
         return None
+    py_env: str | None = None
     if "python_env" in data:
         value = data["python_env"]
         if not isinstance(value, str) or not value.strip():
             raise _unsupported_python_env(value)
-        return _normalize_python_env_name(value)
+        py_env = _normalize_python_env_name(value)
     if "env" in data:
         candidate = data["env"]
-        if isinstance(candidate, dict):
-            return None
-        if not isinstance(candidate, str) or not candidate.strip():
-            raise _unsupported_python_env(candidate)
-        return _normalize_python_env_name(candidate)
-    return None
+        if not isinstance(candidate, dict):
+            if not isinstance(candidate, str) or not candidate.strip():
+                raise _unsupported_python_env(candidate)
+            alias_env = _normalize_python_env_name(candidate)
+            if py_env is None:
+                py_env = alias_env
+    return py_env
 
 
 def find_python_env(config: Config, env_name: str, *, environ=None) -> Path | None:
