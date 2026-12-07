@@ -12,7 +12,7 @@ from typing import Any
 
 from .adapters import BASE_PACKAGES as R_BASE_PACKAGES
 from .confine import confined
-from .config import Config, find_python_env, python_subprocess_env, read_declared_python_env
+from .config import Config, python_subprocess_env, read_declared_python_env, resolve_python_env
 from .errors import WikiError
 from .method_verify import _assert_no_reparse_in_chain, _sanitize_text
 from .paper import _load_paper, _paper_lock
@@ -228,6 +228,7 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
     r_from_rt: set[str] = set()
     py_from_rt: set[str] = set()
     cadd_py_from_rt: set[str] = set()
+    bio_hint = False
     cadd_hint = False
     has_runtime_ssot = False
     sources_meta: list[dict[str, str]] = []
@@ -303,12 +304,26 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
             return declared_any
 
         top_lang = str(rt.get("language") or "").strip()
+        top_python_env = read_declared_python_env(rt)
+        top_is_cadd = top_python_env == "cadd-python"
+        if top_is_cadd:
+            cadd_hint = True
+        elif top_python_env == "bio-python":
+            bio_hint = True
         if "required_packages" in rt:
-            has_runtime_ssot = _ingest_req(rt.get("required_packages"), top_lang, context="src/runtime.json") or has_runtime_ssot
-        for key, target_set in (("r_packages", r_from_rt), ("python_packages", py_from_rt)):
-            if key in rt:
-                target_set.update(_package_list(rt[key], f"src/runtime.json {key}"))
-                has_runtime_ssot = True
+            has_runtime_ssot = _ingest_req(
+                rt.get("required_packages"),
+                top_lang,
+                context="src/runtime.json",
+                force_cadd=top_is_cadd,
+            ) or has_runtime_ssot
+        if "r_packages" in rt:
+            r_from_rt.update(_package_list(rt["r_packages"], "src/runtime.json r_packages"))
+            has_runtime_ssot = True
+        if "python_packages" in rt:
+            target_py_set = cadd_py_from_rt if top_is_cadd else py_from_rt
+            target_py_set.update(_package_list(rt["python_packages"], "src/runtime.json python_packages"))
+            has_runtime_ssot = True
         if "cadd_python_packages" in rt:
             cadd_py_from_rt.update(_package_list(rt["cadd_python_packages"], "src/runtime.json cadd_python_packages"))
             cadd_hint = True
@@ -322,9 +337,12 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
                 if clean_key not in ("bio-python", "cadd-python"):
                     raise WikiError(f"src/runtime.json python_envs 包含不支持的环境键: {env_key!r}")
                 packages = _package_list(vals, f"src/runtime.json python_envs.{env_key}")
-                (cadd_py_from_rt if clean_key == "cadd-python" else py_from_rt).update(packages)
                 if clean_key == "cadd-python":
+                    cadd_py_from_rt.update(packages)
                     cadd_hint = True
+                else:
+                    py_from_rt.update(packages)
+                    bio_hint = True
             has_runtime_ssot = True
         if "implementations" in rt:
             if not isinstance(rt["implementations"], list):
@@ -336,6 +354,8 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
                 impl_is_cadd = impl_env == "cadd-python"
                 if impl_is_cadd:
                     cadd_hint = True
+                elif impl_env == "bio-python":
+                    bio_hint = True
                 if "required_packages" in impl:
                     impl_lang = str(impl.get("language") or "").strip()
                     has_runtime_ssot = _ingest_req(
@@ -385,9 +405,11 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
             if found_r or opt_r:
                 sources_meta.append({"source": rel, "priority": "2_static_r"})
         elif ext in _PY_EXTS:
+            is_cadd_src = PurePosixPath(rel).parts[:2] == ("src", "cadd")
+            if is_cadd_src:
+                cadd_hint = True
             found_py = {m for m in _extract_py_imports_static(text) if m not in local_py_stems}
             if found_py:
-                is_cadd_src = PurePosixPath(rel).parts[:2] == ("src", "cadd")
                 if is_cadd_src:
                     cadd_py_static_src.update(found_py)
                     sources_meta.append({"source": rel, "priority": "2_static_py", "env": "cadd-python"})
@@ -411,11 +433,20 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
             cadd_env = paper_meta.get("cadd_env")
             if isinstance(cadd_env, str) and cadd_env.strip().lower().replace("_", "-") == "cadd-python":
                 cadd_hint = True
+            if "python_env" in paper_meta and paper_meta.get("python_env") is not None:
+                meta_py_env = read_declared_python_env({"python_env": paper_meta.get("python_env")})
+                if meta_py_env == "cadd-python":
+                    cadd_hint = True
+                elif meta_py_env == "bio-python":
+                    bio_hint = True
             meta_envs = paper_meta.get("python_envs")
-            if isinstance(meta_envs, dict) and any(
-                str(key).strip().lower().replace("_", "-") == "cadd-python" for key in meta_envs
-            ):
-                cadd_hint = True
+            if isinstance(meta_envs, dict):
+                for key in meta_envs:
+                    clean_meta_env = str(key).strip().lower().replace("_", "-")
+                    if clean_meta_env == "cadd-python":
+                        cadd_hint = True
+                    elif clean_meta_env == "bio-python":
+                        bio_hint = True
 
     optional_static_hints: dict[str, list[str]] = {"r": [], "python": []}
     if has_runtime_ssot:
@@ -430,6 +461,7 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
     python_required = bio_python_required | cadd_python_required
     if has_runtime_ssot:
         optional_static_hints["python"] = sorted(py_static_up - python_required)
+    uses_bio_python = bool(bio_python_required or bio_hint)
     uses_cadd_python = bool(cadd_python_required or cadd_hint)
 
     # Priority 3: Prose mentions (low-confidence informational only; NEVER triggers Gate 2)
@@ -449,9 +481,11 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
         "r_required": sorted(r_required),
         "python_required": sorted(python_required),
     }
-    if cadd_python_required:
+    if uses_cadd_python or bio_hint:
         digest_payload["bio_python_required"] = sorted(bio_python_required)
         digest_payload["cadd_python_required"] = sorted(cadd_python_required)
+        digest_payload["uses_bio_python"] = uses_bio_python
+        digest_payload["uses_cadd_python"] = uses_cadd_python
     deps_inputs_digest = canonical_digest(digest_payload)
     return {
         "has_runtime_ssot": has_runtime_ssot,
@@ -459,6 +493,7 @@ def _collect_paper_dependencies(pdir: Path) -> dict[str, Any]:
         "python_required": sorted(python_required),
         "bio_python_required": sorted(bio_python_required),
         "cadd_python_required": sorted(cadd_python_required),
+        "uses_bio_python": uses_bio_python,
         "uses_cadd_python": uses_cadd_python,
         "optional_static_hints": optional_static_hints,
         "sources": sources_meta,
@@ -682,6 +717,7 @@ def deps_check(config: Config, paper_id: str, *, record: bool = False) -> dict[s
     collected = _collect_paper_dependencies(pdir)
     bio_required = list(collected["bio_python_required"])
     cadd_required = list(collected["cadd_python_required"])
+    uses_bio_python = bool(collected["uses_bio_python"])
     uses_cadd_python = bool(collected["uses_cadd_python"])
 
     r_env = _probe_r_env_static(config) if collected["r_required"] else {
@@ -693,67 +729,61 @@ def deps_check(config: Config, paper_id: str, *, record: bool = False) -> dict[s
         "scanned_libs": [],
     }
 
-    cadd_exe = None
-    cadd_resolve_error = ""
-    try:
-        cadd_exe = find_python_env(config, "cadd-python")
-    except WikiError as exc:
-        cadd_resolve_error = _sanitize_text(str(exc))
+    python_environments: dict[str, dict[str, Any]] = {}
 
-    bio_probe_needed = bool(bio_required or (cadd_required and cadd_exe is None and not cadd_resolve_error))
-    bio_query = set(bio_required)
-    if cadd_required and cadd_exe is None and not cadd_resolve_error:
-        bio_query.update(cadd_required)
+    bio_exe: Path | None = None
+    bio_resolve_error = ""
     bio_probed = False
     bio_env = _empty_python_probe()
-    if bio_probe_needed:
-        bio_env = _probe_python_env(
-            config,
-            sorted(bio_query),
-            executable=config.python_exe,
-            env_label="bio-python",
-            sub_env=python_subprocess_env(config.python_exe, "bio-python"),
-        )
-        bio_probed = True
-
-    python_environments: dict[str, dict[str, Any]] = {}
-    if bio_probed:
+    if uses_bio_python:
+        try:
+            bio_exe, _ = resolve_python_env(config, "bio-python")
+        except WikiError as exc:
+            bio_resolve_error = _sanitize_text(str(exc))
+        if bio_exe is not None and not bio_resolve_error:
+            bio_env = _probe_python_env(
+                config,
+                sorted(bio_required),
+                executable=bio_exe,
+                env_label="bio-python",
+                sub_env=python_subprocess_env(bio_exe, "bio-python"),
+            )
+            bio_probed = True
         python_environments["bio-python"] = {
-            "available": bool(config.python_exe and Path(config.python_exe).is_file()),
-            "probe_ok": bio_env["ok"],
-            "probe_error": bio_env["error"] or None,
+            "available": bool(bio_exe is not None and Path(bio_exe).is_file()) and not bio_resolve_error,
+            "probe_ok": bio_env["ok"] if bio_probed else False,
+            "probe_error": (
+                (bio_env["error"] or None) if bio_probed else (bio_resolve_error or "<python_exe> 不可用或不存在")
+            ),
             "version": bio_env.get("version") or "",
             "installed": [],
             "missing": [],
             "unknown": [],
         }
 
-    bio_initial: dict[str, tuple[str, dict[str, Any]]] = {}
-    bio_missing_mods: list[str] = []
-    for mod in bio_required:
-        status, entry = _classify_py_mod(mod, bio_env, "<python_exe>", "bio-python")
-        bio_initial[mod] = (status, entry)
-        if status == "missing":
-            bio_missing_mods.append(mod)
-
+    cadd_exe: Path | None = None
+    cadd_resolve_error = ""
     cadd_probed = False
     cadd_env = _empty_python_probe()
-    if cadd_exe is not None and (cadd_required or uses_cadd_python or bio_missing_mods):
-        cadd_env = _probe_python_env(
-            config,
-            sorted(set(cadd_required) | set(bio_missing_mods)),
-            executable=cadd_exe,
-            env_label="cadd-python",
-            sub_env=python_subprocess_env(cadd_exe, "cadd-python"),
-        )
-        cadd_probed = True
-
-    if cadd_probed or cadd_required or uses_cadd_python or cadd_resolve_error:
+    if uses_cadd_python:
+        try:
+            cadd_exe, _ = resolve_python_env(config, "cadd-python")
+        except WikiError as exc:
+            cadd_resolve_error = _sanitize_text(str(exc))
+        if cadd_exe is not None and not cadd_resolve_error:
+            cadd_env = _probe_python_env(
+                config,
+                sorted(cadd_required),
+                executable=cadd_exe,
+                env_label="cadd-python",
+                sub_env=python_subprocess_env(cadd_exe, "cadd-python"),
+            )
+            cadd_probed = True
         python_environments["cadd-python"] = {
-            "available": cadd_exe is not None,
+            "available": bool(cadd_exe is not None and Path(cadd_exe).is_file()) and not cadd_resolve_error,
             "probe_ok": cadd_env["ok"] if cadd_probed else False,
             "probe_error": (
-                (cadd_env["error"] or None) if cadd_probed else (cadd_resolve_error or (None if cadd_exe is not None else "<cadd-python> 未安装"))
+                (cadd_env["error"] or None) if cadd_probed else (cadd_resolve_error or "<cadd-python> 未安装")
             ),
             "version": cadd_env.get("version") or "",
             "installed": [],
@@ -767,7 +797,12 @@ def deps_check(config: Config, paper_id: str, *, record: bool = False) -> dict[s
 
     def add_global(status: str, entry: dict[str, Any]) -> None:
         target = {"installed": installed, "missing": missing, "unknown": unknown}[status]
-        if not any(item.get("ecosystem") == entry.get("ecosystem") and item.get("name") == entry.get("name") for item in target):
+        if not any(
+            item.get("ecosystem") == entry.get("ecosystem")
+            and item.get("name") == entry.get("name")
+            and item.get("env") == entry.get("env")
+            for item in target
+        ):
             target.append(entry)
 
     def add_env_entry(env_name: str, status: str, entry: dict[str, Any]) -> None:
@@ -790,60 +825,57 @@ def deps_check(config: Config, paper_id: str, *, record: bool = False) -> dict[s
         else:
             missing.append({"ecosystem": "r", "name": pkg, "key": f"r:{pkg}"})
 
-    for mod in bio_required:
-        status, entry = bio_initial[mod]
-        if status == "missing" and cadd_probed and cadd_env["ok"]:
-            cadd_status, cadd_entry = _classify_py_mod(mod, cadd_env, "<cadd-python>", "cadd-python")
-            if cadd_status == "installed":
-                add_global("installed", cadd_entry)
-                add_env_entry("cadd-python", "installed", cadd_entry)
-                continue
-        add_global(status, entry)
-        add_env_entry("bio-python", status, entry)
+    def _record_python_env_results(
+        env_name: str,
+        source_label: str,
+        required_mods: list[str],
+        used: bool,
+        probed: bool,
+        py_env: dict[str, Any],
+        resolve_error: str,
+    ) -> None:
+        if not used:
+            return
+        env_error = resolve_error or (
+            "" if (probed and py_env["ok"]) else (py_env["error"] or f"{source_label} 不可用或探测失败")
+        )
+        if env_error:
+            if required_mods:
+                for mod in required_mods:
+                    entry = {
+                        "ecosystem": "python",
+                        "name": mod,
+                        "key": f"python:{mod}",
+                        "env": env_name,
+                        "reason": env_error,
+                    }
+                    add_global("unknown", entry)
+                    add_env_entry(env_name, "unknown", entry)
+            else:
+                entry = {
+                    "ecosystem": "python",
+                    "name": env_name,
+                    "key": f"python-env:{env_name}",
+                    "env": env_name,
+                    "reason": env_error,
+                }
+                add_global("unknown", entry)
+                add_env_entry(env_name, "unknown", entry)
+            return
+        for mod in required_mods:
+            status, entry = _classify_py_mod(mod, py_env, source_label, env_name)
+            add_global(status, entry)
+            add_env_entry(env_name, status, entry)
 
-    for mod in cadd_required:
-        if cadd_resolve_error:
-            status = "unknown"
-            entry = {
-                "ecosystem": "python",
-                "name": mod,
-                "key": f"python:{mod}",
-                "env": "cadd-python",
-                "reason": cadd_resolve_error,
-            }
-        elif cadd_probed and cadd_env["ok"]:
-            status, entry = _classify_py_mod(mod, cadd_env, "<cadd-python>", "cadd-python")
-        elif cadd_probed:
-            status = "unknown"
-            entry = {
-                "ecosystem": "python",
-                "name": mod,
-                "key": f"python:{mod}",
-                "env": "cadd-python",
-                "reason": cadd_env["error"] or "<cadd-python> 探测失败",
-            }
-        elif cadd_exe is not None:
-            status = "unknown"
-            entry = {
-                "ecosystem": "python",
-                "name": mod,
-                "key": f"python:{mod}",
-                "env": "cadd-python",
-                "reason": "<cadd-python> 未完成探测",
-            }
-        else:
-            # Without a CADD interpreter, use the bio probe only as evidence: stdlib already
-            # present there is not a false failure, while CADD-only packages remain missing.
-            status, entry = _classify_py_mod(mod, bio_env, "<python_exe>", "cadd-python")
-        add_global(status, entry)
-        add_env_entry("cadd-python", status, entry)
+    _record_python_env_results("bio-python", "<python_exe>", bio_required, uses_bio_python, bio_probed, bio_env, bio_resolve_error)
+    _record_python_env_results("cadd-python", "<cadd-python>", cadd_required, uses_cadd_python, cadd_probed, cadd_env, cadd_resolve_error)
 
     probed_envs = ([bio_env] if bio_probed else []) + ([cadd_env] if cadd_probed else [])
-    python_probe_ok = all(env["ok"] for env in probed_envs)
-    probe_errors = []
-    for env in probed_envs:
-        if env["error"] and env["error"] not in probe_errors:
-            probe_errors.append(env["error"])
+    probe_errors: list[str] = []
+    for err in (bio_resolve_error, cadd_resolve_error, *(env["error"] for env in probed_envs)):
+        if err and err not in probe_errors:
+            probe_errors.append(err)
+    python_probe_ok = not probe_errors and all(env["ok"] for env in probed_envs)
     python_probe_error = "；".join(probe_errors) or None
 
     env_digest_payload = {
@@ -851,23 +883,34 @@ def deps_check(config: Config, paper_id: str, *, record: bool = False) -> dict[s
         "r_runner_ok": r_env["runner_ok"],
         "r_libs": r_env["scanned_libs"],
         "installed": sorted(
-            f"{item['ecosystem']}:{item['name']}={item.get('version', '')}" for item in installed
+            f"{item['ecosystem']}:{item.get('env', '')}:{item['name']}={item.get('version', '')}"
+            if item.get("env") else f"{item['ecosystem']}:{item['name']}={item.get('version', '')}"
+            for item in installed
         ),
-        "missing": sorted(item["key"] for item in missing),
-        "unknown": sorted(item["key"] for item in unknown),
+        "missing": sorted(
+            f"{item['key']}@{item['env']}" if item.get("env") else item["key"]
+            for item in missing
+        ),
+        "unknown": sorted(
+            f"{item['key']}@{item['env']}" if item.get("env") else item["key"]
+            for item in unknown
+        ),
     }
-    if cadd_probed:
+    if uses_cadd_python:
         env_digest_payload["cadd_python_version"] = cadd_env.get("version") or ""
     env_digest = canonical_digest(env_digest_payload)
 
     # M2: Approval digest binds BOTH inputs AND exact missing package batch!
     approval_payload = {
         "deps_inputs_digest": collected["deps_inputs_digest"],
-        "missing": sorted(item["key"] for item in missing),
+        "missing": sorted(
+            f"{item['key']}@{item['env']}" if item.get("env") else item["key"]
+            for item in missing
+        ),
         "r_runner_ok": r_env["runner_ok"],
         "python_version": bio_env.get("version") or "",
     }
-    if cadd_probed:
+    if uses_cadd_python:
         approval_payload["cadd_python_version"] = cadd_env.get("version") or ""
     approval_digest = canonical_digest(approval_payload)
 

@@ -16,7 +16,8 @@ from rwiki.errors import WikiError
 from rwiki.pages import write_page
 from rwiki.paper_workflow import paper_next
 from rwiki.push_guard import find_abs_paths
-from rwiki.verification import record_preview
+from rwiki.runtime_contract import read_manifest
+from rwiki.verification import record_preview, replay_available
 
 CADD_PACKAGES = ("rdkit", "meeko", "openbabel", "openmm", "pdbfixer", "prolif")
 
@@ -204,11 +205,21 @@ def test_python_subprocess_env_injects_env_library_and_qt_offscreen(tmp_path: Pa
     library_bin.mkdir(parents=True, exist_ok=True)
     base_path = tmp_path / "base-bin"
     base_path.mkdir()
-    env = config_mod.python_subprocess_env(exe, "cadd-python", base_env={"PATH": str(base_path)})
+    tail_path = tmp_path / "tail-bin"
+    tail_path.mkdir()
+    # Even when parent PATH already contains Library/bin behind another DLL directory,
+    # the selected CADD env's Library/bin must be deduplicated and promoted to index 0.
+    parent_path = os.pathsep.join([str(base_path), str(library_bin), str(tail_path), str(base_path)])
+    env = config_mod.python_subprocess_env(exe, "cadd-python", base_env={"PATH": parent_path})
     parts = env["PATH"].split(os.pathsep)
-    assert parts[0] == str(library_bin)
-    assert str(base_path) in parts
-    assert len({os.path.normcase(os.path.normpath(item)) for item in parts}) == len(parts)
+    norm_parts = [os.path.normcase(os.path.normpath(item)) for item in parts]
+    lib_norm = os.path.normcase(os.path.normpath(str(library_bin)))
+    base_norm = os.path.normcase(os.path.normpath(str(base_path)))
+    tail_norm = os.path.normcase(os.path.normpath(str(tail_path)))
+    assert norm_parts[0] == lib_norm
+    assert norm_parts.count(lib_norm) == 1
+    assert norm_parts.index(lib_norm) < norm_parts.index(base_norm) < norm_parts.index(tail_norm)
+    assert len(set(norm_parts)) == len(norm_parts)
     assert env["QT_QPA_PLATFORM"] == "offscreen"
     assert env["PYTHONUTF8"] == "1"
 
@@ -394,17 +405,23 @@ def test_deps_check_cadd_missing_package_is_never_false_green(tmp_path: Path, du
     assert paper_next(config, paper_id)["gates"]["deps"]["passed"] is False
 
 
-def test_deps_check_without_cadd_env_reports_cadd_import_missing(tmp_path: Path):
+def test_deps_check_without_cadd_env_blocks_cadd_imports_and_never_uses_bio(tmp_path: Path):
     env_root = tmp_path / "envs"
     bio_exe = _create_venv(env_root / "bio-python", ("bioonly",))
     config = _make_config(tmp_path, bio_exe)
     paper_id = "2026-cadd-unavailable"
-    _write_hybrid_paper(config, paper_id)
+    pdir = _write_hybrid_paper(config, paper_id)
+    (pdir / "src" / "cadd" / "02_uses_bioonly.py").write_text("import bioonly\n", encoding="utf-8")
     report = paper_deps.deps_check(config, paper_id)
-    missing = {item["name"]: item for item in report["missing"]}
-    assert "rdkit" in missing
-    assert missing["rdkit"].get("env") == "cadd-python"
-    assert paper_next(config, paper_id)["gates"]["deps"]["passed"] is False
+    unknown = {item["name"]: item for item in report["unknown"]}
+    assert "rdkit" in unknown
+    assert "bioonly" in unknown
+    assert unknown["rdkit"].get("env") == "cadd-python"
+    assert unknown["bioonly"].get("env") == "cadd-python"
+    assert report["python_probe_ok"] is False
+    gate = paper_next(config, paper_id)["gates"]["deps"]
+    assert gate["passed"] is False
+    assert gate["status"] == "needs_recheck"
 
 
 def test_deps_check_broken_cadd_override_marks_unknown_and_needs_recheck(tmp_path: Path, dual_python_envs, monkeypatch: pytest.MonkeyPatch):
@@ -414,5 +431,245 @@ def test_deps_check_broken_cadd_override_marks_unknown_and_needs_recheck(tmp_pat
     monkeypatch.setenv("RWIKI_CADD_PYTHON", str(tmp_path / "missing-cadd-python.exe"))
     report = paper_deps.deps_check(config, paper_id)
     assert report["unknown"]
+    assert report["python_probe_ok"] is False
     assert any(item.get("env") == "cadd-python" for item in report["unknown"])
     assert paper_next(config, paper_id)["gates"]["deps"]["status"] == "needs_recheck"
+
+
+def test_deps_check_forbids_cross_env_bio_satisfied_by_cadd(tmp_path: Path, dual_python_envs):
+    config = _make_config(tmp_path, dual_python_envs["bio"])
+    paper_id = "2026-bio-needs-cadd-pkg"
+    pdir = config.sources_root / "papers" / paper_id
+    (pdir / "src").mkdir(parents=True, exist_ok=True)
+    (pdir / "paper.json").write_text(
+        json.dumps({"schema_version": 1, "paper_id": paper_id, "title": "Cross env negative"}),
+        encoding="utf-8",
+    )
+    (pdir / "src" / "bio.py").write_text("import rdkit\n", encoding="utf-8")
+    report = paper_deps.deps_check(config, paper_id)
+    missing = {(item["name"], item.get("env")) for item in report["missing"]}
+    assert ("rdkit", "bio-python") in missing
+    assert "cadd-python" not in report["python_environments"]
+    assert paper_next(config, paper_id)["gates"]["deps"]["passed"] is False
+
+
+def test_deps_check_top_level_python_env_cadd_binds_strictly_to_cadd(tmp_path: Path, dual_python_envs):
+    config = _make_config(tmp_path, dual_python_envs["bio"])
+    paper_id = "2026-top-cadd-rt"
+    pdir = config.sources_root / "papers" / paper_id
+    (pdir / "src").mkdir(parents=True, exist_ok=True)
+    (pdir / "paper.json").write_text(
+        json.dumps({"schema_version": 1, "paper_id": paper_id, "title": "Top level cadd runtime"}),
+        encoding="utf-8",
+    )
+    (pdir / "src" / "runtime.json").write_text(
+        json.dumps({
+            "language": "Python",
+            "python_env": "cadd-python",
+            "required_packages": ["bioonly"],
+            "python_packages": ["rdkit"],
+        }),
+        encoding="utf-8",
+    )
+    collected = paper_deps._collect_paper_dependencies(pdir)
+    assert collected["bio_python_required"] == []
+    assert set(collected["cadd_python_required"]) == {"bioonly", "rdkit"}
+    report = paper_deps.deps_check(config, paper_id)
+    missing = {(item["name"], item.get("env")) for item in report["missing"]}
+    assert ("bioonly", "cadd-python") in missing
+    assert paper_next(config, paper_id)["gates"]["deps"]["passed"] is False
+
+    # When top-level CADD packages are genuinely in cadd-python, Gate 2 passes.
+    (pdir / "src" / "runtime.json").write_text(
+        json.dumps({
+            "language": "Python",
+            "python_env": "cadd-python",
+            "required_packages": ["rdkit"],
+            "python_packages": ["meeko"],
+        }),
+        encoding="utf-8",
+    )
+    ok_report = paper_deps.deps_check(config, paper_id)
+    assert ok_report["missing"] == []
+    assert ok_report["unknown"] == []
+    assert paper_next(config, paper_id)["gates"]["deps"]["passed"] is True
+
+
+def test_deps_check_explicit_empty_env_list_blocks_bad_override_and_missing(
+    tmp_path: Path,
+    dual_python_envs,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    config = _make_config(tmp_path, dual_python_envs["bio"])
+    paper_id = "2026-empty-cadd-list"
+    pdir = config.sources_root / "papers" / paper_id
+    (pdir / "src").mkdir(parents=True, exist_ok=True)
+    (pdir / "paper.json").write_text(
+        json.dumps({"schema_version": 1, "paper_id": paper_id, "title": "Empty cadd list"}),
+        encoding="utf-8",
+    )
+    (pdir / "src" / "runtime.json").write_text(
+        json.dumps({"python_envs": {"cadd-python": []}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RWIKI_CADD_PYTHON", str(tmp_path / "missing-cadd.exe"))
+    report = paper_deps.deps_check(config, paper_id)
+    assert report["python_probe_ok"] is False
+    assert any(item["key"] == "python-env:cadd-python" for item in report["unknown"])
+    gate = paper_next(config, paper_id)["gates"]["deps"]
+    assert gate["passed"] is False
+    assert gate["status"] == "needs_recheck"
+
+    # Also block when no override is set and sibling cadd-python is absent.
+    monkeypatch.delenv("RWIKI_CADD_PYTHON", raising=False)
+    iso_bio = _create_venv(tmp_path / "solo-envs" / "bio-python", ("bioonly",))
+    solo_cfg = _make_config(tmp_path / "solo", iso_bio)
+    solo_pdir = solo_cfg.sources_root / "papers" / paper_id
+    (solo_pdir / "src").mkdir(parents=True, exist_ok=True)
+    (solo_pdir / "paper.json").write_text(
+        json.dumps({"schema_version": 1, "paper_id": paper_id, "title": "Empty cadd missing"}),
+        encoding="utf-8",
+    )
+    (solo_pdir / "src" / "runtime.json").write_text(
+        json.dumps({"python_envs": {"cadd-python": []}}),
+        encoding="utf-8",
+    )
+    solo_report = paper_deps.deps_check(solo_cfg, paper_id)
+    assert solo_report["python_probe_ok"] is False
+    assert any(item["key"] == "python-env:cadd-python" for item in solo_report["unknown"])
+    assert paper_next(solo_cfg, paper_id)["gates"]["deps"]["passed"] is False
+
+
+def test_deps_check_honors_rwiki_bio_python_override(
+    tmp_path: Path,
+    dual_python_envs,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    config = _make_config(tmp_path, dual_python_envs["bio"])
+    paper_id = "2026-bio-override"
+    pdir = config.sources_root / "papers" / paper_id
+    (pdir / "src").mkdir(parents=True, exist_ok=True)
+    (pdir / "paper.json").write_text(
+        json.dumps({"schema_version": 1, "paper_id": paper_id, "title": "Bio override"}),
+        encoding="utf-8",
+    )
+    (pdir / "src" / "01_bio.py").write_text("import altbio\n", encoding="utf-8")
+
+    # Bad RWIKI_BIO_PYTHON must fail closed in Gate 2 (matching runtime resolver).
+    monkeypatch.setenv("RWIKI_BIO_PYTHON", str(tmp_path / "nonexistent-bio.exe"))
+    bad_report = paper_deps.deps_check(config, paper_id)
+    assert bad_report["python_probe_ok"] is False
+    assert any(item.get("env") == "bio-python" for item in bad_report["unknown"])
+    bad_gate = paper_next(config, paper_id)["gates"]["deps"]
+    assert bad_gate["passed"] is False
+    assert bad_gate["status"] == "needs_recheck"
+
+    # Valid RWIKI_BIO_PYTHON override with altbio must be probed and satisfy Gate 2.
+    alt_bio = _create_venv(tmp_path / "alt-bio-env", ("altbio",))
+    monkeypatch.setenv("RWIKI_BIO_PYTHON", str(alt_bio))
+    good_report = paper_deps.deps_check(config, paper_id)
+    assert good_report["python_probe_ok"] is True
+    assert good_report["missing"] == []
+    assert good_report["unknown"] == []
+    assert paper_next(config, paper_id)["gates"]["deps"]["passed"] is True
+
+
+def test_malformed_runtime_json_and_invalid_python_env_types_fail_closed(
+    tmp_path: Path,
+    dual_python_envs,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    config = _make_config(tmp_path, dual_python_envs["bio"])
+    monkeypatch.setattr(templates, "save", lambda *args, **kwargs: None)
+
+    # 1) Template runtime.json with trailing comma must raise before launching render.
+    bad_json_tpl = _write_template(config, "tpl-bad-json")
+    (bad_json_tpl / "runtime.json").write_text('{"python_env": "cadd-python",}', encoding="utf-8")
+    calls = _capture_render_calls(monkeypatch)
+    with pytest.raises(WikiError, match="runtime.json 无法解析"):
+        templates.render(config, bad_json_tpl.name, bad_json_tpl / "example", tmp_path / "out-bad-json")
+    with pytest.raises(WikiError, match="runtime.json 无法解析"):
+        templates.verify_template(config, bad_json_tpl.name)
+    assert calls == []
+
+    # 2) Template runtime.json with non-string python_env (e.g. list) must fail closed.
+    bad_type_tpl = _write_template(config, "tpl-bad-type", runtime={"python_env": ["cadd-python"]})
+    with pytest.raises(WikiError, match="不支持的 python_env"):
+        templates.render(config, bad_type_tpl.name, bad_type_tpl / "example", tmp_path / "out-bad-type")
+    with pytest.raises(WikiError, match="不支持的 python_env"):
+        templates.verify_template(config, bad_type_tpl.name)
+    assert calls == []
+
+    # 3) Method implementation with list python_env must be rejected by read_manifest and verify_method.
+    asset = _seed_cadd_method(config, method_id="item220-bad-impl-env", impl_id="dock-py")
+    rt_path = asset / "runtime.json"
+    rt_data = json.loads(rt_path.read_text(encoding="utf-8"))
+    rt_data["implementations"][0]["python_env"] = ["cadd-python"]
+    rt_path.write_text(json.dumps(rt_data), encoding="utf-8")
+    manifest, issues = read_manifest(asset, "item220-bad-impl-env", "method")
+    assert manifest is None
+    assert any("python_env" in msg for msg in issues)
+    with pytest.raises(WikiError, match="runtime.json 无效或缺失"):
+        method_verify.verify_method(config, "item220-bad-impl-env", "dock-py")
+
+
+def test_template_replay_receipt_binds_runtime_json_and_env_real_subprocess(
+    tmp_path: Path,
+    dual_python_envs,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    config = _make_config(tmp_path, dual_python_envs["bio"])
+    monkeypatch.setattr(templates, "save", lambda *args, **kwargs: None)
+    target = _write_template(config, "tpl-cadd-real", runtime={"python_env": "cadd-python"})
+    (target / "code" / "render.py").write_text(
+        "import rdkit, sys\n"
+        "from pathlib import Path\n"
+        "out = Path(sys.argv[sys.argv.index('--out') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "for ext in ('png', 'pdf', 'svg'):\n"
+        "    (out / f'figure.{ext}').write_bytes(b'real-cadd-output')\n",
+        encoding="utf-8",
+    )
+
+    templates.verify_template(config, target.name)
+    receipt_path = target / "verify" / "verify.json"
+    receipt_text = receipt_path.read_text(encoding="utf-8")
+    receipt = json.loads(receipt_text)
+    assert f"templates/{target.name}/runtime.json" in receipt["inputs"]
+    assert receipt["environment"]["executable"] == "cadd-python"
+    assert receipt["environment"]["python_env"] == "cadd-python"
+    assert find_abs_paths(receipt_text) == []
+    assert replay_available(target) is True
+
+    # Switching runtime.json to bio-python must immediately invalidate the old CADD receipt.
+    (target / "runtime.json").write_text(json.dumps({"python_env": "bio-python"}), encoding="utf-8")
+    assert replay_available(target) is False
+
+    # Even if inputs hash were updated manually, mismatched recorded python_env/executable still fails.
+    tampered = json.loads(receipt_path.read_text(encoding="utf-8"))
+    from rwiki.verification import replay_inputs
+    tampered["inputs"] = replay_inputs(target)
+    receipt_path.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+    assert replay_available(target) is False
+
+    # Removing runtime.json (reverting to legacy bio-python default) also invalidates CADD receipt.
+    (target / "runtime.json").unlink()
+    assert replay_available(target) is False
+
+    # Legacy template without runtime.json retains default bio-python behavior.
+    legacy = _write_template(config, "tpl-legacy-no-rt")
+    (legacy / "code" / "render.py").write_text(
+        "import bioonly, sys\n"
+        "from pathlib import Path\n"
+        "out = Path(sys.argv[sys.argv.index('--out') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "for ext in ('png', 'pdf', 'svg'):\n"
+        "    (out / f'figure.{ext}').write_bytes(b'real-bio-output')\n",
+        encoding="utf-8",
+    )
+    templates.verify_template(config, legacy.name)
+    legacy_receipt = json.loads((legacy / "verify" / "verify.json").read_text(encoding="utf-8"))
+    assert f"templates/{legacy.name}/runtime.json" not in legacy_receipt["inputs"]
+    assert legacy_receipt["environment"]["executable"] == "bio-python"
+    assert legacy_receipt["environment"]["python_env"] == "bio-python"
+    assert replay_available(legacy) is True

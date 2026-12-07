@@ -359,9 +359,15 @@ def _implementation(asset: Path, item: dict, kind: str) -> dict:
         'source': _source(item.get('source'), 'source'),
         'evidence': {'portability': pointer} if pointer else {},
     }
-    python_env = item.get('python_env')
-    if isinstance(python_env, str) and python_env.strip():
-        result['python_env'] = python_env.strip()
+    if 'python_env' in item and item['python_env'] is not None:
+        from .config import ALLOWED_PYTHON_ENVS
+        raw_env = item['python_env']
+        if not isinstance(raw_env, str) or not raw_env.strip():
+            raise ValueError(f'python_env 必须为非空字符串（仅支持 {", ".join(ALLOWED_PYTHON_ENVS)}）')
+        normalized_env = raw_env.strip().lower()
+        if normalized_env not in ALLOWED_PYTHON_ENVS:
+            raise ValueError(f'不支持的 python_env: {raw_env!r}（仅支持 {", ".join(ALLOWED_PYTHON_ENVS)}）')
+        result['python_env'] = normalized_env
     return result
 
 

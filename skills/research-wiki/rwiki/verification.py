@@ -1,5 +1,6 @@
 import json
 import hashlib
+import os
 import shutil
 import sys
 from collections import OrderedDict
@@ -9,7 +10,7 @@ from threading import RLock
 
 from PIL import Image, ImageChops, ImageStat
 from .confine import confined
-from .config import normalize_executable_label
+from .config import normalize_executable_label, read_declared_python_env
 from .errors import WikiError
 
 _DIGEST_CACHE_MAX = 8192
@@ -61,6 +62,9 @@ def replay_inputs(target: Path) -> dict:
 
     def template(folder):
         add(folder / 'spec.json')
+        runtime_path = folder / 'runtime.json'
+        if os.path.lexists(runtime_path):
+            add(runtime_path)
         spec = json.loads((folder / 'spec.json').read_text(encoding='utf-8'))
         for key in ('entry', 'panel'):
             if key in spec:
@@ -106,6 +110,39 @@ def start_replay(target: Path) -> dict:
     return replay_inputs(target)
 
 
+def _receipt_matches_template_env(target: Path, receipt: dict) -> bool:
+    """Ensure a template/layout receipt matches the currently declared runtime environment."""
+    root = target.parents[1]
+    if target.parent.name == 'templates':
+        spec = json.loads((target / 'spec.json').read_text(encoding='utf-8'))
+        env_info = receipt.get('environment')
+        if not isinstance(env_info, dict):
+            return False
+        if spec.get('language') == 'python':
+            declared = read_declared_python_env(target)
+            expected_env = declared or 'bio-python'
+            recorded_py_env = env_info.get('python_env')
+            if recorded_py_env is not None:
+                if not isinstance(recorded_py_env, str) or normalize_executable_label(recorded_py_env, env_name=recorded_py_env) != expected_env:
+                    return False
+            recorded_exec = env_info.get('executable')
+            if not isinstance(recorded_exec, str) or not recorded_exec.strip():
+                return False
+            norm_exec = normalize_executable_label(recorded_exec)
+            if declared is not None:
+                return norm_exec == expected_env
+            return norm_exec not in ('cadd-python', 'Rscript')
+        recorded_exec = env_info.get('executable')
+        if not isinstance(recorded_exec, str) or not recorded_exec.strip():
+            return False
+        return normalize_executable_label(recorded_exec) == 'Rscript'
+
+    layout = json.loads((target / 'layout.json').read_text(encoding='utf-8'))
+    for tid in sorted({p['template'] for p in layout['panels']}):
+        read_declared_python_env(root / 'templates' / tid)
+    return True
+
+
 def replay_available(target: Path) -> bool:
     from .read_cache import remember
     def build() -> bool:
@@ -114,6 +151,8 @@ def replay_available(target: Path) -> bool:
             if receipt.get('schema_version') != 2 or receipt.get('exit_code') != 0:
                 return False
             if receipt.get('inputs') != replay_inputs(target):
+                return False
+            if not _receipt_matches_template_env(target, receipt):
                 return False
             outputs = {ext: digest(target / f'verify/figure.{ext}') for ext in ('png', 'pdf', 'svg')
                        if (target / f'verify/figure.{ext}').stat().st_size > 0}
@@ -125,16 +164,21 @@ def replay_available(target: Path) -> bool:
 
 
 def record_preview(target: Path, mean: float | None = None, *, inputs: dict | None = None,
-                   executable=None) -> None:
+                   executable=None, python_env: str | None = None) -> None:
     current = replay_inputs(target)
     if inputs is not None and current != inputs:
         raise WikiError('回放期间输入发生变化，请重新回放')
     outputs = {ext: digest(target / f'verify/figure.{ext}') for ext in ('png', 'pdf', 'svg')}
+    env_payload = {
+        'executable': normalize_executable_label(executable, env_name=python_env),
+        'controller_python': sys.version,
+        'scope': '当前代码与示例的执行证据；不证明科学有效或任意数据适用',
+    }
+    if python_env:
+        env_payload['python_env'] = normalize_executable_label(python_env, env_name=python_env)
     record = {"schema_version": 2, "timestamp": datetime.now(timezone.utc).isoformat(),
               "exit_code": 0, 'inputs': current, 'outputs': outputs,
-              'environment': {'executable': normalize_executable_label(executable),
-                              'controller_python': sys.version,
-                              'scope': '当前代码与示例的执行证据；不证明科学有效或任意数据适用'}}
+              'environment': env_payload}
     if mean is not None:
         record["mean_absolute_difference"] = mean
     (target / "verify/verify.json").write_text(json.dumps(record, indent=2) + "\n",

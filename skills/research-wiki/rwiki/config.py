@@ -46,7 +46,11 @@ def _normalize_python_env_name(value: str) -> str:
 
 
 def read_declared_python_env(manifest_or_dir: Path | dict | None) -> str | None:
-    """Read an optional logical Python environment declaration from runtime.json or one implementation."""
+    """Read an optional logical Python environment declaration from runtime.json or one implementation.
+
+    Missing runtime.json returns None (preserving legacy defaults). An existing runtime.json
+    with invalid JSON, non-object root, or malformed python_env fails closed with WikiError.
+    """
     if manifest_or_dir is None:
         return None
     data: dict | None = None
@@ -54,21 +58,31 @@ def read_declared_python_env(manifest_or_dir: Path | dict | None) -> str | None:
         data = manifest_or_dir
     elif isinstance(manifest_or_dir, Path):
         path = manifest_or_dir / "runtime.json" if manifest_or_dir.is_dir() else manifest_or_dir
-        if path.is_file() and path.name == "runtime.json":
+        if path.name == "runtime.json" and os.path.lexists(path):
+            if not path.is_file():
+                raise WikiError(f"runtime.json 不可读或不是普通文件: {path.name}")
             try:
                 parsed = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                return None
-            data = parsed if isinstance(parsed, dict) else None
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise WikiError(f"runtime.json 无法解析: {type(exc).__name__}") from exc
+            if not isinstance(parsed, dict):
+                raise WikiError("runtime.json 根节点必须为 JSON 对象")
+            data = parsed
     if not isinstance(data, dict):
         return None
-    value = data.get("python_env")
-    if value is None:
-        candidate = data.get("env")
-        value = candidate if isinstance(candidate, str) else None
-    if value is None or not isinstance(value, str) or not value.strip():
-        return None
-    return _normalize_python_env_name(value)
+    if "python_env" in data and data["python_env"] is not None:
+        value = data["python_env"]
+        if not isinstance(value, str) or not value.strip():
+            raise _unsupported_python_env(value)
+        return _normalize_python_env_name(value)
+    if "env" in data and data["env"] is not None:
+        candidate = data["env"]
+        if isinstance(candidate, dict):
+            return None
+        if not isinstance(candidate, str) or not candidate.strip():
+            raise _unsupported_python_env(candidate)
+        return _normalize_python_env_name(candidate)
+    return None
 
 
 def find_python_env(config: Config, env_name: str, *, environ=None) -> Path | None:
@@ -136,9 +150,8 @@ def python_subprocess_env(executable: Path, env_name: str = "bio-python", *, bas
         env_prefix / "bin",
         env_prefix,
     )
-    existing_path = [item for item in env.get("PATH", "").split(os.pathsep) if item]
-    seen = {os.path.normcase(os.path.normpath(item)) for item in existing_path}
     front: list[str] = []
+    seen: set[str] = set()
     for candidate in candidates:
         if not candidate.is_dir():
             continue
@@ -147,7 +160,16 @@ def python_subprocess_env(executable: Path, env_name: str = "bio-python", *, bas
             continue
         seen.add(key)
         front.append(str(candidate))
-    env["PATH"] = os.pathsep.join(front + existing_path) if front or existing_path else ""
+    tail: list[str] = []
+    for item in env.get("PATH", "").split(os.pathsep):
+        if not item:
+            continue
+        key = os.path.normcase(os.path.normpath(item))
+        if key in seen:
+            continue
+        seen.add(key)
+        tail.append(item)
+    env["PATH"] = os.pathsep.join(front + tail)
     if env_name == "cadd-python":
         env["QT_QPA_PLATFORM"] = "offscreen"
     return env

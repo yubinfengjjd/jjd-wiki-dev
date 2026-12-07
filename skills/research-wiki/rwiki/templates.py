@@ -379,17 +379,19 @@ def verify_template(config: Config, entry_id: str) -> None:
     target = page.with_suffix("") if page is not None else (config.wiki_root / "templates" / entry_id)
     out = target / "verify"
     example_style = target / "example/style.json"
-    inputs = start_replay(target)
-    render(config, target.name, target / "example", out,
-           example_style if example_style.is_file() else None)
     spec = load_spec(target)
     if spec["language"] == "python":
         declared_env = read_declared_python_env(target)
         _, env_label = resolve_python_env(config, declared_env)
         executable_label = env_label
+        python_env_label = env_label
     else:
         executable_label = "Rscript"
-    record_preview(target, inputs=inputs, executable=executable_label)
+        python_env_label = None
+    inputs = start_replay(target)
+    render(config, target.name, target / "example", out,
+           example_style if example_style.is_file() else None)
+    record_preview(target, inputs=inputs, executable=executable_label, python_env=python_env_label)
     save(config, f"verify {target.name}")
 
 
