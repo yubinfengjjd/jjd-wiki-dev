@@ -143,6 +143,48 @@ def _receipt_matches_template_env(target: Path, receipt: dict) -> bool:
     return True
 
 
+def _inputs_match_receipt(target: Path, receipt: dict, current_inputs: dict) -> bool:
+    """Compare receipt inputs against current replay_inputs with legacy runtime.json compatibility.
+
+    Pre-item220 receipts do not list `templates/<id>/runtime.json` in `inputs`. Allow that omission
+    ONLY when every omitted key is a template `runtime.json` whose declared python_env is absent
+    (None, valid JSON) and the receipt itself records no non-default python_env.
+    """
+    recorded_inputs = receipt.get('inputs')
+    if not isinstance(recorded_inputs, dict):
+        return False
+    if recorded_inputs == current_inputs:
+        return True
+    if not recorded_inputs.keys() <= current_inputs.keys():
+        return False
+    if any(recorded_inputs[key] != current_inputs[key] for key in recorded_inputs):
+        return False
+
+    env_info = receipt.get('environment')
+    if not isinstance(env_info, dict):
+        return False
+    recorded_py_env = env_info.get('python_env')
+    if recorded_py_env is not None:
+        if (
+            not isinstance(recorded_py_env, str)
+            or normalize_executable_label(recorded_py_env, env_name=recorded_py_env) != 'bio-python'
+        ):
+            return False
+    recorded_exec = env_info.get('executable')
+    if isinstance(recorded_exec, str) and normalize_executable_label(recorded_exec) == 'cadd-python':
+        return False
+
+    root = target.parents[1]
+    extra_keys = current_inputs.keys() - recorded_inputs.keys()
+    for key in extra_keys:
+        parts = key.split('/')
+        if len(parts) != 3 or parts[0] != 'templates' or parts[2] != 'runtime.json':
+            return False
+        if read_declared_python_env(root / 'templates' / parts[1]) is not None:
+            return False
+    return True
+
+
 def replay_available(target: Path) -> bool:
     from .read_cache import remember
     def build() -> bool:
@@ -150,7 +192,7 @@ def replay_available(target: Path) -> bool:
             receipt = json.loads((target / 'verify/verify.json').read_text(encoding='utf-8'))
             if receipt.get('schema_version') != 2 or receipt.get('exit_code') != 0:
                 return False
-            if receipt.get('inputs') != replay_inputs(target):
+            if not _inputs_match_receipt(target, receipt, replay_inputs(target)):
                 return False
             if not _receipt_matches_template_env(target, receipt):
                 return False

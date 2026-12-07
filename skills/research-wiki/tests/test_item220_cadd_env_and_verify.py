@@ -757,3 +757,69 @@ def test_explicit_null_python_env_and_env_fail_closed_in_template_and_method(
         assert any("python_env" in msg for msg in issues)
         with pytest.raises(WikiError, match="runtime.json 无效或缺失"):
             method_verify.verify_method(config, "item220-null-impl-env", "dock-py")
+
+
+def test_legacy_receipt_without_runtime_json_key_compat_and_invalidation(
+    tmp_path: Path,
+    dual_python_envs,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    config = _make_config(tmp_path, dual_python_envs["bio"])
+    monkeypatch.setattr(templates, "save", lambda *args, **kwargs: None)
+    target = _write_template(
+        config,
+        "tpl-legacy-with-default-rt",
+        runtime={"schema_version": 1, "kind": "template", "id": "tpl-legacy-with-default-rt", "required_packages": {}},
+    )
+    (target / "code" / "render.py").write_text(
+        "import bioonly, sys\n"
+        "from pathlib import Path\n"
+        "out = Path(sys.argv[sys.argv.index('--out') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "for ext in ('png', 'pdf', 'svg'):\n"
+        "    (out / f'figure.{ext}').write_bytes(b'legacy-bio-output')\n",
+        encoding="utf-8",
+    )
+
+    templates.verify_template(config, target.name)
+    receipt_path = target / "verify" / "verify.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    rt_key = f"templates/{target.name}/runtime.json"
+    assert rt_key in receipt["inputs"]
+
+    # Simulate a pre-item220 historical receipt: no runtime.json key in inputs, no python_env field.
+    legacy_receipt = json.loads(json.dumps(receipt))
+    legacy_receipt["inputs"].pop(rt_key)
+    legacy_receipt["environment"].pop("python_env", None)
+    receipt_path.write_text(json.dumps(legacy_receipt, indent=2) + "\n", encoding="utf-8")
+
+    # 1) Legacy receipt + valid default runtime.json (no python_env) remains valid.
+    assert replay_available(target) is True
+
+    # 2) Adding non-default python_env (cadd-python) to the legacy template immediately invalidates it.
+    (target / "runtime.json").write_text(
+        json.dumps({"schema_version": 1, "kind": "template", "id": target.name, "python_env": "cadd-python"}),
+        encoding="utf-8",
+    )
+    assert replay_available(target) is False
+
+    # 3) Explicit python_env: null or malformed JSON also invalidates the legacy receipt.
+    (target / "runtime.json").write_text(
+        json.dumps({"schema_version": 1, "kind": "template", "id": target.name, "python_env": None}),
+        encoding="utf-8",
+    )
+    assert replay_available(target) is False
+    (target / "runtime.json").write_text('{"schema_version": 1,}', encoding="utf-8")
+    assert replay_available(target) is False
+
+    # 4) Restoring valid default runtime.json makes it valid again, while a legacy receipt claiming
+    #    cadd-python is never accepted.
+    (target / "runtime.json").write_text(
+        json.dumps({"schema_version": 1, "kind": "template", "id": target.name, "required_packages": {}}),
+        encoding="utf-8",
+    )
+    assert replay_available(target) is True
+    cadd_legacy = json.loads(json.dumps(legacy_receipt))
+    cadd_legacy["environment"]["executable"] = "cadd-python"
+    receipt_path.write_text(json.dumps(cadd_legacy, indent=2) + "\n", encoding="utf-8")
+    assert replay_available(target) is False
