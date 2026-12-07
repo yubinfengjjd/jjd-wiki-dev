@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import * as apiModule from '../src/api';
+import { resolveLibrarySyncMode } from '../src/App';
 import { Flow } from '../src/flow';
+import { parseRoute } from '../src/route';
 import { Gallery } from '../src/views/Gallery';
 import { PaperDetailSection, PaperListSection } from '../src/views/PapersView';
 import { SpotlightPalette } from '../src/SpotlightPalette';
@@ -188,6 +190,92 @@ async function main() {
     }
     assert.equal(thrown, '', 'closed Spotlight must not inspect page metadata');
     assert.equal(html, '', 'closed Spotlight must render empty');
+  });
+
+  await check('SPA transitions from #/ops to #/search and #/page trigger library load instead of stalling', () => {
+    // 1) Initial #/ops keeps deferred zero-library-storm behavior
+    const opsRoute = parseRoute('#/ops');
+    assert.equal(
+      resolveLibrarySyncMode({
+        view: opsRoute.view,
+        isOpsRoute: true,
+        hasPages: false,
+        hydrated: false,
+        hydrating: false,
+        lightLoading: false,
+        spotlightOpen: false,
+        opsFailed: false,
+      }),
+      'none',
+      'direct #/ops load must not trigger full library fetch storm',
+    );
+
+    // 2) Navigating #/ops -> #/search?q=umap with pages still null MUST trigger light listing load
+    const searchRoute = parseRoute('#/search?q=umap');
+    assert.equal(searchRoute.view, 'search');
+    assert.equal(
+      resolveLibrarySyncMode({
+        view: searchRoute.view,
+        isOpsRoute: false,
+        hasPages: false,
+        hydrated: false,
+        hydrating: false,
+        lightLoading: false,
+        spotlightOpen: false,
+        opsFailed: false,
+      }),
+      'light',
+      'transitioning #/ops -> #/search?q=... must trigger directory load instead of sticking on loading',
+    );
+
+    // 3) Navigating #/ops -> #/page/templates/foo.md with pages still null MUST trigger light listing load
+    const pageRoute = parseRoute('#/page/templates/foo.md');
+    assert.equal(pageRoute.view, 'page');
+    assert.equal(
+      resolveLibrarySyncMode({
+        view: pageRoute.view,
+        isOpsRoute: false,
+        hasPages: false,
+        hydrated: false,
+        hydrating: false,
+        lightLoading: false,
+        spotlightOpen: false,
+        opsFailed: false,
+      }),
+      'light',
+      'transitioning #/ops -> #/page/... must trigger directory load instead of sticking on loading',
+    );
+
+    // 4) Once light listing already populated pages, staying on #/page does not duplicate fetch
+    assert.equal(
+      resolveLibrarySyncMode({
+        view: pageRoute.view,
+        isOpsRoute: false,
+        hasPages: true,
+        hydrated: false,
+        hydrating: false,
+        lightLoading: false,
+        spotlightOpen: false,
+        opsFailed: false,
+      }),
+      'none',
+    );
+
+    // 5) Switching afterwards to #/gallery upgrades to full hydration
+    const galleryRoute = parseRoute('#/gallery');
+    assert.equal(
+      resolveLibrarySyncMode({
+        view: galleryRoute.view,
+        isOpsRoute: false,
+        hasPages: true,
+        hydrated: false,
+        hydrating: false,
+        lightLoading: false,
+        spotlightOpen: false,
+        opsFailed: false,
+      }),
+      'full',
+    );
   });
 
   if (failed > 0) process.exit(1);

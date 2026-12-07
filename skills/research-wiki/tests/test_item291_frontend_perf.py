@@ -267,3 +267,187 @@ def test_live_watcher_detects_external_write_promptly_at_low_idle_cpu(wiki_repo)
         idx.unsubscribe(sub)
         assert b"templates/tpl-watch.md" in got, "OS watcher must push SSE delta on external file edit"
         assert elapsed < 1.5, f"external edit detection too slow: {elapsed:.2f}s"
+
+
+def test_paper_detail_cache_invalidates_on_source_script_and_nested_gallery_images(wiki_repo, monkeypatch):
+    import hashlib
+
+    config, _, _ = wiki_repo
+    wf_id = _setup_paper_vault(config)
+    asset = config.wiki_root / "methods" / wf_id
+    src_dir = asset / "source"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    src_script = src_dir / "fig01_src.R"
+    src_bytes = b"# original source panel script\n"
+    src_script.write_bytes(src_bytes)
+    expected_sha = hashlib.sha256(src_bytes).hexdigest()
+
+    (asset / "panel-manifest.yaml").write_text(
+        yaml.safe_dump({
+            "schema_version": 2,
+            "paper_id": "PMC-PERF-1",
+            "gallery_entry": "gal-perf",
+            "panels": [
+                {
+                    "panel_key": "fig01/A",
+                    "figure": "Fig. 1",
+                    "panel": "1A",
+                    "evidence_tier": "local_recompute",
+                    "script_path": "source/fig01_src.R",
+                    "description": "Panel A from source/",
+                }
+            ],
+        }, allow_unicode=True),
+        encoding="utf-8",
+    )
+    (asset / "panel-receipts.json").write_text(
+        json.dumps({
+            "panels": [
+                {
+                    "panel_key": "fig01/A",
+                    "status": "smoke_tested",
+                    "script_path": "source/fig01_src.R",
+                    "script_sha256": expected_sha,
+                }
+            ]
+        }),
+        encoding="utf-8",
+    )
+    gal = config.gallery_root / "gal-perf"
+    nested_sbs = gal / "figures" / "fig01" / "compare" / "side_by_side.png"
+    (gal / "meta.json").write_text(
+        json.dumps({
+            "workflow_id": wf_id,
+            "paper_id": "PMC-PERF-1",
+            "figures": [
+                {
+                    "slug": "fig01",
+                    "label": "Fig. 1",
+                    "replica": "figures/fig01_replica.png",
+                    "side_by_side": "figures/fig01/compare/side_by_side.png",
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    time.sleep(0.05)
+
+    real_detail = papers_api.get_paper_detail
+    calls: list[str] = []
+
+    def counted_detail(cfg, wid):
+        calls.append(wid)
+        return real_detail(cfg, wid)
+
+    monkeypatch.setattr(papers_api, "get_paper_detail", counted_detail)
+
+    with TestClient(create_app(config)) as client:
+        # 1) Cold load + warm cache hit
+        r1 = client.get(f"/api/papers/{wf_id}")
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["receipts_summary"]["hash_matched"] == 1
+        assert d1["receipts_summary"]["hash_mismatched"] == 0
+        assert d1["figures"][0]["side_by_side_url"] is None
+        assert calls.count(wf_id) == 1
+
+        r2 = client.get(f"/api/papers/{wf_id}")
+        assert r2.status_code == 200
+        assert calls.count(wf_id) == 1
+
+        # 2) Edit receipt-referenced `source/` script -> must invalidate and match direct recompute
+        time.sleep(0.02)
+        src_script.write_bytes(b"# mutated source panel script\n")
+        r3 = client.get(f"/api/papers/{wf_id}")
+        assert r3.status_code == 200
+        d3 = r3.json()
+        direct3 = real_detail(config, wf_id)
+        assert d3 == direct3
+        assert d3["receipts_summary"]["hash_matched"] == 0
+        assert d3["receipts_summary"]["hash_mismatched"] == 1
+        assert calls.count(wf_id) == 2
+
+        # 3) Add nested gallery comparison image -> must invalidate and expose side_by_side_url
+        time.sleep(0.02)
+        nested_sbs.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (640, 320), (10, 20, 30)).save(nested_sbs)
+        r4 = client.get(f"/api/papers/{wf_id}")
+        assert r4.status_code == 200
+        d4 = r4.json()
+        direct4 = real_detail(config, wf_id)
+        assert d4 == direct4
+        assert d4["figures"][0]["side_by_side_url"] == "/files/gallery/gal-perf/figures/fig01/compare/side_by_side.png"
+        assert calls.count(wf_id) == 3
+
+        # 4) Delete nested gallery comparison image -> must invalidate and clear side_by_side_url
+        time.sleep(0.02)
+        nested_sbs.unlink()
+        r5 = client.get(f"/api/papers/{wf_id}")
+        assert r5.status_code == 200
+        d5 = r5.json()
+        direct5 = real_detail(config, wf_id)
+        assert d5 == direct5
+        assert d5["figures"][0]["side_by_side_url"] is None
+        assert calls.count(wf_id) == 4
+
+
+def test_win_dir_watcher_partial_registration_and_rearm_failure_falls_back_cleanly(wiki_repo, monkeypatch):
+    import os
+    import sys
+    import rwiki.live_index as li
+
+    if os.name != "nt" or sys.platform != "win32":
+        pytest.skip("Windows FindFirstChangeNotificationW specific test")
+
+    config, _, _ = wiki_repo
+    wf_id = _setup_paper_vault(config)
+    gal_norm = os.path.normcase(str(config.gallery_root.resolve()))
+
+    real_first = li._k32.FindFirstChangeNotificationW
+
+    def partial_first(path_str, subtree, mask):
+        if os.path.normcase(str(Path(path_str).resolve())) == gal_norm:
+            return li._INVALID_HANDLE
+        return real_first(path_str, subtree, mask)
+
+    monkeypatch.setattr(li._k32, "FindFirstChangeNotificationW", partial_first)
+
+    # 1) Direct watcher verification: wiki covered, gallery NOT covered
+    app = create_app(config)
+    with TestClient(app) as client:
+        idx = app.state.live_index
+        deadline = time.monotonic() + 3.0
+        while idx._win_watcher is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert idx._win_watcher is not None and idx._win_watcher.active
+        assert idx._win_watcher.covers(config.wiki_root) is True
+        assert idx._win_watcher.covers(config.gallery_root) is False
+        assert idx.fs_token(config.gallery_root) is None
+
+        # Warm /api/papers/{wf_id}, then edit gallery meta.json -> MUST immediately reflect updated label
+        r1 = client.get(f"/api/papers/{wf_id}")
+        assert r1.status_code == 200
+        assert r1.json()["figures"][0]["label"] == "Fig. 1"
+
+        meta_path = config.gallery_root / "gal-perf" / "meta.json"
+        time.sleep(0.02)
+        meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta_obj["figures"][0]["label"] = "Fig. 1 Updated"
+        meta_path.write_text(json.dumps(meta_obj), encoding="utf-8")
+
+        r2 = client.get(f"/api/papers/{wf_id}")
+        assert r2.status_code == 200
+        assert r2.json()["figures"][0]["label"] == "Fig. 1 Updated"
+
+    # 2) FindNextChangeNotification failure must revoke coverage for that root group immediately
+    monkeypatch.setattr(li._k32, "FindFirstChangeNotificationW", real_first)
+    watcher = li._WinDirWatcher(root_groups={config.gallery_root: [(config.gallery_root, True)]})
+    try:
+        assert watcher.covers(config.gallery_root) is True
+        monkeypatch.setattr(li._k32, "FindNextChangeNotification", lambda h: 0)
+        (config.gallery_root / "gal-perf" / "trigger.tmp").write_text("x", encoding="utf-8")
+        reason = watcher.wait(2.0)
+        assert reason == "fs"
+        assert watcher.covers(config.gallery_root) is False
+    finally:
+        watcher.close()

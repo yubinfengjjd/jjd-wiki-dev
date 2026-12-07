@@ -81,6 +81,29 @@ function isNavActive(navView: string, currentView: string): boolean {
 
 const SYNC_LABEL = { live: '实时同步', connecting: '连接中', offline: '离线' } as const;
 
+export type LibrarySyncMode = 'none' | 'light' | 'full';
+
+/** Decide whether the current route/state requires no library fetch, a light listing, or full hydration. */
+export function resolveLibrarySyncMode(state: {
+  view: string;
+  isOpsRoute: boolean;
+  hasPages: boolean;
+  hydrated: boolean;
+  hydrating: boolean;
+  lightLoading: boolean;
+  spotlightOpen: boolean;
+  opsFailed: boolean;
+}): LibrarySyncMode {
+  if (state.hydrated || state.hydrating) return 'none';
+  const needsFull =
+    (!state.isOpsRoute && state.view !== 'search' && state.view !== 'page') ||
+    state.spotlightOpen ||
+    state.opsFailed;
+  if (needsFull) return 'full';
+  if (!state.isOpsRoute && !state.hasPages && !state.lightLoading) return 'light';
+  return 'none';
+}
+
 export function App() {
   const route = useRoute();
   const isOpsRoute = route.view === 'ops' || LEGACY_OPS_VIEWS.has(route.view);
@@ -93,6 +116,8 @@ export function App() {
   const generation = useRef(0);
   /** Generation number of the full hydration in flight (0 = none). */
   const hydratingRef = useRef(0);
+  /** Generation number of a light listing fetch in flight (0 = none). */
+  const lightLoadingRef = useRef(0);
   /** True only after a full hydration (pages, graph, taxonomy) completed successfully. */
   const hydratedRef = useRef(false);
   const pagesRef = useRef<PageSummary[] | null>(null);
@@ -101,7 +126,6 @@ export function App() {
   const [mutationRevision, setMutationRevision] = useState(0);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
-  const initialLightLoadRef = useRef(route.view === 'search' || route.view === 'page');
 
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
@@ -119,6 +143,7 @@ export function App() {
     const own = ++generation.current;
     const current = () => generation.current === own;
     if (hydrate) hydratingRef.current = own;
+    else lightLoadingRef.current = own;
     setChecking(true);
     if (!silent) setError('');
     setBackgroundErrors([]);
@@ -143,6 +168,9 @@ export function App() {
       if (hydratingRef.current === own) {
         hydratingRef.current = 0;
         if (hydrated) hydratedRef.current = true;
+      }
+      if (lightLoadingRef.current === own) {
+        lightLoadingRef.current = 0;
       }
       if (current()) setChecking(false);
     }
@@ -217,15 +245,21 @@ export function App() {
     setRefreshNonce((value) => value + 1);
   }, [syncLibrary, isOpsRoute, refreshOps]);
 
-  useEffect(() => {
-    if (initialLightLoadRef.current) void syncLibrary(false);
-    return () => { generation.current++; };
-  }, [syncLibrary]);
+  useEffect(() => () => { generation.current++; }, []);
 
   useEffect(() => {
-    if (!hydratedRef.current && !hydratingRef.current && ((!isOpsRoute && route.view !== 'search' && route.view !== 'page') || spotlightOpen || opsFailed)) {
-      void syncLibrary(true);
-    }
+    const mode = resolveLibrarySyncMode({
+      view: route.view,
+      isOpsRoute,
+      hasPages: pagesRef.current !== null,
+      hydrated: hydratedRef.current,
+      hydrating: hydratingRef.current !== 0,
+      lightLoading: lightLoadingRef.current !== 0,
+      spotlightOpen,
+      opsFailed,
+    });
+    if (mode === 'full') void syncLibrary(true);
+    else if (mode === 'light') void syncLibrary(false);
   }, [isOpsRoute, route.view, spotlightOpen, opsFailed, syncLibrary]);
 
   const visible = useMemo(() => singlePanelKnowledge(pages ?? [], graph), [pages, graph]);

@@ -77,42 +77,111 @@ if os.name == "nt":
 
 
 class _WinDirWatcher:
-    """Zero-CPU blocking OS directory watcher for Windows using FindFirstChangeNotificationW."""
+    """Zero-CPU blocking OS directory watcher for Windows using FindFirstChangeNotificationW.
 
-    def __init__(self, dirs: Iterable[Path]) -> None:
+    Supports logical `root_groups` mapping a canonical root key (e.g. `wiki_root` or
+    `gallery_root`) to one or more `(dir_path, watch_subtree)` targets. A root is reported
+    as covered ONLY when every target in its group succeeded in registering AND remains
+    armed (any `FindFirstChangeNotificationW` or `FindNextChangeNotification` failure
+    immediately revokes coverage for affected roots so callers fall back to stat scans).
+    """
+
+    def __init__(
+        self,
+        dirs: Iterable[Path | tuple[Path, bool]] = (),
+        *,
+        root_groups: dict[Path, list[tuple[Path, bool]]] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._closed = False
         self._wake_handle: int | None = None
         self._dir_handles: list[int] = []
+        self._handle_groups: dict[int, set[str]] = {}
+        self._watched_dirs: set[str] = set()
         if os.name != "nt":
             return
         wake = _k32.CreateEventW(None, True, False, None)
         if not wake or wake == _INVALID_HANDLE:
             return
-        handles: list[int] = []
-        seen: set[str] = set()
-        for d in dirs:
+
+        # Build deduplicated watch targets: (norm_dir, subtree) -> (resolved_str, set[group_key])
+        targets: dict[tuple[str, bool], tuple[str, set[str]]] = {}
+        group_required: dict[str, set[tuple[str, bool]]] = {}
+
+        def _add_target(p: Path, subtree: bool, group_key: str | None) -> bool:
             try:
-                resolved = str(Path(d).resolve())
+                resolved = str(Path(p).resolve())
+            except OSError:
+                return False
+            if not os.path.isdir(resolved):
+                return False
+            tkey = (os.path.normcase(resolved), bool(subtree))
+            entry = targets.get(tkey)
+            if entry is None:
+                entry = (resolved, set())
+                targets[tkey] = entry
+            if group_key is not None:
+                entry[1].add(group_key)
+                group_required.setdefault(group_key, set()).add(tkey)
+            return True
+
+        failed_groups: set[str] = set()
+        if root_groups is not None:
+            for root_path, specs in root_groups.items():
+                try:
+                    gkey = os.path.normcase(str(Path(root_path).resolve()))
+                except OSError:
+                    continue
+                if not specs:
+                    failed_groups.add(gkey)
+                    continue
+                for target_path, subtree in specs:
+                    if not _add_target(target_path, subtree, gkey):
+                        failed_groups.add(gkey)
+        for item in dirs:
+            if isinstance(item, tuple):
+                p, subtree = item
+            else:
+                p, subtree = item, True
+            try:
+                gkey = os.path.normcase(str(Path(p).resolve()))
             except OSError:
                 continue
-            key = os.path.normcase(resolved)
-            if key in seen or not os.path.isdir(resolved):
-                continue
-            seen.add(key)
-            h = _k32.FindFirstChangeNotificationW(resolved, True, _WIN_NOTIFY_MASK)
+            if not _add_target(p, subtree, gkey if root_groups is None else None):
+                if root_groups is None:
+                    failed_groups.add(gkey)
+
+        handles: list[int] = []
+        handle_groups: dict[int, set[str]] = {}
+        registered_targets: set[tuple[str, bool]] = set()
+        for tkey, (resolved, gkeys) in targets.items():
+            _, subtree = tkey
+            h = _k32.FindFirstChangeNotificationW(resolved, bool(subtree), _WIN_NOTIFY_MASK)
             if h and h != _INVALID_HANDLE:
                 handles.append(h)
+                handle_groups[h] = set(gkeys)
+                registered_targets.add(tkey)
+            else:
+                failed_groups.update(gkeys)
+
         if not handles:
             _k32.CloseHandle(wake)
             return
+
+        covered: set[str] = set()
+        for gkey, req_tkeys in group_required.items():
+            if gkey not in failed_groups and req_tkeys and req_tkeys.issubset(registered_targets):
+                covered.add(gkey)
+
         self._wake_handle = wake
         self._dir_handles = handles
-        self._watched_dirs = seen
+        self._handle_groups = handle_groups
+        self._watched_dirs = covered
 
     @property
     def active(self) -> bool:
-        return bool(self._wake_handle and self._dir_handles and not self._closed)
+        with self._lock:
+            return bool(self._wake_handle and self._dir_handles and not self._closed)
 
     def covers(self, path: Path) -> bool:
         try:
@@ -141,6 +210,16 @@ class _WinDirWatcher:
             if not self._closed and self._wake_handle:
                 _k32.SetEvent(self._wake_handle)
 
+    def _revoke_handle_locked(self, h: int) -> None:
+        if h in self._dir_handles:
+            self._dir_handles.remove(h)
+        groups = self._handle_groups.pop(h, set())
+        self._watched_dirs.difference_update(groups)
+        try:
+            _k32.FindCloseChangeNotification(h)
+        except Exception:
+            pass
+
     def wait(self, timeout_s: float) -> str:
         """Return 'wake', 'fs', or 'timeout'."""
         with self._lock:
@@ -160,9 +239,11 @@ class _WinDirWatcher:
                     _k32.ResetEvent(self._wake_handle)
             return "wake"
         if 1 <= idx < n:
+            fired = all_handles[idx]
             with self._lock:
-                if not self._closed and idx - 1 < len(self._dir_handles):
-                    _k32.FindNextChangeNotification(self._dir_handles[idx - 1])
+                if not self._closed and fired in self._dir_handles:
+                    if not _k32.FindNextChangeNotification(fired):
+                        self._revoke_handle_locked(fired)
             return "fs"
         return "timeout"
 
@@ -171,6 +252,8 @@ class _WinDirWatcher:
             if self._closed:
                 return
             self._closed = True
+            self._watched_dirs.clear()
+            self._handle_groups.clear()
             for h in self._dir_handles:
                 try:
                     _k32.FindCloseChangeNotification(h)
@@ -595,24 +678,40 @@ class WikiLiveIndex:
 
     # ---------- watch loop ----------
 
-    def _watch_loop(self) -> None:
-        watch_dirs: list[Path] = [self.wiki_root]
+    def _build_win_watcher(self) -> tuple[_WinDirWatcher | None, frozenset[str]]:
+        if os.name != "nt":
+            return None, frozenset()
+        # Watch wiki_root non-recursively + each existing PAGE_DIR recursively so `.git/`
+        # is never locked by a subtree change-notification handle on Windows.
+        wiki_targets: list[tuple[Path, bool]] = [(self.wiki_root, False)]
+        existing_page_dirs: set[str] = set()
+        for top in PAGE_DIRS:
+            sub = self.wiki_root / top
+            if sub.is_dir():
+                wiki_targets.append((sub, True))
+                existing_page_dirs.add(top)
+        root_groups: dict[Path, list[tuple[Path, bool]]] = {self.wiki_root: wiki_targets}
         gal_root = getattr(self.config, "gallery_root", None)
         if gal_root:
             gp = Path(gal_root)
             if gp.is_dir():
-                watch_dirs.append(gp)
+                root_groups[gp] = [(gp, True)]
+        extra_dirs: list[tuple[Path, bool]] = []
         papers_root = self._papers_root()
         if papers_root is not None:
-            watch_dirs.append(papers_root)
+            extra_dirs.append((papers_root, True))
         elif getattr(self.config, "sources_root", None):
             src_root = Path(self.config.sources_root)
             if src_root.is_dir():
-                watch_dirs.append(src_root)
-        watcher = _WinDirWatcher(watch_dirs) if os.name == "nt" else None
-        if watcher is not None and not watcher.active:
+                extra_dirs.append((src_root, True))
+        watcher = _WinDirWatcher(extra_dirs, root_groups=root_groups)
+        if not watcher.active:
             watcher.close()
-            watcher = None
+            return None, frozenset()
+        return watcher, frozenset(existing_page_dirs)
+
+    def _watch_loop(self) -> None:
+        watcher, watched_page_dirs = self._build_win_watcher()
         self._win_watcher = watcher
         last_activity = 0.0
         try:
@@ -621,7 +720,7 @@ class WikiLiveIndex:
                     dl = self._deadline
                 if dl is not None:
                     wait_s = min(0.05 if watcher else self.poll_interval_s, max(0.005, dl - time.monotonic()))
-                elif watcher is not None:
+                elif watcher is not None and watcher.active:
                     wait_s = _IDLE_WATCH_SAFETY_S
                 elif self._explicit_poll:
                     wait_s = self.poll_interval_s
@@ -629,12 +728,21 @@ class WikiLiveIndex:
                     # Adaptive backoff on non-Windows: responsive after edits, low CPU when idle.
                     wait_s = 0.15 if (time.monotonic() - last_activity) < 5.0 else 1.5
 
-                if watcher is not None:
+                if watcher is not None and watcher.active:
                     reason = watcher.wait(wait_s)
                     self._watch_event.clear()
                     if reason == "fs":
                         with self.lock:
                             self._fs_epoch += 1
+                        # Re-register watches if a new PAGE_DIR was created under wiki_root.
+                        current_page_dirs = frozenset(
+                            top for top in PAGE_DIRS if (self.wiki_root / top).is_dir()
+                        )
+                        if current_page_dirs != watched_page_dirs:
+                            old_watcher = watcher
+                            watcher, watched_page_dirs = self._build_win_watcher()
+                            self._win_watcher = watcher
+                            old_watcher.close()
                 else:
                     woken = self._watch_event.wait(timeout=wait_s)
                     self._watch_event.clear()
@@ -1480,13 +1588,14 @@ class WikiLiveIndex:
             return json.loads(proc.stdout)
         return []
 
-    def _compute_health(self, *, run_lint: bool = True) -> dict:
+    def _compute_health(self, *, run_lint: bool = True, git_info: dict | None = None) -> dict:
         try:
             from .asset_checkout import profile
             self._is_light_profile = profile(self.config) == "light"
         except Exception:
             pass
-        git_info = self._compute_git()
+        if git_info is None:
+            git_info = self._compute_git()
         lint_info = dict(self.health_snapshot.get("lint") or {"ok": True, "error_count": 0, "warning_count": 0, "sample": []})
         if run_lint:
             try:
@@ -1532,7 +1641,10 @@ class WikiLiveIndex:
         return tuple(sig)
 
     def _health_loop(self) -> None:
-        # Phase 1: fast git snapshot immediately (<30ms) so UI shows branch/HEAD on first paint.
+        # Brief initial settle so ephemeral startup/test teardown never races with `git` touching `.git/`.
+        if self._stop.wait(timeout=0.2):
+            return
+        # Phase 1: fast git snapshot (<30ms) so UI shows branch/HEAD on first paint.
         git_root = self._git_root()
         last_git_sig = self._git_state_sig(git_root)
         last_git_ts = time.monotonic()
@@ -1566,7 +1678,7 @@ class WikiLiveIndex:
                 try:
                     if run_lint:
                         content_rev_before = self._content_rev
-                        snap = self._compute_health(run_lint=True)
+                        snap = self._compute_health(run_lint=True, git_info=git_info)
                         last_lint_key = (
                             content_rev_before,
                             str((snap.get("git") or {}).get("local_head") or ""),

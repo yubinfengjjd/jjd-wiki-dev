@@ -201,8 +201,9 @@ def vault_fingerprint(root: Path, gallery_root: Path | None = None) -> tuple:
                         _scan_tree_mtimes(os.path.join(entry.path, "example"), items)
                         _scan_tree_mtimes(os.path.join(entry.path, "verification"), items)
                     elif d == "methods":
-                        # In-place code edits or reviewer notes change verified evidence/details.
+                        # In-place code/source edits or reviewer notes change verified evidence/details.
                         _scan_tree_mtimes(os.path.join(entry.path, "code"), items)
+                        _scan_tree_mtimes(os.path.join(entry.path, "source"), items)
                         _scan_tree_mtimes(os.path.join(entry.path, "verification"), items)
                         _scan_tree_mtimes(os.path.join(entry.path, "notes"), items)
                     elif d == "recipes":
@@ -233,22 +234,8 @@ def vault_fingerprint(root: Path, gallery_root: Path | None = None) -> tuple:
                 with os.scandir(gal_resolved) as it:
                     for entry in sorted(it, key=lambda e: e.name):
                         if entry.is_dir(follow_symlinks=False) and not entry.name.startswith("."):
-                            # Entry/figures directory mtimes track referenced image appearance.
-                            for sub in ("", "figures"):
-                                sp = os.path.join(entry.path, sub) if sub else entry.path
-                                try:
-                                    sst = os.stat(sp)
-                                except OSError:
-                                    continue
-                                if stat.S_ISDIR(sst.st_mode):
-                                    items.append((f"__gallery__/{entry.name}/{sub}", sst.st_mtime_ns, 0))
-                            mp = os.path.join(entry.path, "meta.json")
-                            try:
-                                st = os.stat(mp)
-                            except OSError:
-                                continue
-                            if stat.S_ISREG(st.st_mode):
-                                items.append((f"__gallery__/{entry.name}/meta.json", st.st_mtime_ns, st.st_size))
+                            # Recursively fingerprint meta.json and nested figure assets under gallery/<id>/.
+                            _scan_tree_mtimes(entry.path, items)
             except OSError:
                 pass
     return tuple(items)
