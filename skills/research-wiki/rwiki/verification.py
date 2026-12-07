@@ -9,6 +9,7 @@ from threading import RLock
 
 from PIL import Image, ImageChops, ImageStat
 from .confine import confined
+from .config import normalize_executable_label
 from .errors import WikiError
 
 _DIGEST_CACHE_MAX = 8192
@@ -131,7 +132,7 @@ def record_preview(target: Path, mean: float | None = None, *, inputs: dict | No
     outputs = {ext: digest(target / f'verify/figure.{ext}') for ext in ('png', 'pdf', 'svg')}
     record = {"schema_version": 2, "timestamp": datetime.now(timezone.utc).isoformat(),
               "exit_code": 0, 'inputs': current, 'outputs': outputs,
-              'environment': {'executable': str(executable or sys.executable),
+              'environment': {'executable': normalize_executable_label(executable),
                               'controller_python': sys.version,
                               'scope': '当前代码与示例的执行证据；不证明科学有效或任意数据适用'}}
     if mean is not None:

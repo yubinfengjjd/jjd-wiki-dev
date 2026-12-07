@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from .confine import confined
-from .config import Config
+from .config import Config, python_subprocess_env, read_declared_python_env, resolve_python_env
 from .errors import WikiError
 from .method_implementations import implementation_status
 from .pages import read_page, write_page
@@ -171,10 +171,15 @@ def _sanitize_text(text: Any) -> str:
     return cleaned
 
 
-def _probe_runtime_version(config: Config, runtime_lang: str, env: dict[str, str]) -> str | None:
+def _probe_runtime_version(
+    config: Config,
+    runtime_lang: str,
+    env: dict[str, str],
+    python_exe: Path | None = None,
+) -> str | None:
     try:
         if runtime_lang == "Python":
-            cmd = [str(config.python_exe), "-c", "import sys; print(sys.version.splitlines()[0])"]
+            cmd = [str(python_exe or config.python_exe), "-c", "import sys; print(sys.version.splitlines()[0])"]
         else:
             cmd = [str(config.rscript_exe), "--vanilla", "-e", "cat(R.version.string)"]
         proc = subprocess.run(
@@ -307,15 +312,18 @@ def verify_method(
     file_hashes_before = _snapshot_closure_hashes(asset, config.wiki_root, closure_rel_paths)
 
     if runtime_lang == "Python":
-        command_base = [str(config.python_exe), "-X", "utf8", str(script_path.resolve())]
+        declared_env = read_declared_python_env(rt_impl) or read_declared_python_env(asset)
+        py_exe, env_label = resolve_python_env(config, declared_env)
+        command_base = [str(py_exe), "-X", "utf8", str(script_path.resolve())]
         command_template = (
             f"<PYTHON> -X utf8 example/{script_path.name} "
             "--code code --example example --out <TMP_OUT>"
         )
-        env = {**os.environ, "PYTHONUTF8": "1"}
+        env = python_subprocess_env(py_exe, env_label)
     else:
         from .recipes import _r_env
 
+        env_label = "Rscript"
         command_base = [str(config.rscript_exe), "--vanilla", str(script_path.resolve())]
         command_template = (
             f"<RSCRIPT> --vanilla example/{script_path.name} "
@@ -464,13 +472,14 @@ def verify_method(
         "runtime": runtime_lang,
         "runner": "<PYTHON>" if runtime_lang == "Python" else "<RSCRIPT>",
         "platform": platform.system(),
+        "executable": env_label,
     }
     version_key = "python_version" if runtime_lang == "Python" else "r_version"
     child_ver = child_env.get(version_key) or child_env.get("runtime_version")
     if isinstance(child_ver, str) and child_ver.strip():
         environment[version_key] = _sanitize_text(child_ver.strip())
     else:
-        probed = _probe_runtime_version(config, runtime_lang, env)
+        probed = _probe_runtime_version(config, runtime_lang, env, python_exe=py_exe if runtime_lang == "Python" else None)
         if probed:
             environment[version_key] = probed
         elif runtime_lang == "Python":

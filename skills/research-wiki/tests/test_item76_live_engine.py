@@ -451,6 +451,8 @@ def test_sse_atomic_batch_upsert_and_delete(live_vault):
 def test_sse_restart_resync_on_instance_mismatch_and_future_rev(client):
     c, app = client
     idx = app.state.live_index
+    idx._ensure_built()
+    rev_before = idx.rev
     idx.apply_changes({"templates/tpl-std.md"}, set())
     rev_after = idx.rev
 
@@ -468,7 +470,7 @@ def test_sse_restart_resync_on_instance_mismatch_and_future_rev(client):
 
     # 3) Matching instance_id & prior rev -> exact delta replay, no resync
     with c.stream("GET", "/api/events?once=true",
-                  headers={"Last-Event-ID": f"{idx.instance_id}:{rev_after - 1}"}) as resp:
+                  headers={"Last-Event-ID": f"{idx.instance_id}:{rev_before}"}) as resp:
         body_ok = resp.read().decode("utf-8")
     assert "event: resync" not in body_ok
     assert "templates/tpl-std.md" in body_ok

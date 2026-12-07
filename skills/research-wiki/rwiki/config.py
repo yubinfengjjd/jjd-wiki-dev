@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +27,161 @@ class Config:
     cran_mirror: str = "https://cloud.r-project.org/"
     # 运行入口准备的进程环境：{"vars": {...}, "path_prepend": [...]}，见 prepare_env。
     env: dict = field(default_factory=dict)
+
+
+PYTHON_ENV_OVERRIDES = {"bio-python": "RWIKI_BIO_PYTHON", "cadd-python": "RWIKI_CADD_PYTHON", "wiki-python": "RWIKI_WIKI_PYTHON"}
+ALLOWED_PYTHON_ENVS = tuple(PYTHON_ENV_OVERRIDES.keys())
+
+
+def _unsupported_python_env(raw: object) -> WikiError:
+    return WikiError(f"不支持的 python_env: {raw!r}（仅支持 {', '.join(ALLOWED_PYTHON_ENVS)}）")
+
+
+def _normalize_python_env_name(value: str) -> str:
+    raw = value
+    normalized = value.strip().lower()
+    if normalized not in ALLOWED_PYTHON_ENVS:
+        raise _unsupported_python_env(raw)
+    return normalized
+
+
+def read_declared_python_env(manifest_or_dir: Path | dict | None) -> str | None:
+    """Read an optional logical Python environment declaration from runtime.json or one implementation."""
+    if manifest_or_dir is None:
+        return None
+    data: dict | None = None
+    if isinstance(manifest_or_dir, dict):
+        data = manifest_or_dir
+    elif isinstance(manifest_or_dir, Path):
+        path = manifest_or_dir / "runtime.json" if manifest_or_dir.is_dir() else manifest_or_dir
+        if path.is_file() and path.name == "runtime.json":
+            try:
+                parsed = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            data = parsed if isinstance(parsed, dict) else None
+    if not isinstance(data, dict):
+        return None
+    value = data.get("python_env")
+    if value is None:
+        candidate = data.get("env")
+        value = candidate if isinstance(candidate, str) else None
+    if value is None or not isinstance(value, str) or not value.strip():
+        return None
+    return _normalize_python_env_name(value)
+
+
+def find_python_env(config: Config, env_name: str, *, environ=None) -> Path | None:
+    """Find a sibling isolated Python environment without resolving venv launcher symlinks."""
+    environ = os.environ if environ is None else environ
+    env_name = _normalize_python_env_name(str(env_name))
+    var = PYTHON_ENV_OVERRIDES[env_name]
+    raw = environ.get(var, "").strip()
+    if raw:
+        candidate = Path(raw).expanduser()
+        if candidate.is_file():
+            return Path(os.path.abspath(str(candidate)))
+        raise WikiError(f"环境变量 {var} 指向的 Python 解释器不存在")
+
+    if env_name == "bio-python":
+        return config.python_exe if config.python_exe and Path(config.python_exe).is_file() else None
+
+    py_path = Path(os.path.abspath(str(config.python_exe)))
+    current_env_dir = py_path.parent.parent if py_path.parent.name.lower() in ("scripts", "bin") else py_path.parent
+    roots = [current_env_dir.parent]
+    for base in (config.sources_root, config.work_root):
+        if base is not None:
+            roots.append(Path(os.path.abspath(str(base))).parent)
+
+    seen = set()
+    for root in roots:
+        key = os.path.normcase(os.path.normpath(str(root)))
+        if key in seen:
+            continue
+        seen.add(key)
+        for rel in ("python.exe", "Scripts/python.exe", "bin/python", "bin/python3"):
+            candidate = root / env_name / rel
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def resolve_python_env(config: Config, env_name: str | None = None, *, environ=None) -> tuple[Path, str]:
+    """Resolve a declared logical environment, failing closed when it is unavailable."""
+    environ = os.environ if environ is None else environ
+    target_env = (env_name or "bio-python").strip().lower()
+    if target_env not in ALLOWED_PYTHON_ENVS:
+        raise _unsupported_python_env(env_name)
+    if target_env == "bio-python" and not environ.get("RWIKI_BIO_PYTHON", "").strip():
+        return config.python_exe, normalize_executable_label(config.python_exe, env_name="bio-python")
+    executable = find_python_env(config, target_env, environ=environ)
+    if executable is None:
+        raise WikiError(
+            f"未找到隔离 Python 环境 {target_env}（可设置 {PYTHON_ENV_OVERRIDES[target_env]} 或在同级环境目录准备 {target_env}）"
+        )
+    return executable, target_env
+
+
+def python_subprocess_env(executable: Path, env_name: str = "bio-python", *, base_env=None) -> dict[str, str]:
+    """Build a child environment with the isolated env's runtime libraries ahead of PATH."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["PYTHONUTF8"] = "1"
+    py_path = Path(os.path.abspath(str(executable)))
+    env_prefix = py_path.parent.parent if py_path.parent.name.lower() in ("scripts", "bin") else py_path.parent
+    candidates = (
+        env_prefix / "Library" / "bin",
+        env_prefix / "Library" / "mingw-w64" / "bin",
+        env_prefix / "Library" / "usr" / "bin",
+        env_prefix / "Scripts",
+        env_prefix / "bin",
+        env_prefix,
+    )
+    existing_path = [item for item in env.get("PATH", "").split(os.pathsep) if item]
+    seen = {os.path.normcase(os.path.normpath(item)) for item in existing_path}
+    front: list[str] = []
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        key = os.path.normcase(os.path.normpath(str(candidate)))
+        if key in seen:
+            continue
+        seen.add(key)
+        front.append(str(candidate))
+    env["PATH"] = os.pathsep.join(front + existing_path) if front or existing_path else ""
+    if env_name == "cadd-python":
+        env["QT_QPA_PLATFORM"] = "offscreen"
+    return env
+
+
+def normalize_executable_label(executable: Path | str | None, *, env_name: str | None = None) -> str:
+    """Return a portable logical executable label with no local path separators or drive letters."""
+    label = str(env_name or "").strip()
+    if label and not any(sep in label for sep in ("/", "\\", ":")):
+        lowered = label.lower()
+        if lowered in ALLOWED_PYTHON_ENVS:
+            return lowered
+        if lowered in ("rscript", "rscript.exe"):
+            return "Rscript"
+        if lowered.startswith("python"):
+            return "python3"
+        return label
+
+    raw = str(executable or sys.executable).strip()
+    parts = [part for part in re.split(r"[\\/]+", raw) if part]
+    base = parts[-1].lower() if parts else ""
+    if base in ("rscript", "rscript.exe"):
+        return "Rscript"
+    for part in reversed(parts):
+        lowered = part.lower()
+        if lowered in ALLOWED_PYTHON_ENVS:
+            return lowered
+    if base.startswith("python"):
+        return "python3"
+    if raw and not any(sep in raw for sep in ("/", "\\", ":")):
+        return raw
+    if parts:
+        return Path(parts[-1]).stem or "unknown"
+    return "unknown"
 
 
 # 只在环境与 config.env.vars 都没给时补；git 身份不在此列，避免掩盖用户真实身份。

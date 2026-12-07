@@ -5,7 +5,7 @@ import tempfile
 from copy import deepcopy
 from pathlib import Path
 
-from .config import Config, read_json
+from .config import Config, python_subprocess_env, read_declared_python_env, read_json, resolve_python_env
 from .errors import WikiError
 from .ingest import ensure_hubs, layout_facts
 from .interfaces import load_interface
@@ -322,7 +322,15 @@ def render(config: Config, entry_id: str, data_dir: Path, out_dir: Path,
         unknown = overrides.keys() - spec["style"].keys()
         if unknown:
             raise WikiError(f"未知 style 键: {', '.join(sorted(unknown))}")
-    executable = config.python_exe if spec["language"] == "python" else config.rscript_exe
+    if spec["language"] == "python":
+        declared_env = read_declared_python_env(target)
+        executable, env_label = resolve_python_env(config, declared_env)
+        sub_env = python_subprocess_env(executable, env_label)
+    else:
+        from .recipes import _r_env
+
+        executable = config.rscript_exe
+        sub_env = _r_env(config)
     out_dir.mkdir(parents=True, exist_ok=True)
     temporary = None
     if bindings is not None:
@@ -353,9 +361,8 @@ def render(config: Config, entry_id: str, data_dir: Path, out_dir: Path,
         # A previous run's files must not satisfy this run's output check.
         for extension in ("png", "pdf", "svg"):
             (out_dir / f"figure.{extension}").unlink(missing_ok=True)
-        from .recipes import _r_env
         # R templates see the Wiki-only libraries (config.r_libs) ahead of the system library.
-        run(command, target, env=_r_env(config) if spec["language"] == "r" else None)
+        run(command, target, env=sub_env)
         missing = [f"figure.{ext}" for ext in ("png", "pdf", "svg")
                    if not (out_dir / f"figure.{ext}").is_file()]
         if missing:
@@ -375,8 +382,14 @@ def verify_template(config: Config, entry_id: str) -> None:
     inputs = start_replay(target)
     render(config, target.name, target / "example", out,
            example_style if example_style.is_file() else None)
-    record_preview(target, inputs=inputs,
-                   executable=config.python_exe if load_spec(target)['language'] == 'python' else config.rscript_exe)
+    spec = load_spec(target)
+    if spec["language"] == "python":
+        declared_env = read_declared_python_env(target)
+        _, env_label = resolve_python_env(config, declared_env)
+        executable_label = env_label
+    else:
+        executable_label = "Rscript"
+    record_preview(target, inputs=inputs, executable=executable_label)
     save(config, f"verify {target.name}")
 
 

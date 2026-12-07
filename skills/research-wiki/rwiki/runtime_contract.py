@@ -340,7 +340,7 @@ def _implementation(asset: Path, item: dict, kind: str) -> dict:
     pointer = evidence.get('portability')
     if pointer is not None:
         _relative(pointer, 'evidence.portability')
-    return {
+    result = {
         'id': iid,
         'entry': entry,
         'entry_kind': entry_kind,
@@ -359,6 +359,10 @@ def _implementation(asset: Path, item: dict, kind: str) -> dict:
         'source': _source(item.get('source'), 'source'),
         'evidence': {'portability': pointer} if pointer else {},
     }
+    python_env = item.get('python_env')
+    if isinstance(python_env, str) and python_env.strip():
+        result['python_env'] = python_env.strip()
+    return result
 
 
 def read_manifest(asset: Path, entry_id: str, kind: str) -> tuple[dict | None, list[str]]:
