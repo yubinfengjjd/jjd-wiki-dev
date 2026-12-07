@@ -142,8 +142,13 @@ export function App() {
   const syncLibrary = useCallback(async (hydrate: boolean, silent = false) => {
     const own = ++generation.current;
     const current = () => generation.current === own;
-    if (hydrate) hydratingRef.current = own;
-    else lightLoadingRef.current = own;
+    if (hydrate) {
+      hydratingRef.current = own;
+      lightLoadingRef.current = 0;
+    } else {
+      lightLoadingRef.current = own;
+      hydratingRef.current = 0;
+    }
     setChecking(true);
     if (!silent) setError('');
     setBackgroundErrors([]);
@@ -164,15 +169,17 @@ export function App() {
         else setError((failure as Error).message);
       }
     } finally {
-      // A failed or superseded hydration releases its claim, so the next route change retries it.
-      if (hydratingRef.current === own) {
-        hydratingRef.current = 0;
-        if (hydrated) hydratedRef.current = true;
+      // Only the active generation releases its own claim so a superseded/slow request never clears a newer round.
+      if (current()) {
+        if (hydratingRef.current === own) {
+          hydratingRef.current = 0;
+          if (hydrated) hydratedRef.current = true;
+        }
+        if (lightLoadingRef.current === own) {
+          lightLoadingRef.current = 0;
+        }
+        setChecking(false);
       }
-      if (lightLoadingRef.current === own) {
-        lightLoadingRef.current = 0;
-      }
-      if (current()) setChecking(false);
     }
   }, []);
 
@@ -245,7 +252,11 @@ export function App() {
     setRefreshNonce((value) => value + 1);
   }, [syncLibrary, isOpsRoute, refreshOps]);
 
-  useEffect(() => () => { generation.current++; }, []);
+  useEffect(() => () => {
+    generation.current++;
+    hydratingRef.current = 0;
+    lightLoadingRef.current = 0;
+  }, []);
 
   useEffect(() => {
     const mode = resolveLibrarySyncMode({
