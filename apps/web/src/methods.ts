@@ -126,6 +126,7 @@ export const CANONICAL_DATA_DOMAINS: readonly [string, string][] = [
   ['multi-omics', '多组学整合与泛癌'],
   ['general-viz-stats', '通用绘图与统计'],
   ['drug-design', '药物设计与结构药理'],
+  ['virtual-cell', '虚拟细胞与扰动模拟'],
 ];
 
 export const DATA_DOMAIN_LABEL: Record<string, string> = Object.fromEntries(CANONICAL_DATA_DOMAINS);
@@ -159,6 +160,17 @@ const LEGACY_TAG_TO_DOMAIN: Record<string, string> = {
   'cadd': 'drug-design',
   '药物设计': 'drug-design',
   '分子对接': 'drug-design',
+  'virtual-cell': 'virtual-cell',
+  '虚拟细胞': 'virtual-cell',
+  '虚拟细胞与扰动模拟': 'virtual-cell',
+  'in-silico-knockout': 'virtual-cell',
+  '虚拟敲除': 'virtual-cell',
+  'perturbation-prediction': 'virtual-cell',
+  '扰动预测': 'virtual-cell',
+  'gene-perturbation': 'virtual-cell',
+  'grn-perturbation': 'virtual-cell',
+  'in-silico-perturbation': 'virtual-cell',
+  'virtual-knockout': 'virtual-cell',
 };
 
 export function domainsForMeta(meta: { data_domains?: string[]; tags?: string[] }): string[] {

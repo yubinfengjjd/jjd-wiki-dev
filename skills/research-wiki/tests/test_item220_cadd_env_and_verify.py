@@ -823,3 +823,21 @@ def test_legacy_receipt_without_runtime_json_key_compat_and_invalidation(
     cadd_legacy["environment"]["executable"] = "cadd-python"
     receipt_path.write_text(json.dumps(cadd_legacy, indent=2) + "\n", encoding="utf-8")
     assert replay_available(target) is False
+
+
+def test_big_ram_portable_verify_receipt_with_compute_node(tmp_path: Path):
+    bio_exe = _touch_file(_env_python(tmp_path / "envs" / "bio-python"))
+    config = _make_config(tmp_path, bio_exe)
+    target = _write_template(config, "item220-big-ram-template")
+    _verify_outputs(target)
+
+    record_preview(target, executable=PureWindowsPath("D:/conda/envs/bio-python/python.exe"))
+    receipt_path = target / "verify" / "verify.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["environment"]["compute_node"] = "big-ram"
+    receipt["compute_node"] = "big-ram"
+    receipt_text = json.dumps(receipt, indent=2) + "\n"
+    receipt_path.write_text(receipt_text, encoding="utf-8", newline="\n")
+
+    assert replay_available(target) is True
+    assert find_abs_paths(receipt_text) == []

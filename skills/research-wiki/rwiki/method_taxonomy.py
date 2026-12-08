@@ -15,6 +15,7 @@ DATA_DOMAINS = (
     ('multi-omics', '多组学整合与泛癌'),
     ('general-viz-stats', '通用绘图与统计'),
     ('drug-design', '药物设计与结构药理'),
+    ('virtual-cell', '虚拟细胞与扰动模拟'),
 )
 DOMAIN_LABELS = dict(DATA_DOMAINS)
 _DATA_DOMAIN_SET = frozenset(DOMAIN_LABELS)
@@ -52,6 +53,17 @@ _LEGACY_TAG_TO_DOMAIN = {
     'cadd': 'drug-design',
     '药物设计': 'drug-design',
     '分子对接': 'drug-design',
+    'virtual-cell': 'virtual-cell',
+    '虚拟细胞': 'virtual-cell',
+    '虚拟细胞与扰动模拟': 'virtual-cell',
+    'in-silico-knockout': 'virtual-cell',
+    '虚拟敲除': 'virtual-cell',
+    'perturbation-prediction': 'virtual-cell',
+    '扰动预测': 'virtual-cell',
+    'gene-perturbation': 'virtual-cell',
+    'grn-perturbation': 'virtual-cell',
+    'in-silico-perturbation': 'virtual-cell',
+    'virtual-knockout': 'virtual-cell',
 }
 
 # Controlled vocabulary. Adding a purpose requires updating this list, the tests,
@@ -71,6 +83,9 @@ PURPOSES = (
     '集合与通用统计',
     '靶点发现与药敏重定位',
     '分子对接与结构药物设计',
+    '虚拟基因敲除与扰动预测',
+    '调控网络、动力学与跨模态虚拟细胞',
+    '虚拟细胞基准评测与反污染审计',
 )
 _PURPOSE_SET = frozenset(PURPOSES)
 
@@ -80,7 +95,7 @@ def _text(value) -> bool:
 
 
 def data_domain_errors(meta: dict) -> list[str]:
-    """Validate optional `data_domains` against the 8 canonical domain slugs."""
+    """Validate optional `data_domains` against the 9 canonical domain slugs."""
     if not isinstance(meta, dict) or 'data_domains' not in meta:
         return []
     if meta.get('type') not in _DATA_DOMAIN_ALLOWED_TYPES:

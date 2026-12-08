@@ -364,8 +364,8 @@ export function MethodsView({ data, query = '' }: { data: AppData; query?: strin
         </div>
       </header>
 
-      {/* Top 8 Canonical Data-Type Domains Bar */}
-      <nav className="domain-bar sheet" aria-label="八大数据类型域">
+      {/* Top 9 Canonical Data-Type Domains Bar */}
+      <nav className="domain-bar sheet" aria-label="九大数据类型域">
         <div className="domain-bar-pills">
           <a
             href={href({ domain: '', purpose: '', q: search }, 'analysis')}

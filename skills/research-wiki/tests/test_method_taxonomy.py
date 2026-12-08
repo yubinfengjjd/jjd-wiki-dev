@@ -113,7 +113,7 @@ def test_purpose_vocabulary_and_errors(taxonomy_env):
     assert purpose_errors(meta) == []
     meta['method_kind'] = 'technical'
     assert any('analysis' in error for error in purpose_errors(meta))
-    assert '预处理与质量控制' in PURPOSES and len(PURPOSES) == 14
+    assert '预处理与质量控制' in PURPOSES and len(PURPOSES) == 17
 
 
 def test_lint_warns_missing_purpose_but_rejects_invalid_one(taxonomy_env):
@@ -220,6 +220,9 @@ def test_purpose_classification_does_not_invalidate_implementation_receipt(taxon
     '集合与通用统计',
     '靶点发现与药敏重定位',
     '分子对接与结构药物设计',
+    '虚拟基因敲除与扰动预测',
+    '调控网络、动力学与跨模态虚拟细胞',
+    '虚拟细胞基准评测与反污染审计',
 ])
 def test_each_controlled_purpose_is_accepted(taxonomy_env, purpose):
     config, _ = taxonomy_env
@@ -271,10 +274,11 @@ def test_data_domains_and_purposes_vocabularies():
         ('multi-omics', '多组学整合与泛癌'),
         ('general-viz-stats', '通用绘图与统计'),
         ('drug-design', '药物设计与结构药理'),
+        ('virtual-cell', '虚拟细胞与扰动模拟'),
     )
-    assert len(DATA_DOMAINS) == 8
+    assert len(DATA_DOMAINS) == 9
     assert DOMAIN_LABELS == dict(DATA_DOMAINS)
-    assert len(PURPOSES) == 14
+    assert len(PURPOSES) == 17
     for new_purpose in (
         '细胞通讯与微环境',
         '变异与表观调控',
@@ -282,6 +286,9 @@ def test_data_domains_and_purposes_vocabularies():
         '集合与通用统计',
         '靶点发现与药敏重定位',
         '分子对接与结构药物设计',
+        '虚拟基因敲除与扰动预测',
+        '调控网络、动力学与跨模态虚拟细胞',
+        '虚拟细胞基准评测与反污染审计',
     ):
         assert new_purpose in PURPOSES
         assert purpose_errors({
@@ -293,7 +300,7 @@ def test_data_domains_and_purposes_vocabularies():
 
 def test_data_domain_errors_validation():
     for page_type in ('method', 'template', 'recipe', 'scenario'):
-        assert data_domain_errors({'type': page_type, 'data_domains': ['single-cell', 'multi-omics', 'drug-design']}) == []
+        assert data_domain_errors({'type': page_type, 'data_domains': ['single-cell', 'multi-omics', 'drug-design', 'virtual-cell']}) == []
         assert data_domain_errors({'type': page_type, 'data_domains': []}) == []
         assert data_domain_errors({'type': page_type}) == []
 
@@ -308,10 +315,24 @@ def test_data_domain_errors_validation():
     assert bad and '非法数据域' in bad[0] and 'transcriptomics' in bad[0]
     bad_cadd = data_domain_errors({'type': 'method', 'data_domains': ['cadd', 'molecular-docking']})
     assert bad_cadd and '非法数据域' in bad_cadd[0] and 'cadd' in bad_cadd[0]
+    bad_virtual_aliases = data_domain_errors({
+        'type': 'method',
+        'data_domains': ['in-silico-knockout', 'perturbation-prediction'],
+    })
+    assert bad_virtual_aliases and '非法数据域' in bad_virtual_aliases[0]
+    assert 'in-silico-knockout' in bad_virtual_aliases[0] and 'perturbation-prediction' in bad_virtual_aliases[0]
     dup = data_domain_errors({'type': 'method', 'data_domains': ['single-cell', 'single-cell']})
     assert dup == ['data_domains 不得重复']
     dup_drug = data_domain_errors({'type': 'method', 'data_domains': ['drug-design', 'drug-design']})
     assert dup_drug == ['data_domains 不得重复']
+    dup_virtual = data_domain_errors({'type': 'method', 'data_domains': ['virtual-cell', 'virtual-cell']})
+    assert dup_virtual == ['data_domains 不得重复']
+    dup_new_purpose = purpose_errors({
+        'type': 'method',
+        'method_kind': 'analysis',
+        'purposes': ['虚拟基因敲除与扰动预测', '虚拟基因敲除与扰动预测'],
+    })
+    assert dup_new_purpose == ['purposes 不得重复']
 
 
 def test_domains_for_prefers_explicit_and_maps_tags_conservatively():
@@ -358,6 +379,39 @@ def test_domains_for_prefers_explicit_and_maps_tags_conservatively():
         'data_domains': ['bulk-transcriptomics'],
         'tags': ['computational-drug-design', 'cadd'],
     }) == ['bulk-transcriptomics']
+    for legacy_virtual_tag in (
+        'virtual-cell',
+        '虚拟细胞',
+        '虚拟细胞与扰动模拟',
+        'in-silico-knockout',
+        '虚拟敲除',
+        'perturbation-prediction',
+        '扰动预测',
+        'gene-perturbation',
+        'grn-perturbation',
+        'in-silico-perturbation',
+        'virtual-knockout',
+    ):
+        assert domains_for({'tags': [legacy_virtual_tag]}) == ['virtual-cell'], legacy_virtual_tag
+    assert domains_for({
+        'tags': [
+            'virtual-cell',
+            '虚拟细胞',
+            '虚拟细胞与扰动模拟',
+            'in-silico-knockout',
+            '虚拟敲除',
+            'perturbation-prediction',
+            '扰动预测',
+            'gene-perturbation',
+            'grn-perturbation',
+            'in-silico-perturbation',
+            'virtual-knockout',
+        ],
+    }) == ['virtual-cell']
+    assert domains_for({
+        'data_domains': ['single-cell'],
+        'tags': ['virtual-cell', '虚拟细胞', 'in-silico-knockout'],
+    }) == ['single-cell']
 
 
 def test_taxonomy_data_domains_dedup_empty_zeros_and_backward_compat(taxonomy_env):
@@ -393,7 +447,7 @@ def test_taxonomy_data_domains_dedup_empty_zeros_and_backward_compat(taxonomy_en
     assert legacy_domains['单细胞分析']['count'] == 1
     assert legacy_domains['转录组']['count'] == 2
 
-    # All 8 canonical data_domains present in order, with empty ones explicitly count: 0.
+    # All 9 canonical data_domains present in order, with empty ones explicitly count: 0.
     assert [(item['value'], item['label']) for item in report['data_domains']] == list(DATA_DOMAINS)
     by_slug = {item['value']: item for item in report['data_domains']}
     assert by_slug['single-cell']['count'] == 1
@@ -403,7 +457,7 @@ def test_taxonomy_data_domains_dedup_empty_zeros_and_backward_compat(taxonomy_en
     ]
     assert by_slug['bulk-transcriptomics']['count'] == 1
     assert by_slug['clinical-prognosis']['count'] == 1
-    for empty_slug in ('spatial-omics', 'genomics-epigenomics', 'multi-omics', 'general-viz-stats', 'drug-design'):
+    for empty_slug in ('spatial-omics', 'genomics-epigenomics', 'multi-omics', 'general-viz-stats', 'drug-design', 'virtual-cell'):
         assert by_slug[empty_slug]['count'] == 0
         assert by_slug[empty_slug]['purposes'] == []
 
@@ -810,3 +864,190 @@ def test_drug_design_controlled_legacy_tags_four_pages_taxonomy_and_hubs(taxonom
             params={'domain': 'bulk-transcriptomics', 'purpose': '靶点发现与药敏重定位'},
         ).json()
         assert [m['id'] for m in hubs_bulk2['methods']] == ['explicit-override-bulk']
+
+
+def test_virtual_cell_domain_and_new_purposes_end_to_end(taxonomy_env):
+    config, _ = taxonomy_env
+    knockout_purpose = '虚拟基因敲除与扰动预测'
+    network_purpose = '调控网络、动力学与跨模态虚拟细胞'
+    benchmark_purpose = '虚拟细胞基准评测与反污染审计'
+    _write_analysis(
+        config,
+        'virtual-benchmark-audit',
+        [],
+        purposes=[benchmark_purpose],
+        data_domains=['virtual-cell'],
+    )
+    _write_analysis(
+        config,
+        'virtual-grn-dynamics',
+        ['single-cell'],
+        purposes=[network_purpose],
+        data_domains=['virtual-cell'],
+    )
+    _write_analysis(
+        config,
+        'virtual-knockout-prediction',
+        [],
+        purposes=[knockout_purpose],
+        data_domains=['virtual-cell'],
+    )
+
+    assert sorted(select_methods(config.wiki_root, domain='virtual-cell')) == [
+        'methods/virtual-benchmark-audit.md',
+        'methods/virtual-grn-dynamics.md',
+        'methods/virtual-knockout-prediction.md',
+    ]
+    assert select_methods(config.wiki_root, domain='virtual-cell', purpose=knockout_purpose) == [
+        'methods/virtual-knockout-prediction.md',
+    ]
+    assert select_methods(config.wiki_root, domain='virtual-cell', purpose=network_purpose) == [
+        'methods/virtual-grn-dynamics.md',
+    ]
+    assert select_methods(config.wiki_root, domain='virtual-cell', purpose=benchmark_purpose) == [
+        'methods/virtual-benchmark-audit.md',
+    ]
+
+    report = taxonomy(config.wiki_root)
+    by_slug = {item['value']: item for item in report['data_domains']}
+    assert by_slug['virtual-cell']['label'] == '虚拟细胞与扰动模拟'
+    assert by_slug['virtual-cell']['count'] == 3
+    assert by_slug['virtual-cell']['purposes'] == [
+        {'value': knockout_purpose, 'count': 1},
+        {'value': network_purpose, 'count': 1},
+        {'value': benchmark_purpose, 'count': 1},
+    ]
+
+    valid_lint = lint(config)
+    assert not any(line.startswith('ERROR ') for line in valid_lint)
+
+    with TestClient(create_app(config)) as client:
+        response = client.get('/api/method-taxonomy')
+    assert response.status_code == 200
+    assert response.json() == report
+
+    _write_analysis(
+        config,
+        'bad-vc-dup-domain',
+        [],
+        purposes=[knockout_purpose, knockout_purpose],
+        data_domains=['virtual-cell', 'virtual-cell'],
+    )
+    _write_analysis(
+        config,
+        'bad-vc-alias-as-domain',
+        [],
+        purposes=[network_purpose],
+        data_domains=['in-silico-knockout', 'perturbation-prediction'],
+    )
+
+    lint_report = lint(config)
+    assert any(
+        line.startswith('ERROR methods/bad-vc-dup-domain.md:') and 'data_domains 不得重复' in line
+        for line in lint_report
+    )
+    assert any(
+        line.startswith('ERROR methods/bad-vc-dup-domain.md:') and 'purposes 不得重复' in line
+        for line in lint_report
+    )
+    assert any(
+        line.startswith('ERROR methods/bad-vc-alias-as-domain.md:') and '非法数据域' in line
+        and 'in-silico-knockout' in line and 'perturbation-prediction' in line
+        for line in lint_report
+    )
+
+    override_page = _write_analysis(
+        config,
+        'explicit-override-single-cell',
+        ['virtual-cell', '虚拟细胞', 'in-silico-knockout'],
+        purposes=[knockout_purpose],
+        data_domains=['single-cell'],
+    )
+    from rwiki.pages import read_page
+    assert domains_for(read_page(override_page)[0]) == ['single-cell']
+
+
+def test_virtual_cell_controlled_legacy_tags_taxonomy_and_hubs(taxonomy_env):
+    config, _ = taxonomy_env
+    knockout_purpose = '虚拟基因敲除与扰动预测'
+    network_purpose = '调控网络、动力学与跨模态虚拟细胞'
+    benchmark_purpose = '虚拟细胞基准评测与反污染审计'
+    _write_analysis(config, 'virtual-en-key', ['virtual-cell'], purposes=[knockout_purpose])
+    _write_analysis(config, 'virtual-zh-label', ['虚拟细胞'], purposes=[network_purpose])
+    _write_analysis(config, 'knockout-en-key', ['in-silico-knockout'], purposes=[knockout_purpose])
+    _write_analysis(config, 'perturb-zh-label', ['扰动预测'], purposes=[benchmark_purpose])
+
+    with TestClient(create_app(config)) as client:
+        tax_resp = client.get('/api/method-taxonomy')
+        assert tax_resp.status_code == 200
+        tax_payload = tax_resp.json()
+        by_slug = {item['value']: item for item in tax_payload['data_domains']}
+        assert by_slug['virtual-cell']['label'] == '虚拟细胞与扰动模拟'
+        assert by_slug['virtual-cell']['count'] == 4
+        assert by_slug['virtual-cell']['purposes'] == [
+            {'value': knockout_purpose, 'count': 2},
+            {'value': network_purpose, 'count': 1},
+            {'value': benchmark_purpose, 'count': 1},
+        ]
+
+        hubs_all = client.get('/api/method-hubs', params={'domain': 'virtual-cell'})
+        assert hubs_all.status_code == 200
+        assert sorted(m['id'] for m in hubs_all.json()['methods']) == [
+            'knockout-en-key',
+            'perturb-zh-label',
+            'virtual-en-key',
+            'virtual-zh-label',
+        ]
+
+        for purpose, expected in (
+            (knockout_purpose, ['knockout-en-key', 'virtual-en-key']),
+            (network_purpose, ['virtual-zh-label']),
+            (benchmark_purpose, ['perturb-zh-label']),
+        ):
+            hubs = client.get('/api/method-hubs', params={'domain': 'virtual-cell', 'purpose': purpose})
+            assert hubs.status_code == 200
+            assert sorted(m['id'] for m in hubs.json()['methods']) == expected
+
+    _write_analysis(
+        config,
+        'virtual-multi-tag-dedup',
+        [
+            'virtual-cell',
+            '虚拟细胞',
+            '虚拟细胞与扰动模拟',
+            'in-silico-knockout',
+            '虚拟敲除',
+            'perturbation-prediction',
+            '扰动预测',
+            'gene-perturbation',
+            'grn-perturbation',
+            'in-silico-perturbation',
+            'virtual-knockout',
+        ],
+        purposes=[knockout_purpose],
+    )
+    _write_analysis(
+        config,
+        'explicit-override-single-cell',
+        ['virtual-cell', '虚拟细胞', 'in-silico-knockout'],
+        purposes=[knockout_purpose],
+        data_domains=['single-cell'],
+    )
+
+    with TestClient(create_app(config)) as client:
+        tax2 = client.get('/api/method-taxonomy').json()
+        by_slug2 = {item['value']: item for item in tax2['data_domains']}
+        assert by_slug2['virtual-cell']['count'] == 5
+        assert by_slug2['single-cell']['count'] == 1
+
+        hubs_virtual2 = client.get('/api/method-hubs', params={'domain': 'virtual-cell'}).json()
+        ids_virtual2 = [m['id'] for m in hubs_virtual2['methods']]
+        assert 'virtual-multi-tag-dedup' in ids_virtual2
+        assert 'explicit-override-single-cell' not in ids_virtual2
+        assert len(ids_virtual2) == 5
+
+        hubs_single2 = client.get(
+            '/api/method-hubs',
+            params={'domain': 'single-cell', 'purpose': knockout_purpose},
+        ).json()
+        assert [m['id'] for m in hubs_single2['methods']] == ['explicit-override-single-cell']

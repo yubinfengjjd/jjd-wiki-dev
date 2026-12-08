@@ -683,7 +683,7 @@ check('default/empty/malformed routes resolve to ops and explicit v4 routes stay
   assert.equal(parseRoute('#/studio?id=volcano').view, 'studio');
 });
 
-check('8x14 canonical data_domains and purposes drive MethodHubCard explorer without duplicates', () => {
+check('9x17 canonical data_domains and purposes drive MethodHubCard explorer without duplicates', () => {
   const canonicalTaxonomy = {
     total: 2,
     domains: [],
@@ -696,6 +696,7 @@ check('8x14 canonical data_domains and purposes drive MethodHubCard explorer wit
       { value: 'multi-omics', label: '多组学整合与泛癌', count: 0, purposes: [] },
       { value: 'general-viz-stats', label: '通用绘图与统计', count: 0, purposes: [] },
       { value: 'drug-design', label: '药物设计与结构药理', count: 0, purposes: [] },
+      { value: 'virtual-cell', label: '虚拟细胞与扰动模拟', count: 0, purposes: [] },
     ],
     domain_labels: {
       'single-cell': '单细胞转录组',
@@ -706,6 +707,7 @@ check('8x14 canonical data_domains and purposes drive MethodHubCard explorer wit
       'multi-omics': '多组学整合与泛癌',
       'general-viz-stats': '通用绘图与统计',
       'drug-design': '药物设计与结构药理',
+      'virtual-cell': '虚拟细胞与扰动模拟',
     },
     purposes: [{ value: '差异与功能分析', count: 1 }, { value: '轨迹与动态分析', count: 1 }],
     unclassified: [],
@@ -732,7 +734,7 @@ check('8x14 canonical data_domains and purposes drive MethodHubCard explorer wit
     implementation_status: [],
   };
   const html = renderToStaticMarkup(<MethodsView data={{ ...dataOf([deMethod, trajMethod]), taxonomy: canonicalTaxonomy } as any} />);
-  for (const label of ['单细胞转录组', '空间转录组', 'Bulk 转录组', '基因组与表观遗传', '临床与预后建模', '多组学整合与泛癌', '通用绘图与统计', '药物设计与结构药理']) {
+  for (const label of ['单细胞转录组', '空间转录组', 'Bulk 转录组', '基因组与表观遗传', '临床与预后建模', '多组学整合与泛癌', '通用绘图与统计', '药物设计与结构药理', '虚拟细胞与扰动模拟']) {
     assert.ok(html.includes(label), `missing canonical domain ${label}`);
   }
   assert.ok(html.includes('进入方法与出图'));
@@ -969,7 +971,7 @@ check('HubMethodCard renders unified visualization strip without separate Figure
 });
 
 check('drug-design canonical domain and legacy tag mapping align with backend taxonomy', () => {
-  assert.equal(CANONICAL_DATA_DOMAINS.length, 8);
+  assert.equal(CANONICAL_DATA_DOMAINS.length, 9);
   assert.equal(DATA_DOMAIN_LABEL['drug-design'], '药物设计与结构药理');
   for (const tag of [
     'drug-design',
@@ -1051,12 +1053,12 @@ check('drug-design canonical domain and legacy tag mapping align with backend ta
   assert.equal(groups6.find((g) => g.value === 'drug-design')?.count, 5);
   assert.equal(groups6.find((g) => g.value === 'bulk-transcriptomics')?.count, 1);
 
-  // Production entrypoints render 8th domain, both new CADD purposes, and updated 8-domain aria-labels.
+  // Production entrypoints render the drug-design domain, both CADD purposes, and updated 9-domain aria-labels.
   const methodsHtml = renderToStaticMarkup(
     <MethodsView data={{ ...dataOf(fourPages), taxonomy: derivedTax } as any} query="domain=drug-design" />,
   );
-  assert.ok(methodsHtml.includes('aria-label="八大数据类型域"'));
-  assert.ok(!methodsHtml.includes('七大数据类型域'));
+  assert.ok(methodsHtml.includes('aria-label="九大数据类型域"'));
+  assert.ok(!methodsHtml.includes('八大数据类型域'));
   assert.ok(methodsHtml.includes('药物设计与结构药理'));
   assert.ok(methodsHtml.includes('靶点发现与药敏重定位'));
   assert.ok(methodsHtml.includes('分子对接与结构药物设计'));
@@ -1064,11 +1066,119 @@ check('drug-design canonical domain and legacy tag mapping align with backend ta
   const mpHtml = renderToStaticMarkup(
     <MethodsPapersView data={{ ...dataOf(fourPages), taxonomy: derivedTax } as any} section="methods" query="domain=drug-design" />,
   );
-  assert.ok(mpHtml.includes('aria-label="八大数据域"'));
-  assert.ok(!mpHtml.includes('七大数据域'));
+  assert.ok(mpHtml.includes('aria-label="九大数据域"'));
+  assert.ok(!mpHtml.includes('八大数据域'));
   assert.ok(mpHtml.includes('药物设计与结构药理'));
   assert.ok(mpHtml.includes('靶点发现与药敏重定位'));
   assert.ok(mpHtml.includes('分子对接与结构药物设计'));
+});
+
+check('virtual-cell canonical domain, legacy tags, purposes, and 9-domain SSR align with backend taxonomy', () => {
+  assert.equal(DATA_DOMAIN_LABEL['virtual-cell'], '虚拟细胞与扰动模拟');
+  const virtualTags = [
+    'virtual-cell',
+    '虚拟细胞',
+    '虚拟细胞与扰动模拟',
+    'in-silico-knockout',
+    '虚拟敲除',
+    'perturbation-prediction',
+    '扰动预测',
+    'gene-perturbation',
+    'grn-perturbation',
+    'in-silico-perturbation',
+    'virtual-knockout',
+  ];
+  for (const tag of virtualTags) {
+    assert.deepEqual(domainsForMeta({ tags: [tag] }), ['virtual-cell'], tag);
+  }
+  assert.deepEqual(domainsForMeta({ tags: virtualTags }), ['virtual-cell']);
+  assert.deepEqual(
+    domainsForMeta({ data_domains: ['single-cell'], tags: ['virtual-cell', '虚拟细胞', 'in-silico-knockout'] }),
+    ['single-cell'],
+  );
+
+  const knockoutPurpose = '虚拟基因敲除与扰动预测';
+  const networkPurpose = '调控网络、动力学与跨模态虚拟细胞';
+  const benchmarkPurpose = '虚拟细胞基准评测与反污染审计';
+  const mkPage = (id: string, tags: string[], purposes: string[], data_domains?: string[]) => ({
+    path: `methods/${id}.md`,
+    meta: {
+      type: 'method', id, title: id, method_kind: 'analysis', status: 'ready',
+      tags, ...(data_domains ? { data_domains } : {}), purposes, favorite: false,
+      inputs: [], outputs: [], summary: `${id} summary`,
+      source: { kind: 'written' }, license: 'MIT', cite: [],
+    },
+    implementation_status: [],
+  });
+  const fourPages = [
+    mkPage('virtual-en-key', ['virtual-cell'], [knockoutPurpose]),
+    mkPage('virtual-zh-label', ['虚拟细胞'], [networkPurpose]),
+    mkPage('knockout-en-key', ['in-silico-knockout'], [knockoutPurpose]),
+    mkPage('perturb-zh-label', ['扰动预测'], [benchmarkPurpose]),
+  ];
+  const emptyTax: any = { total: 4, domains: [], data_domains: [], purposes: [], unclassified: [] };
+  const groups4 = dataDomainGroups(emptyTax, fourPages as any);
+  const virtualGroup4 = groups4.find((g) => g.value === 'virtual-cell');
+  assert.equal(virtualGroup4?.count, 4);
+  assert.equal(virtualGroup4?.label, '虚拟细胞与扰动模拟');
+
+  const derivedTax: any = {
+    total: 4,
+    domains: [],
+    data_domains: groups4,
+    domain_labels: DATA_DOMAIN_LABEL,
+    purposes: [
+      { value: knockoutPurpose, count: 2 },
+      { value: networkPurpose, count: 1 },
+      { value: benchmarkPurpose, count: 1 },
+    ],
+    unclassified: [],
+  };
+  assert.deepEqual(
+    filterAnalysisMethods(fourPages as any, derivedTax, { domain: 'virtual-cell', purpose: '', q: '' }).map((p) => p.meta.id),
+    ['virtual-en-key', 'virtual-zh-label', 'knockout-en-key', 'perturb-zh-label'],
+  );
+  assert.deepEqual(
+    filterAnalysisMethods(fourPages as any, derivedTax, { domain: 'virtual-cell', purpose: knockoutPurpose, q: '' }).map((p) => p.meta.id),
+    ['virtual-en-key', 'knockout-en-key'],
+  );
+  assert.deepEqual(
+    filterAnalysisMethods(fourPages as any, derivedTax, { domain: 'virtual-cell', purpose: networkPurpose, q: '' }).map((p) => p.meta.id),
+    ['virtual-zh-label'],
+  );
+  assert.deepEqual(
+    filterAnalysisMethods(fourPages as any, derivedTax, { domain: 'virtual-cell', purpose: benchmarkPurpose, q: '' }).map((p) => p.meta.id),
+    ['perturb-zh-label'],
+  );
+
+  const sixPages = [
+    ...fourPages,
+    mkPage('virtual-multi-tag-dedup', virtualTags, [knockoutPurpose]),
+    mkPage('explicit-override-single-cell', ['virtual-cell', '虚拟细胞', 'in-silico-knockout'], [knockoutPurpose], ['single-cell']),
+  ];
+  const groups6 = dataDomainGroups({ ...emptyTax, total: 6 }, sixPages as any);
+  assert.equal(groups6.find((g) => g.value === 'virtual-cell')?.count, 5);
+  assert.equal(groups6.find((g) => g.value === 'single-cell')?.count, 1);
+
+  const methodsHtml = renderToStaticMarkup(
+    <MethodsView data={{ ...dataOf(fourPages), taxonomy: derivedTax } as any} query="domain=virtual-cell" />,
+  );
+  assert.ok(methodsHtml.includes('aria-label="九大数据类型域"'));
+  assert.ok(!methodsHtml.includes('八大数据类型域'));
+  assert.ok(methodsHtml.includes('虚拟细胞与扰动模拟'));
+  assert.ok(methodsHtml.includes(knockoutPurpose));
+  assert.ok(methodsHtml.includes(networkPurpose));
+  assert.ok(methodsHtml.includes(benchmarkPurpose));
+
+  const mpHtml = renderToStaticMarkup(
+    <MethodsPapersView data={{ ...dataOf(fourPages), taxonomy: derivedTax } as any} section="methods" query="domain=virtual-cell" />,
+  );
+  assert.ok(mpHtml.includes('aria-label="九大数据域"'));
+  assert.ok(!mpHtml.includes('八大数据域'));
+  assert.ok(mpHtml.includes('虚拟细胞与扰动模拟'));
+  assert.ok(mpHtml.includes(knockoutPurpose));
+  assert.ok(mpHtml.includes(networkPurpose));
+  assert.ok(mpHtml.includes(benchmarkPurpose));
 });
 if (failed) process.exitCode = 1;
 }

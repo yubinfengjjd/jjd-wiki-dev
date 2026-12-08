@@ -257,7 +257,7 @@ function MethodsLibrary({ data, query }: { data: AppData; query: string }) {
   return (
     <>
       <div className="ed-card ed-filter-bar" role="toolbar" aria-label="方法筛选">
-        <div role="tablist" aria-label="八大数据域" style={{ display: 'inline-flex', gap: 2, flexWrap: 'wrap' }}>
+        <div role="tablist" aria-label="九大数据域" style={{ display: 'inline-flex', gap: 2, flexWrap: 'wrap' }}>
           <button
             type="button"
             className={`ed-seg${!domain ? ' active' : ''}`}

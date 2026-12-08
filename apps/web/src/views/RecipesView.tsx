@@ -75,7 +75,7 @@ export function buildRecipeMethodIndex(hubs: MethodHubsResponse | null): RecipeM
   return { methodsById, methodsForRecipe, unmappedIds };
 }
 
-/** Legacy read-only recipe archive: whole upstream modules organized by 7 canonical data domains and analysis methods. */
+/** Legacy read-only recipe archive: whole upstream modules organized by 9 canonical data domains and analysis methods. */
 export function RecipesView({ data, query = '' }: { data: AppData; query?: string }) {
   const initialQuery = parseRecipeFilterQuery(query);
   const [f, setF] = useState<Filters>({
@@ -232,7 +232,7 @@ export function RecipesView({ data, query = '' }: { data: AppData; query?: strin
         <div className="hero-text">
           <h1>历史归档模板（按方法域与分析方法组织）</h1>
           <p className="lede">
-            历史归档的上游 FigureYa 整模块源码，已按 8 大数据类型域与细分分析方法建立映射（只读历史参考，新增绘图模板统一建入绘图模板库）；卡片上的图是最近一次通过的参考运行图，不代表独立科学有效验证，使用前请核对非商业许可与引用文献。
+            历史归档的上游 FigureYa 整模块源码，已按 9 大数据类型域与细分分析方法建立映射（只读历史参考，新增绘图模板统一建入绘图模板库）；卡片上的图是最近一次通过的参考运行图，不代表独立科学有效验证，使用前请核对非商业许可与引用文献。
           </p>
           <dl className="census">
             {RECIPE_STAGES.map(([stage, label]) => (
